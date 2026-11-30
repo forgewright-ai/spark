@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.115
+## v1.116
 
 - MCP danger checks handle repeated environment assignments without
   exponential backtracking, including values with more than one equals.
@@ -9,6 +9,9 @@
   context when a desktop offers its full tool catalog.
   When a server stops below the requested reply allowance, the error
   names the observed token count and the need for context room.
+
+## v1.115
+
 - `spark steps` returns no calls when any proposed step fails validation.
   A clarification cannot accompany executable calls. The planner asks
   for missing choices and explains an unavailable part of a request,
