@@ -2784,8 +2784,11 @@ and may change freely.
     256 kB at most, and one JSON object out, `{"answer", "steps",
     "refused"}`. A step is `{"name", "arguments"}`, and nothing runs.
     The request carries each tool as one line (`steps.PlanningTool`).
-    It gives the name, arguments, title and up to 160 characters of the
+    It gives the name, arguments and up to 160 characters of the
     description (`STEPS_DESCRIPTION_MAX`), scrubbed by `mcp.short`.
+    The title is used when there is no description. One explanation
+    per tool leaves room for the request and response without dropping
+    tools or changing their schemas.
     Tool lines are data, never instructions. Optional arguments are in
     brackets. The kinds name JSON types and each simple string choice.
     A complete range of decimal strings can be written `"1".."100"`.

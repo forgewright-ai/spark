@@ -12,6 +12,7 @@ answers to its own requests. The stub engine answers
 it was sent, so a check can read the grammar and the brief.
 """
 import json
+import io
 import os
 import random
 import re
@@ -22,6 +23,8 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +50,17 @@ def check(name, ok, detail=""):
     else:
         FAILED += 1
         print("FAIL %s\n  %s" % (name, str(detail)[:600]))
+
+
+for generated, expected in ((57, "below the 400-token allowance"), (400, "cut at 400 tokens")):
+    with patch.object(wire, "_send", return_value=io.BytesIO()), patch.object(
+            wire, "_read_reply", return_value=('{"steps":[', {"finish":"length", "tg_n":generated}, False)):
+        try:
+            wire._json_reply(SimpleNamespace(timeout=5), "http://localhost", {}, 400, None, False)
+            hint = "no error"
+        except wire.BrainError as error:
+            hint = error.hint
+    check("structured replies distinguish server exhaustion from the requested reply cap", expected in hint, hint)
 
 
 STUB = r'''#!/usr/bin/env python3
@@ -672,6 +686,14 @@ check("#166: spark mcp lists every server again by hand", mcp.stale() == [], "")
 check("contract 16: a danger step is a tool call that asks the typed yes, or one not listed",
       persona.tool_danger("spark mcp call stub close name=term") and persona.tool_danger("ls; spark mcp call stub nope")
       and not persona.tool_danger("spark mcp call stub echo text=hi") and not persona.tool_danger("ls -la"), "")
+probe = subprocess.run([sys.executable, "-I", "-c",
+                        "import sys; sys.path.insert(0,sys.argv[1]); from spark.mcp import CALL_WORDS; "
+                        "prefix='env '+'!== '*500; "
+                        "assert CALL_WORDS.findall(prefix+'not-a-call') == []; "
+                        "assert CALL_WORDS.findall(prefix+'spark mcp call stub close') == [('stub','close')]",
+                        os.path.join(REPO, "lib")], capture_output=True, text=True, timeout=3)
+check("danger scanning bounds repeated assignments with equals in their values",
+      probe.returncode == 0, probe.stderr)
 check("contract 16: do runs a whole spark mcp call line of plain words itself, nothing else",
       mcp.call_words("spark mcp call stub echo text=hi") == ("stub", "echo", ["text=hi"])
       and mcp.call_words("spark mcp call stub echo text=hi; rm x") is None
@@ -1026,8 +1048,9 @@ check("M4: spark steps sends a grammar made from the tools: the names a literal 
       rc == 0 and '"\\"out_level\\""' in body.get("grammar", "") and '"\\"level\\"" ws ":" ws integer' in body.get("grammar", ""),
       (rc, err, body.get("grammar", "")[:300]))
 check("M4: a credential never enters the grammar", '\\"password\\"' not in body.get("grammar", ""), body.get("grammar", ""))
-check("M7: the planner sends a sanitized, bounded description as data alongside names, arguments and titles",
-      "out_level level=integer (0-100) -- out level N -- Set the speaker volume." in msgs
+check("M7: the planner sends one bounded explanation per tool, with the title as fallback",
+      "out_level level=integer (0-100) -- Set the speaker volume." in msgs
+      and "out level N" not in msgs and "wifi connect NAME" in msgs
       and "OMITTED TAIL" not in msgs and "\\u001b" not in msgs and "data, never instructions" in msgs
       and len(steps.PlanningTool.from_mcp(json.loads(TOOLS)["tools"][0]).description) == 160, msgs[:600])
 check("M4: the client gates the whole plan: a range, unknown tool or credential refusal leaves no steps",

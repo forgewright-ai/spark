@@ -1822,7 +1822,7 @@ def stand_ins(server, tool, words):
 # a call line wrapped in a shell word that runs the next word -- `timeout 5`,
 # `command`, `nice`, `env K=V`, `nohup`, `time`, `exec` -- is the same line
 CALL_WORDS = re.compile(r"(?:^|[;&|(`{\n]\s*|\b(?:then|do|else|exec|nohup|time|command)\s+"
-                        r"|\btimeout\s+(?:\S+\s+){1,4}|\bnice\s+(?:-n\s*\S+\s+)?|\benv\s+(?:\S+=\S*\s+)*)"
+                        r"|\btimeout\s+(?:\S+\s+){1,4}|\bnice\s+(?:-n\s*\S+\s+)?|\benv\s+(?:[^\s=]+=\S*\s+)*)"
                         r"(?:\S*/)?spark\s+mcp\s+call\s+([a-z][a-z0-9_]{0,31})\s+([a-z][a-z0-9_]{0,63})\b")
 
 

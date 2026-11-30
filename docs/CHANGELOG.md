@@ -2,6 +2,13 @@
 
 ## v1.115
 
+- MCP danger checks handle repeated environment assignments without
+  exponential backtracking, including values with more than one equals.
+- `spark steps` sends each tool's description, or its title when there
+  is no description. Repeated explanations no longer crowd the model's
+  context when a desktop offers its full tool catalog.
+  When a server stops below the requested reply allowance, the error
+  names the observed token count and the need for context room.
 - `spark steps` returns no calls when any proposed step fails validation.
   A clarification cannot accompany executable calls. The planner asks
   for missing choices and explains an unavailable part of a request,
