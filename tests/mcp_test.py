@@ -686,6 +686,14 @@ check("#166: spark mcp lists every server again by hand", mcp.stale() == [], "")
 check("contract 16: a danger step is a tool call that asks the typed yes, or one not listed",
       persona.tool_danger("spark mcp call stub close name=term") and persona.tool_danger("ls; spark mcp call stub nope")
       and not persona.tool_danger("spark mcp call stub echo text=hi") and not persona.tool_danger("ls -la"), "")
+probe = subprocess.run([sys.executable, "-I", "-c",
+                        "import sys; sys.path.insert(0,sys.argv[1]); from spark.mcp import CALL_WORDS; "
+                        "prefix='env '+'!== '*500; "
+                        "assert CALL_WORDS.findall(prefix+'not-a-call') == []; "
+                        "assert CALL_WORDS.findall(prefix+'spark mcp call stub close') == [('stub','close')]",
+                        os.path.join(REPO, "lib")], capture_output=True, text=True, timeout=3)
+check("danger scanning bounds repeated assignments with equals in their values",
+      probe.returncode == 0, probe.stderr)
 check("contract 16: do runs a whole spark mcp call line of plain words itself, nothing else",
       mcp.call_words("spark mcp call stub echo text=hi") == ("stub", "echo", ["text=hi"])
       and mcp.call_words("spark mcp call stub echo text=hi; rm x") is None

@@ -2,6 +2,8 @@
 
 ## v1.115
 
+- MCP danger checks handle repeated environment assignments without
+  exponential backtracking, including values with more than one equals.
 - `spark steps` sends each tool's description, or its title when there
   is no description. Repeated explanations no longer crowd the model's
   context when a desktop offers its full tool catalog.

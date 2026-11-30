@@ -37,6 +37,7 @@
 import os
 import re
 import sys
+from urllib.parse import urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -655,7 +656,7 @@ def quiet():
     cred = subprocess.run(spark + ["ver", "--credits"], capture_output=True, text=True).stdout
     last = [l for l in ver.split("\n") if l.strip()][-2:]
     check(len(last) == 2 and re.match(r"^spark \S+ [·|] MIT$", last[0]) is not None
-          and last[1].startswith("github.com/") and "CREDITS.md" not in ver,
+          and urlsplit("https://" + last[1]).netloc == "github.com" and "CREDITS.md" not in ver,
           "spark ver ends with spark X.Y · MIT and the repo, and prints no credits line")
     check("CREDITS.md" in cred, "spark ver --credits names CREDITS.md")
     from spark import check as checkmod
