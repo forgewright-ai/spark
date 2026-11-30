@@ -2891,8 +2891,8 @@ def engine_wire_cases(t, spark, home, url):
             os.environ.pop("SPARK_API_KEY", None)
         else:
             os.environ["SPARK_API_KEY"] = saved
-    t.ok(said == "bad: " + _wire.CUT_OUT % 600,
-         "a JSON reply the cap cut says it was cut, at 600 tokens", said)
+    t.ok(said == "bad: the server ended the answer after 12 tokens, below the 600-token allowance -- reduce the input context or use a larger context window",
+         "a JSON reply cut by the server reports its observed tokens and the requested allowance", said)
     json_ask_wire_cases(t, home)
 
     # a conversation is told the model that answers it, by its file's stem

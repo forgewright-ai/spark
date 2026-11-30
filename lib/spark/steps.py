@@ -4,7 +4,7 @@
 #
 # The tools are an MCP tools/list result ({"tools": [...]}) or its list.
 # What rides to the model is each tool's name, its arguments with their
-# kinds, title and bounded description -- never a credential -- and
+# kinds and bounded description (or title) -- never a credential -- and
 # the words, with the caller's --about text. The reply is held by a
 # grammar made from the tools (wire.tools_gbnf: a step's name is one of
 # theirs, its arguments typed by its schema), and every step is checked
@@ -125,8 +125,10 @@ class PlanningTool:
             if "pattern" in prop and not mcp.mcp_schema.problem(prop):
                 word += " matching " + json.dumps(prop["pattern"], ensure_ascii=True)
             parts.append(word if required else "[%s]" % word)
-        return (" ".join(parts) + (" -- " + self.title if self.title else "")
-                + (" -- " + self.description if self.description else ""))
+        # Titles often repeat the tool's name and argument placeholders.
+        # Keep one explanation, leaving room for the request and response.
+        meaning = self.description or self.title
+        return " ".join(parts) + (" -- " + meaning if meaning else "")
 
 
 def offered(data):

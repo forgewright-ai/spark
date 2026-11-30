@@ -978,6 +978,10 @@ def _json_reply(cfg, url, body, max_tokens, timeout, forge):
         if _thought_out(text, timings.get("finish"), thought):
             raise BrainError("bad", THOUGHT_OUT)
         if timings.get("finish") == "length":
+            generated = timings.get("tg_n")
+            if isinstance(generated, int) and 0 <= generated < max_tokens:
+                raise BrainError("bad", "the server ended the answer after %d tokens, below the %d-token allowance -- reduce the input context or use a larger context window"
+                                 % (generated, max_tokens))
             raise BrainError("bad", CUT_OUT % max_tokens)
         raise BrainError("bad", "the model did not return JSON: %s" % _plain(text, 80))
 
