@@ -639,14 +639,14 @@ def local_store(provision=False, cfg=None):
                     # account-key must never seal against a fresh key
                     from . import die
                     die("the account's key is gone -- spark user login %s again" % name, 78)
-                users.write_login(name, token)      # keep the login, drop a cached key
+                users.drop_cached_key()             # do not replace the login or its origin
                 users.make_dirs(name)
                 ndk = vault.new_key()
                 users.write_key(name, ndk, token)
                 # refresh the cached account-key NOW, so account_key()
                 # below answers the key just minted -- an earlier login's
                 # stale cache must never seal what this key wraps
-                users.write_login(name, token, ndk)
+                users.cache_key(name, token, ndk)
             else:
                 return _NullStore()
         if not name:
@@ -777,14 +777,12 @@ def _peer_req(cfg, method, path, body=None):
     (status, parsed json); (0, None) on any trouble -- the line must
     never block on thread plumbing."""
     import urllib.request
-    from . import users
-    token = users.account()[1]
+    from . import wire
+    token = wire.account_token(cfg, cfg.peer_ai_url)
     if not token or not cfg.peer_ai_url:
         return 0, None
-    from . import wire
-    if wire.plain(cfg, probe=True):
-        # the user's own llama-server: this machine's token never goes
-        # there (with no record of what the peer is, one probe says)
+    if wire.peer_kind(cfg) != "spark":
+        # A plain or unidentified engine must not receive the login.
         return 0, None
     url = cfg.peer_ai_url.rstrip("/") + path
     headers = {"Authorization": "Bearer " + token}

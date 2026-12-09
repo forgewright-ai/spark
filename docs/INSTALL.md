@@ -587,7 +587,12 @@ Your own llama-server:
    already run, at that address. On a new install, `spark setup --engine
    URL` does the same.
 2. When the server asks for a key, put the key in a file. Then run
-   `spark client URL --key-file FILE`.
+   `spark client URL --key-file FILE`. This binds the key to that
+   server. Repeat it when upgrading an older remote setup or choosing
+   another server. For a spark page, use `spark user login NAME` for
+   the selected peer instead. If the token already unlocks a local
+   store, `spark user login NAME --peer` explicitly binds it to the
+   peer shown. Your local sealed history stays.
 3. `spark client` says whether the server answers.
 
 spark uses the one model the server has loaded. A server that loads

@@ -121,7 +121,7 @@ THE SERVER AND OTHER MACHINES
   spark user [list]               the users here
   spark user add NAME             add a user. The token shows once
   spark user remove NAME          delete a user and their data (asks)
-  spark user login [NAME] | logout
+  spark user login [NAME] [--peer] | logout
   spark user token --new          a new token. Other logins end
   spark user claim                move older chats into your account
   spark client [URL|off]          another machine's model; off: your own again

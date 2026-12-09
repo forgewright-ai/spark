@@ -64,6 +64,7 @@ def facts():
         ("EMBER_PICK", row_line(pair["ember"]) if pair.get("ember") else ""),
         ("CAP_NOTE", engine.cap_note(cfg)),
         ("MODEL_ROWS", rows),
+        ("LOCAL_TOKEN_FILE", cfg.local_token_file),
     ]
 
 

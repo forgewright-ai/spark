@@ -855,6 +855,7 @@ and may change freely.
      SPARK_SERVE_HOST SPARK_ENGINE_DIR SPARK_MODELS_DIR SPARK_MODEL
      SPARK_NGL SPARK_CTX SPARK_FLASH_ATTN SPARK_KV SPARK_THREADS
      SPARK_EXTRA_ARGS SPARK_MEM_NEEDED_GB SPARK_API_KEY_FILE
+     SPARK_API_KEY_ORIGIN
      SPARK_TIMEOUT SPARK_MAX_TOKENS SPARK_REVEAL SPARK_LOOK
      SPARK_HEIGHT SPARK_VOICE SPARK_VOICE_RATE SPARK_VOICE_DEVICE
      SPARK_HISTORY SPARK_MEMORY SPARK_KNOWLEDGE SPARK_SERVICE
@@ -3138,7 +3139,8 @@ One grammar for every verb. A verb that breaks a rule is a bug.
   there). The client injects its own soul and memory (forge=False), so
   it stays sovereign. `cmd_client` records
   `SPARK_API_KEY_FILE=$SHARE_TOKEN` when that group-readable token is
-  present, rather than minting one the engine would reject.
+  present and the requested origin matches the published shared engine
+  (or its default loopback origin when no URL is published).
   `config.token_file` also falls back to it for a user with none of
   their own. Bootstrap's `token` row mints nothing on a client: a
   client serves nothing, so it has no key to issue.
@@ -3179,11 +3181,23 @@ One grammar for every verb. A verb that breaks a rule is a bug.
   none. A joiner of the shared engine is not refused. The client keeps
   its own sealed store, minted at the first write as on a machine that
   serves (`forge.local_store`). Its token never goes to the engine:
-  `forge._peer_req` and `model.peer_models` ask `wire.plain` with a
-  probe when there is no record. The key is a file the user
-  names: `spark client URL --key-file FILE` writes
-  `SPARK_API_KEY_FILE`, and `spark client off` empties whatever key
-  file `spark.env` names. The context
+  `forge._peer_req` and `model.peer_models` require a known Forge,
+  making a public probe when there is no record. The user names the
+  key file: `spark client URL --key-file FILE` writes
+  `SPARK_API_KEY_FILE` and `SPARK_API_KEY_ORIGIN`. Discovery sends no
+  credential. The key is for that origin's raw engine only; the Forge
+  instead uses a login bound to its origin. Changing peers never moves a
+  key or login. An older key file or login without a binding must be
+  selected again for remote use; local sealed history stays. A token
+  already accepted by the local store is not sent elsewhere on login.
+  To bind it, use `spark user login NAME --peer`. The displayed peer
+  must identify itself as a Forge and accept NAME before spark saves
+  a new binding. Its health and account checks use that one origin.
+  A one-off
+  environment key (`SPARK_API_KEY` or `SPARK_FORGE_TOKEN`) can accompany
+  an explicit environment URL such as `SPARK_BASE_URL`. The local admin
+  file is never a fallback on another Forge. `spark client off` removes
+  the saved key path and origin, not the file itself. The context
   size is the engine's own: `n_ctx` from `GET /props`, kept in the
   record, read by `wire.ctx` unless `SPARK_CTX` is set. Every message
   says `your engine`: no login line, no `run it there`, and `spark
