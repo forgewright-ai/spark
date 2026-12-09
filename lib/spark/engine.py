@@ -2,12 +2,14 @@
 # the model are, how to start llama-server and find it again, and what the
 # service manager (systemd, runit or launchd) thinks of it.
 
+import errno
 import fcntl
 import os
 import re
 import signal
 import subprocess
 import time
+from contextlib import contextmanager
 
 from . import (CONFIG_DIR, HOME, IS_MAC, LOCK_FILE, PID_FILE, REPO, SERVE_LOG, SERVE_URL_FILE, STATE_DIR, TOKEN_FILE, config,
                init_shape, is_musl, run, state_dir)
@@ -956,37 +958,50 @@ def render_wrap(argv):
     return ["sg", "render", "-c", "exec " + " ".join(shlex.quote(a) for a in argv)]
 
 
-def spawn(cfg, host):
-    """Start llama-server detached, log to serve.log. Returns the pid.
-    The lock keeps two `spark serve` from racing for the port."""
-    state_dir()
-    lock = vault.open_private(LOCK_FILE, os.O_WRONLY | os.O_CREAT)
+@contextmanager
+def launch_lock():
+    """Serialize starts and model removal in this spark state directory."""
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(lock)
-        # a gate refusal, not a world that failed: code 2, signed by the
-        # caller (the grammar's exit codes; `spark update`'s lock the same)
-        raise EngineError("another `spark serve` is starting right now", 2)
-    _rotate_log()
-    log = vault.open_private(SERVE_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        state_dir()
+        lock = vault.open_private(LOCK_FILE, os.O_WRONLY | os.O_CREAT)
+    except OSError as exc:
+        raise EngineError("cannot lock engine startup or model removal: %s" % exc.strerror) from exc
     try:
-        p = subprocess.Popen(render_wrap(server_cmd(cfg, host)), env=server_env(cfg), stdin=subprocess.DEVNULL,
-                             stdout=log, stderr=log, start_new_session=True)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise EngineError("another spark start or model removal holds the lock -- try again", 2) from exc
+            raise EngineError("cannot lock engine startup or model removal: %s" % exc.strerror) from exc
+        yield
     finally:
-        os.close(log)
         os.close(lock)
-    write_pidfile(p.pid)
+
+
+def spawn(cfg, host):
+    """Start llama-server detached, log to serve.log. Returns the pid."""
+    with launch_lock():
+        _rotate_log()
+        log = vault.open_private(SERVE_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        try:
+            p = subprocess.Popen(render_wrap(server_cmd(cfg, host)), env=server_env(cfg), stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=log, start_new_session=True)
+        finally:
+            os.close(log)
+        write_pidfile(p.pid)
     return p.pid
 
 
 def exec_foreground(cfg, host):
     """Become llama-server: the unit's pid is the server's."""
-    write_pidfile(os.getpid())
-    argv = render_wrap(server_cmd(cfg, host))
-    if argv[0] == "sg":
-        os.execvpe("sg", argv, server_env(cfg))
-    os.execve(engine_bin(cfg), argv, server_env(cfg))
+    # The private lock descriptor closes on exec, after the PID is recorded.
+    with launch_lock():
+        write_pidfile(os.getpid())
+        argv = render_wrap(server_cmd(cfg, host))
+        if argv[0] == "sg":
+            os.execvpe("sg", argv, server_env(cfg))
+        else:
+            os.execve(engine_bin(cfg), argv, server_env(cfg))
 
 
 def log_tail(n=8):

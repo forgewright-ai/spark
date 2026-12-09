@@ -3258,6 +3258,11 @@ One grammar for every verb. A verb that breaks a rule is a bug.
   URL"` is always required there. `spark model verify` (and the `models`
   check row, cached) re-hashes every downloaded file
   (`lib/spark/verify.py`).
+  `spark model rm` removes a direct regular inventory file. It keeps
+  selected models and refuses while a local engine is visible or process
+  state cannot be checked. Stop local engines first. Starts and removal
+  in one spark state directory share a lock. Independent launches do not
+  share it; do not start them during removal.
 
 ## Context read limits
 

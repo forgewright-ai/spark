@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -46,7 +47,7 @@ MODEL_USAGE = """%s model -- which model this machine serves
                                 licence is not open)
   spark model auto | none       the first tested model that fits, or none
   spark model budget [N]        the share of memory models may use (10-95)
-  spark model rm NAME           delete a downloaded model not in use
+  spark model rm NAME           remove an unselected model with engines stopped
   spark model add URL           add your own: --license "NAME URL", and
                                 --sha256 HEX unless it is on Hugging Face
   spark model verify            check every downloaded model is intact
@@ -462,6 +463,116 @@ def _model_add(args):
     return cmd_model([name])
 
 
+# Include tokenless workers and unfamiliar keys. Process visibility is
+# conservative here: another local llama-server may use this inventory.
+_ENGINE_CMD = re.compile(r"""(?:^|[/\s'"\[])llama-server(?=$|[\s'"\]])""")
+_FOREGROUND_CMD = re.compile(r"""(?:^|[/\s'"])spark\s+serve\b.*\s--foreground(?:$|\s)""")
+
+
+def _removal_engine_live():
+    """True/False/unknown, under the local start and removal lock."""
+    from . import PID_FILE, run
+    try:
+        with open(PID_FILE, encoding="ascii") as f:
+            tracked = int(f.read(32).strip())
+        if not 0 < tracked <= 2**31 - 1:
+            return None
+    except FileNotFoundError:
+        tracked = None
+    except (OSError, ValueError):
+        return None
+
+    rc, out = run(["ps", "-axww", "-o", "pid=,ppid=,command="])
+    if rc or not out.strip():
+        return None
+    live = False
+    for row in out.splitlines():
+        fields = row.split(None, 2)
+        if len(fields) != 3 or not all(f.isascii() and f.isdecimal() for f in fields[:2]):
+            return None
+        pid, _parent, cmd = fields
+        engine = bool(_ENGINE_CMD.search(cmd) or _FOREGROUND_CMD.search(cmd))
+        live |= engine
+        if pid == str(tracked):
+            if not engine:
+                return None             # recycled PID or command hidden
+            tracked = None
+    if tracked is not None:
+        # Successful ps can still omit a tracked process. Only ESRCH
+        # proves it gone; signal zero never sends a signal.
+        try:
+            os.kill(tracked, 0)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return None
+        else:
+            return None
+    return live
+
+
+def _remove_stopped_weight(cfg, dfd, fname, name, rows):
+    from . import engine
+    target = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
+    if not stat.S_ISREG(target.st_mode):
+        say("spark model -- %s is not a regular model file" % fname)
+        return 2
+    # A disabled primary can suspend an explicitly selected ember. Keep
+    # named choices as well as effective automatic, override and fallback
+    # files, without making any additional model eligible to serve.
+    named = {cfg.model_choice, cfg.ember_model} - {"auto", "none"}
+    selected = {row[1] for row in rows if row[0] in named}
+    selected.update(row[1] for row in engine.chosen_rows(cfg).values() if row)
+    held = [os.path.join(cfg.models_dir, file) for file in selected]
+    held.append(engine.model_file(cfg))
+    for path in filter(None, held):
+        try:
+            active = os.stat(path)
+        except FileNotFoundError:
+            continue
+        if os.path.samestat(target, active):
+            say("spark model -- %s is selected: choose another first" % name)
+            return 1
+    live = _removal_engine_live()
+    if live is not False:
+        say("spark model -- stop local engines before removing weights" if live else
+            "spark model -- cannot verify engine state; check process visibility before removing weights")
+        return 1
+    current = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
+    if not os.path.samestat(target, current):
+        say("spark model -- %s changed; list the models again" % fname)
+        return 1
+    os.unlink(fname, dir_fd=dfd)
+    say("ok     removed      %s" % name)
+    return 0
+
+
+def _remove_weight(cfg, name, rows):
+    """Remove one regular GGUF by directory-relative name, only stopped."""
+    from . import engine
+    fname = next((row[1] for row in rows if row[0] == name), name)
+    if (os.path.basename(fname) != fname or not fname.endswith(".gguf")
+            or any(ord(c) < 32 or ord(c) == 127 for c in fname)):
+        say("spark model -- choose a downloaded model name or a .gguf filename from spark model list")
+        return 2
+    try:
+        with engine.launch_lock():
+            dfd = os.open(cfg.models_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                return _remove_stopped_weight(cfg, dfd, fname, name, rows)
+            finally:
+                os.close(dfd)
+    except engine.EngineError as e:
+        say("spark model -- %s" % e)
+        return 1
+    except FileNotFoundError:
+        say("spark model -- %s is not downloaded" % name)
+        return 2
+    except OSError as e:
+        say("spark model -- could not remove %s: %s" % (fname, e.strerror))
+        return 1
+
+
 def cmd_model(args):
     from . import engine
     cfg = config.load()
@@ -524,18 +635,7 @@ def cmd_model(args):
             return 2
         if cfg.client:
             return _client_no(cfg, "model rm")
-        match = [r for r in rows if r[0] == args[1]]
-        fname = match[0][1] if match else args[1]
-        path = os.path.join(cfg.models_dir, fname)
-        if not os.path.isfile(path):
-            say("spark model -- %s is not downloaded" % args[1])
-            return 2
-        if fname == engine.chosen_model_name(cfg) or path == engine.model_file(cfg):
-            say("spark model -- %s is in use: choose another first" % args[1])
-            return 1
-        os.remove(path)
-        say("ok     removed      %s" % args[1])
-        return 0
+        return _remove_weight(cfg, args[1], rows)
     name = args[0]
     match = [r for r in rows if r[0] == name]
     if name not in ("auto", "none") and not match:

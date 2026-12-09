@@ -3505,6 +3505,181 @@ def continuing_tag_cases(t):
          "chat: the continuing line skips a turn's tags", a + " | " + b)
 
 
+def model_removal_cases(t):
+    """Only a stopped, direct, unselected inventory weight may be removed."""
+    import errno
+    import fcntl
+    from pathlib import Path
+    from shlex import quote
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from spark import engine, model
+
+    with tempfile.TemporaryDirectory(prefix="spark-model-rm-") as tmp:
+        home = Path(tmp)
+        models = home / "models"
+        conf = home / ".config" / "spark"
+        state = home / ".local" / "state" / "spark"
+        models.mkdir()
+        conf.mkdir(parents=True)
+        state.mkdir(parents=True)
+        entries = {"LINE_TEST": "line.gguf", "CHAT_TEST": "chat.gguf", "SPARE_TEST": "spare.gguf",
+                   "MOVED_TEST": "../moved.gguf"}
+        (conf / "models.env").write_text("".join(
+            'MODEL_%s="%s https://example.invalid/test.gguf 1 %s 1"\nMODEL_%s_LICENSE="MIT"\n'
+            % (key, file, "0" * 64, key) for key, file in entries.items()))
+        progs = home / "bin"
+        progs.mkdir()
+        ps = progs / "ps"
+
+        def fake_ps(*lines):
+            ps.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(quote(line) for line in lines) + "\n")
+            ps.chmod(0o755)
+
+        idle = "301 1 ps -axww -o pid=,ppid=,command="
+        fake_ps(idle)
+        env = {"HOME": tmp, "PATH": str(progs) + os.pathsep + os.defpath, "SPARK_MODELS_DIR": str(models),
+               "SITE_AI_MODEL": "line-test", "SITE_EMBER_MODEL": "chat-test", "SPARK_NO_REFRESH": "1",
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        for file in ("line.gguf", "chat.gguf", "spare.gguf", "manual file.gguf", "readme.txt"):
+            (models / file).write_bytes(b"fixture")
+        (models / "folder.gguf").mkdir()
+        moved = home / "moved.gguf"
+        moved.write_bytes(b"outside inventory")
+        (models / "linked.gguf").symlink_to(moved)
+        os.link(models / "chat.gguf", models / "other-name.gguf")
+        (home / "line-alias").symlink_to(models / "line.gguf")
+
+        def rm(arg, extra=None):
+            p = subprocess.run([sys.executable, SPARK, "model", "rm", arg], env=dict(env, **(extra or {})),
+                               cwd=tmp, text=True, capture_output=True, timeout=15)
+            return p.returncode, p.stdout + p.stderr
+
+        for arg, path in (("line-test", models / "line.gguf"), ("chat-test", models / "chat.gguf"),
+                          ("other-name.gguf", models / "other-name.gguf")):
+            rc, msg = rm(arg)
+            t.ok(rc == 1 and path.is_file() and "selected" in msg, "model rm keeps the selected role: " + arg, msg)
+        rc, msg = rm("line.gguf", {"SITE_AI_MODEL": "none", "SPARK_MODEL": str(home / "line-alias")})
+        t.ok(rc == 1 and (models / "line.gguf").is_file(), "model rm keeps an overridden model by file identity", msg)
+        for primary in ("none", "missing-line"):
+            rc, msg = rm("other-name.gguf", {"SITE_AI_MODEL": primary})
+            t.ok(rc == 1 and (models / "other-name.gguf").is_file() and "selected" in msg,
+                 "model rm keeps explicitly selected chat while primary is " + primary, msg)
+        for label, arg in (("absolute path", str(moved)), ("parent path", "../moved.gguf"),
+                           ("out-of-inventory catalog entry", "moved-test"), ("wrong suffix", "readme.txt"),
+                           ("symlink", "linked.gguf"), ("directory", "folder.gguf")):
+            rc, msg = rm(arg)
+            t.ok(rc == 2 and moved.is_file() and (models / "readme.txt").is_file()
+                 and (models / "linked.gguf").is_symlink() and (models / "folder.gguf").is_dir(),
+                 "model rm refuses: " + label, msg)
+
+        # b11960 router children use native llama-server without the parent's
+        # auth file argument. Old/custom keys and unrelated instance ports
+        # cannot prove a shared inventory is free. No engine starts here.
+        tracked = state / "serve.pid"
+        tok = state / "api-token"
+        router = "451 1 /usr/bin/llama-server --models-dir /fixture/router --port 45450 --api-key-file " + str(tok)
+        child = "452 451 /usr/bin/llama-server --alias spark --port 45451"
+        ember = "453 451 /usr/bin/llama-server --alias ember --port 45452"
+        def refuse_live(label, *listing):
+            fake_ps(*listing)
+            rc, msg = rm("spare-test")
+            t.ok(rc == 1 and (models / "spare.gguf").is_file() and "stop local engines" in msg,
+                 "model rm requires stopped engine: " + label, msg)
+
+        tracked.write_text("451\n")
+        refuse_live("stock router and tokenless children", router, child, ember)
+        refuse_live("tracked old port and key", "451 1 llama-server --port 45449 --api-key-file /former/key")
+        refuse_live("tracked foreground start", "451 1 python3 /opt/spark/bin/spark serve --foreground --host local")
+        tracked.unlink()
+        refuse_live("tokenless orphan", "452 1 /usr/bin/llama-server --alias spark --port 45451")
+        refuse_live("independent engine, unknown key", "458 1 llama-server --port 45448")
+        refuse_live("render wrapper", "459 1 sg render -c exec /opt/spark/llama-server --port 45450")
+        for label, listing in (("failed ps", "exit 1"), ("empty ps", ":"), ("invalid ps", "echo unavailable")):
+            ps.write_text("#!/bin/sh\n" + listing + "\n")
+            rc, msg = rm("spare-test")
+            t.ok(rc == 1 and (models / "spare.gguf").is_file() and "cannot verify" in msg,
+                 "model rm refuses uncertain process state: " + label, msg)
+        fake_ps(idle)
+        tracked.write_text("451\n")
+        for probe, expected in ((PermissionError(), None), (None, None), (ProcessLookupError(), False)):
+            with patch("spark.PID_FILE", str(tracked)), patch("spark.run", return_value=(0, idle)), \
+                    patch("os.kill", side_effect=probe) as kill:
+                actual = model._removal_engine_live()
+            t.ok(actual is expected and kill.call_args.args == (451, 0),
+                 "model rm distinguishes an omitted PID from proven exit: " + str(probe.__class__.__name__))
+        fake_ps("451 1 another-process")
+        rc, msg = rm("spare-test")
+        t.ok(rc == 1 and (models / "spare.gguf").is_file() and "cannot verify" in msg,
+             "model rm refuses recycled or hidden tracked identity", msg)
+        tracked.write_text("invalid\n")
+        rc, msg = rm("spare-test")
+        t.ok(rc == 1 and (models / "spare.gguf").is_file() and "cannot verify" in msg,
+             "model rm refuses unreadable launch identity", msg)
+        tracked.unlink()
+        fake_ps(idle)
+
+        lockpath = state / "serve.lock"
+        with open(lockpath, "w") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rc, msg = rm("spare-test")
+            t.ok(rc == 1 and (models / "spare.gguf").is_file() and "another" in msg,
+                 "model rm cannot overlap an engine start", msg)
+            with patch.object(engine, "LOCK_FILE", str(lockpath)), patch.object(engine, "state_dir"), \
+                    patch.object(engine, "write_pidfile") as pid, patch("subprocess.Popen") as spawn, \
+                    patch("os.execve") as direct, patch("os.execvpe") as wrapped:
+                denied = []
+                for start in (engine.spawn, engine.exec_foreground):
+                    try:
+                        start(SimpleNamespace(), "localhost")
+                    except engine.EngineError as exc:
+                        denied.append(exc.code)
+                t.ok(denied == [2, 2] and not any(m.called for m in (pid, spawn, direct, wrapped)),
+                     "both supported starts respect the removal lock", denied)
+
+        with patch.object(engine, "LOCK_FILE", str(lockpath)), patch.object(engine, "state_dir"), \
+                patch("fcntl.flock", side_effect=OSError(errno.EIO, "fixture I/O failure")):
+            failure = None
+            try:
+                with engine.launch_lock():
+                    pass
+            except engine.EngineError as exc:
+                failure = (exc.code, str(exc))
+        t.ok(failure and failure[0] == 1 and "fixture I/O failure" in failure[1],
+             "an engine lock I/O failure is not another start", failure)
+
+        observed = []
+
+        def holds_lock(label):
+            def check(*args, **kwargs):
+                try:
+                    with engine.launch_lock():
+                        observed.append((label, False))
+                except engine.EngineError as exc:
+                    observed.append((label, exc.code == 2))
+                return SimpleNamespace(pid=451)
+            return check
+
+        with patch.object(engine, "LOCK_FILE", str(lockpath)), patch.object(engine, "state_dir"), \
+                patch.object(engine, "SERVE_LOG", str(state / "stub.log")), \
+                patch.object(engine, "server_cmd", return_value=["llama-server"]), \
+                patch.object(engine, "render_wrap", side_effect=lambda argv: argv), \
+                patch.object(engine, "engine_bin", return_value="llama-server"), \
+                patch.object(engine, "server_env", return_value={}), \
+                patch.object(engine, "write_pidfile", side_effect=holds_lock("pid")), \
+                patch("subprocess.Popen", side_effect=holds_lock("spawn")), \
+                patch("os.execve", side_effect=holds_lock("exec")):
+            engine.spawn(SimpleNamespace(), "localhost")
+            engine.exec_foreground(SimpleNamespace(), "localhost")
+        t.ok(observed == [("spawn", True), ("pid", True), ("pid", True), ("exec", True)],
+             "both start handoffs hold the lock while publishing the pid", observed)
+        for arg, path in (("spare-test", models / "spare.gguf"), ("manual file.gguf", models / "manual file.gguf")):
+            rc, msg = rm(arg)
+            t.ok(rc == 0 and not path.exists(), "model rm removes an unselected file while stopped: " + arg, msg)
+        rc, msg = rm("spare-test")
+        t.ok(rc == 2 and "not downloaded" in msg, "model rm names an already absent weight", msg)
+
+
 def model_name_cases(t):
     """v1.72: a model is named by its row in the list wherever a person
     reads it -- a stem, a file or a path; a file no row names keeps its
@@ -13260,6 +13435,7 @@ def main():
 
 
     def part_machine():
+        model_removal_cases(t)
         # the client shape: spark client (state, URL, off); the check's client rows
         rc, out, _ = spark("client", extra=off)
         t.ok(rc == 0 and "off: this machine runs its own model" in out, "spark client: not a client", out)
