@@ -191,7 +191,7 @@ main() {
         case $dir in */*) parent=${dir%/*}; parent=${parent:-/} ;; *) parent=. ;; esac
         case $parent in /*) ;; *) parent=./$parent ;; esac
         mkdir -p -- "$parent" || refuse "cannot create the parent of $show"
-        parent=$(CDPATH= cd "$parent" && pwd -P) || refuse "cannot open the parent of $show"
+        parent=$(CDPATH='' cd "$parent" && pwd -P) || refuse "cannot open the parent of $show"
         stage=$(mktemp -d "$parent/.spark-get.XXXXXXXX") || refuse "cannot stage the clone beside $show"
         trap 'rm -rf -- "$stage"' EXIT
         trap 'exit 1' HUP INT TERM
