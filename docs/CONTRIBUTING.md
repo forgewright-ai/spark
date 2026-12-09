@@ -130,8 +130,15 @@ comparison; do not claim an accuracy gain from a fixture repair alone.
 
 The use-case audition keeps its two halves apart too. Its replay in the
 gate is a fixture: real replies, recorded once, judge spark's code with
-no model. Its live run is held-out quality, like the line audition's,
-and only it says how a model answers today.
+no model. Every indexed case with stable inputs must run and use a
+recorded reply, with at least 45 such cases. A missing recording or a
+runtime skip cannot count. Document-dependent cases are informational
+for coverage; a stale changelog is reported without blocking the gate.
+Live-only cases and eligible cases with no recording are reported
+separately. `python3 tests/use_cases.py replay --only ID` is useful for
+spot checks, but does not establish full coverage. The live run is
+held-out quality, like the line audition's, and only it says how a
+model answers today.
 
 ## Branch model
 

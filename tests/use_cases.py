@@ -45,7 +45,9 @@
 # whose input is a machine's manual, and a watch on a live command's
 # output (the line numbers in its replies are that machine's). A case
 # reading one of spark's own docs replays only while the doc is the one
-# it was recorded on.
+# it was recorded on. A full replay requires the indexed non-doc cases
+# to run against the stub, at least the original cohort of 45. A narrow
+# --only selection reports missing coverage without enforcing that gate.
 #
 # A quarter of the cases are held out (split "held"): never tune a brief,
 # a check or a rule on them. Their score prints on a line of its own, and
@@ -103,6 +105,9 @@ HELD_N, HELD_SHA = 21, "96bda9a227653584"
 # checks a replay leaves out: the time it took is the stub's, and the
 # files a case left are the live run's
 REPLAY_SKIPS = ("first_s", "total_s", "after", "after_not", "line_runs")
+# The baseline had 45 indexed cases using stable inputs. Deleting both
+# a recording and its index entry must not silently reduce that floor.
+REPLAY_MIN = 45
 REPLAY_CHUNK = 12        # characters a streamed delta carries
 REPLAY_LIMIT = 120       # seconds a replayed case may take: no model waits
 TOKEN = "replay-token"
@@ -903,10 +908,13 @@ def read_replies(path):
     "finish"} each (wire's SPARK_RECORD tap writes one line a reply)."""
     out = []
     with open(path, encoding="utf-8") as f:
-        for line in f:
+        for n, line in enumerate(f, 1):
             if line.strip():
                 r = json.loads(line)
-                out.append({"content": str(r.get("content") or ""), "finish": r.get("finish") or "stop"})
+                if not isinstance(r, dict) or not isinstance(r.get("content"), str) \
+                        or not isinstance(r.get("finish"), (str, type(None))):
+                    raise ValueError("invalid reply at line %d" % n)
+                out.append({"content": r["content"], "finish": r.get("finish") or "stop"})
     return out
 
 
@@ -1005,7 +1013,15 @@ def keep_run(d, dest=REPLIES):
         if any(w for _c, w in grade(case, rec, works.get(cid, ""))):
             left.append((cid, "failed"))
             continue
-        if not os.path.exists(replies) or not read_replies(replies):
+        if not os.path.exists(replies):
+            left.append((cid, "no recording"))
+            continue
+        try:
+            recorded = read_replies(replies)
+        except (OSError, ValueError):
+            left.append((cid, "invalid recording"))
+            continue
+        if not recorded:
             left.append((cid, "no recording"))
             continue
         with open(replies, encoding="utf-8") as f:
@@ -1129,9 +1145,104 @@ def replay_env(home, url):
     return env
 
 
+def replay_plan(cases, index, replies_dir, repo):
+    """The playable cases, omissions by ID, and the required cohort.
+    Derive the cohort from the existing index, not the file count."""
+    todo, omitted, required = [], {}, set()
+    for case in cases:
+        cid = case["id"]
+        path = os.path.join(replies_dir, cid + ".jsonl")
+        docs = docs_of(case)
+        if cid in index and not docs:
+            required.add(cid)
+        why = not_replayed(case) or identity_reply(case)
+        if why:
+            omitted[cid] = ("live-only", why)
+            continue
+        if cid not in index:
+            if os.path.exists(path):
+                omitted[cid] = ("invalid recording", "not in the replay index")
+            else:
+                omitted[cid] = ("not recorded", "no recording has been kept")
+            continue
+        meta = index[cid]
+        hashes = meta.get("docs") if isinstance(meta, dict) else None
+        if not isinstance(hashes, dict) or set(hashes) != set(docs) or any(
+                not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{64}", sha) for sha in hashes.values()):
+            omitted[cid] = ("invalid recording", "invalid document metadata in the replay index")
+            continue
+        try:
+            replies = read_replies(path)
+        except FileNotFoundError:
+            omitted[cid] = ("missing recording", "indexed reply file is missing")
+            continue
+        except (OSError, ValueError):
+            omitted[cid] = ("invalid recording", "cannot read the indexed reply file")
+            continue
+        if not replies:
+            omitted[cid] = ("invalid recording", "indexed reply file is empty")
+            continue
+        # Docs are live product inputs that change independently of the
+        # recording. Keep the result visible, but don't make staleness a
+        # required case or let it stand in for one.
+        changed = [doc for doc in docs if not os.path.isfile(os.path.join(repo, doc))
+                   or _sha(os.path.join(repo, doc)) != hashes[doc]]
+        if changed:
+            omitted[cid] = ("stale docs", "%s changed since the recording -- record it again" % changed[0])
+            continue
+        todo.append((case, replies))
+    return todo, omitted, required
+
+
+def run_replay(todo, verbose):
+    recs, works = {}, {}
+    with tempfile.TemporaryDirectory(prefix="use-cases-replay-") as root, Replay() as srv:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            home = os.path.join(root, "home")
+            env = replay_env(home, "http://127.0.0.1:%d" % srv.server_address[1])
+            # the tree's spark, run by this python (as smoke runs it): one
+            # path for $SPARK, whatever the case's command line splits
+            wrapper = os.path.join(root, "spark")
+            _write(wrapper, '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, SPARK))
+            os.chmod(wrapper, 0o755)
+            base = setup(os.path.join(root, "base"))
+            for case, replies in todo:
+                cid = case["id"]
+                srv.load(replies)
+                work = case_dir(base, os.path.join(root, "cases"), cid)
+                works[cid] = work
+                rec = run_case(case, work, wrapper, verbose, env=env, limit=REPLAY_LIMIT)
+                if srv.ran_out:
+                    rec["ran_out"] = srv.ran_out
+                rec["replies_served"] = srv.served
+                recs[cid] = rec
+            failed = table([c for c, _ in todo], recs, works, verbose, replay=True)
+        finally:
+            srv.shutdown()
+    return failed, recs
+
+
+def replay_coverage(required, omitted, recs, minimum=REPLAY_MIN):
+    """Required cases must run and actually exercise the replay stub."""
+    problems, proved = [], 0
+    if len(required) < minimum:
+        problems.append("only %d required cases are indexed; need at least %d" % (len(required), minimum))
+    for cid in sorted(required):
+        rec = recs.get(cid, {})
+        if cid in omitted:
+            problems.append("%s: %s (%s)" % (cid, *omitted[cid]))
+        elif rec.get("skipped"):
+            problems.append("%s: runtime skip (%s)" % (cid, rec["skipped"]))
+        elif not rec.get("replies_served"):
+            problems.append("%s: no recorded reply served" % cid)
+        else:
+            proved += 1
+    return proved, problems
+
+
 def cmd_replay(argv):
-    """The recorded cases again, against the replay stub: no model, no
-    network but loopback. Exit 1 when one fails."""
+    """Pass the replay fixtures and full coverage gate; --only is exploratory."""
     verbose = "-v" in argv
     argv = [a for a in argv if a != "-v"]
     only = None
@@ -1139,61 +1250,35 @@ def cmd_replay(argv):
         only = argv[1]
     elif argv:
         die("replay takes --only ID,ID and -v")
-    cases = select(load_cases(), only=only)
+    cases = load_cases()
+    ids = {c["id"] for c in cases}
+    if only is not None:
+        unknown = set(only.split(",")) - ids
+        if unknown:
+            die("unknown replay case in --only: %s" % ", ".join(sorted(cid or "(empty)" for cid in unknown)))
     try:
-        index = json.load(open(os.path.join(REPLIES, "index.json"), encoding="utf-8"))
+        with open(os.path.join(REPLIES, "index.json"), encoding="utf-8") as f:
+            index = json.load(f)
     except (OSError, ValueError):
-        index = {}
-    todo, why_not, none = [], {}, 0
-    for case in cases:
-        why = not_replayed(case)
-        if why:
-            why_not.setdefault(why, []).append(case["id"])
-        elif not os.path.exists(os.path.join(REPLIES, case["id"] + ".jsonl")):
-            none += 1
-        else:
-            todo.append(case)
-    if not todo:
-        print("* replay: no recording yet -- record them where a model answers: "
-              "run --record --out DIR, then keep DIR")
-        return 0
-    srv = Replay()
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    root = tempfile.mkdtemp(prefix="use-cases-replay-")
-    try:
-        home = os.path.join(root, "home")
-        env = replay_env(home, "http://127.0.0.1:%d" % srv.server_address[1])
-        # the tree's spark, run by this python (as smoke runs it): one
-        # path for $SPARK, whatever the case's command line splits
-        wrapper = os.path.join(root, "spark")
-        _write(wrapper, '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, SPARK))
-        os.chmod(wrapper, 0o755)
-        base = setup(os.path.join(root, "base"))
-        print("* replay: %d recorded case%s, no model" % (len(todo), "" if len(todo) == 1 else "s"), flush=True)
-        recs, works = {}, {}
-        for case in todo:
-            cid = case["id"]
-            changed = [doc for doc, sha in index.get(cid, {}).get("docs", {}).items()
-                       if not os.path.exists(os.path.join(REPO, doc)) or _sha(os.path.join(REPO, doc)) != sha]
-            if changed:
-                recs[cid] = {"id": cid, "skipped": "%s changed since the recording -- record it again" % changed[0]}
-                continue
-            srv.load(read_replies(os.path.join(REPLIES, cid + ".jsonl")))
-            work = case_dir(base, os.path.join(root, "cases"), cid)
-            works[cid] = work
-            rec = run_case(case, work, wrapper, verbose, env=env, limit=REPLAY_LIMIT)
-            if srv.ran_out:
-                rec["ran_out"] = srv.ran_out
-            recs[cid] = rec
-        failed = table(todo, recs, works, verbose, replay=True)
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        shutil.rmtree(root, ignore_errors=True)
-    for why, ids in sorted(why_not.items()):
-        print("  not replayed (%s): %d" % (why, len(ids)))
-    if none:
-        print("  no recording yet: %d" % none)
+        die("cannot read the replay index")
+    if not isinstance(index, dict) or set(index) - ids:
+        die("invalid replay index: expected an object keyed by known case IDs")
+    todo, omitted, required = replay_plan(select(cases, only=only), index, REPLIES, REPO)
+    print("* replay: %d ready, no model%s" % (len(todo), " (exploratory selection)" if only is not None else ""), flush=True)
+    failed, recs = run_replay(todo, verbose) if todo else (0, {})
+    by_status = {}
+    for cid, (status, reason) in omitted.items():
+        by_status.setdefault(status, []).append(cid)
+        if verbose or status != "live-only" or only is not None:
+            print("  %-18s %-18s %s" % (status, cid, reason))
+    for status, skipped in sorted(by_status.items()):
+        print("  %s: %d" % (status, len(skipped)))
+    if only is None:
+        proved, problems = replay_coverage(required, omitted, recs)
+        print("  required: %d/%d exercised the stub (minimum %d)" % (proved, len(required), REPLAY_MIN))
+        for problem in problems:
+            print("  FAIL  required replay: %s" % problem)
+        return 1 if failed or problems else 0
     return 1 if failed else 0
 
 
@@ -1281,11 +1366,62 @@ def cmd_selftest(_argv):
         print("  FAIL  the %d held-out cases are not the frozen ones (now %d, %s): a held case is never "
               "reworded, added or dropped" % ((HELD_N,) + held_sha(cases)))
     bad += _stub_selftest()
+    bad += _replay_coverage_selftest()
     bad += _after_selftest()
     bad += _keep_selftest()
     shutil.rmtree(work, ignore_errors=True)
     print("* selftest: %d checks proved, %d cases read, %s" % (len(trials) + 6, len(cases), "ok" if not bad else "%d wrong" % bad))
     return 1 if bad else 0
+
+
+def _replay_coverage_selftest():
+    """A full replay cannot pass on missing coverage; docs and live cases
+    do not count toward it."""
+    commands = {"stale": "$SPARK read < README.md", "live": "$SPARK watch < notes.txt",
+                "identity": "$SPARK explain < notes.txt"}
+    cases = [{"id": cid, "cmd": commands.get(cid, "$SPARK read < notes.txt"),
+              **({"sigint_after": 1} if cid == "live" else {})}
+             for cid in ("ready", "stale", "live", "identity", "new", "missing", "bad", "empty")]
+    index = {cid: {"docs": {}} for cid in ("ready", "missing", "bad", "empty")}
+    with tempfile.TemporaryDirectory(prefix="replay-coverage-") as root:
+        doc = os.path.join(root, "README.md")
+        _write(doc, "old doc\n")
+        index["stale"] = {"docs": {"README.md": _sha(doc)}}
+        _write(doc, "new doc\n")
+        for cid in ("ready", "stale"):
+            _write(os.path.join(root, cid + ".jsonl"), '{"content":"reply","finish":"stop"}\n')
+        _write(os.path.join(root, "bad.jsonl"), '{"content":3}\n')
+        _write(os.path.join(root, "empty.jsonl"), "\n")
+        todo, omitted, required = replay_plan(cases, index, root, root)
+        no_index_rec = replay_plan(cases, {}, root, root)
+
+    recs = {"ready": {"replies_served": 1}}
+    proved, problems = replay_coverage(required, omitted, recs, minimum=4)
+    trials = (
+        ([case["id"] for case, _ in todo] == ["ready"], "only the usable fixture is queued"),
+        ({cid: status for cid, (status, _) in omitted.items()} == {
+            "stale": "stale docs", "live": "live-only", "identity": "live-only", "new": "not recorded",
+            "missing": "missing recording", "bad": "invalid recording", "empty": "invalid recording"},
+         "stale, live-only, unrecorded, missing and invalid are distinct"),
+        (required == {"ready", "missing", "bad", "empty"} and proved == 1 and len(problems) == 3,
+         "missing, invalid or empty required fixtures cannot be counted"),
+        (no_index_rec[1]["ready"][0] == "invalid recording" and not no_index_rec[2]
+         and bool(replay_coverage(no_index_rec[2], no_index_rec[1], {}, minimum=1)[1]),
+         "an empty index cannot drop required coverage even if files still exist"),
+        (bool(replay_coverage({"ready"}, {}, recs, minimum=2)[1]),
+         "removing both a recording and its index entry cannot shrink below the floor"),
+        (bool(replay_coverage({"ready"}, {}, {"ready": {"skipped": "not here", "replies_served": 1}}, minimum=1)[1]),
+         "a runtime skip cannot replace required coverage"),
+        (bool(replay_coverage({"ready"}, {}, {"ready": {"replies_served": 0}}, minimum=1)[1]),
+         "a process that never used its reply is not proof"),
+        (replay_coverage({"ready"}, omitted, recs, minimum=1) == (1, []),
+         "a completed required case can pass without stale docs or live-only cases"),
+    )
+    for good, what in trials:
+        if not good:
+            print("  FAIL  replay coverage: %s" % what)
+    print("  replay coverage: %d/%d checks" % (sum(good for good, _ in trials), len(trials)))
+    return sum(not good for good, _ in trials)
 
 
 def _after_selftest():
