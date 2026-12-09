@@ -153,19 +153,18 @@ rc=0; out=$(EXPECTED_COMMIT="$vc" SPARK_URL="$verified_url" SPARK_HOME="$T/verif
 
 # Model someone populating the destination after the initial check. The
 # staged release is not nested under their directory or allowed to run.
-mkdir "$T/late-git"
-real_git=$(command -v git)
-cat > "$T/late-git/git" <<'EOF'
+# A fixture-local checkout hook works even when get prepends Homebrew
+# to PATH on macOS. --no-checkout keeps the hook dormant until the
+# staged release checkout; the refusal proves the late directory existed.
+mkdir -p "$T/late-template/hooks"
+cat > "$T/late-template/hooks/post-checkout" <<'EOF'
 #!/bin/sh
 set -eu
-if [ "${1:-}" = --no-replace-objects ] && [ "${2:-}" = -C ] && [ "${4:-}" = checkout ]; then
-    mkdir "$SPARK_HOME"
-    echo keep > "$SPARK_HOME/file"
-fi
-exec "$REAL_GIT" "$@"
+mkdir "$SPARK_HOME"
+echo keep > "$SPARK_HOME/file"
 EOF
-chmod +x "$T/late-git/git"
-rc=0; out=$(REAL_GIT="$real_git" PATH="$T/late-git:$PATH" EXPECTED_COMMIT="$vc" \
+chmod +x "$T/late-template/hooks/post-checkout"
+rc=0; out=$(GIT_TEMPLATE_DIR="$T/late-template" EXPECTED_COMMIT="$vc" \
     SPARK_URL="$verified_url" SPARK_HOME="$T/late" sh "$REPO/get" 2>&1 < /dev/null) || rc=$?; note "$out"
 [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q 'cannot install at' \
     && [ "$(ls -A "$T/late")" = file ] && [ "$(cat "$T/late/file")" = keep ] \
