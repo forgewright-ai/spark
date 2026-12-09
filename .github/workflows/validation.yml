@@ -48,6 +48,7 @@ jobs:
         # Ubuntu 24.04 also bars unprivileged user namespaces by AppArmor,
         # and that bar is lifted for this job alone.
         run: |
+          sudo apt-get update -qq
           sudo apt-get install -y -qq meson ninja-build libcap-dev >/dev/null
           d=$(mktemp -d)
           curl -fsSL --retry 3 -o "$d/bwrap.tar.xz" \
