@@ -123,9 +123,10 @@ def free_port():
             s.close()
 
 
-def req(url, method, path, body=None, headers=None, timeout=10):
+def req(url, method, path, body=None, headers=None, timeout=10, observation=None):
     """(status, headers, bytes) over one HTTP/1.0-friendly connection; a
-    Host header given here replaces the automatic one."""
+    Host header given here replaces the automatic one. The chat timing
+    fixture passes a dict to capture client-observed SSE arrivals."""
     u = urllib.parse.urlsplit(url)
     c = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
     h = dict(headers or {})
@@ -134,8 +135,16 @@ def req(url, method, path, body=None, headers=None, timeout=10):
         data = json.dumps(body).encode()
         h.setdefault("Content-Type", "application/json")
     try:
+        started = time.monotonic() if observation is not None else None
         c.request(method, path, data, h)
         r = c.getresponse()
+        if observation is not None:
+            mime = r.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+            if r.status == 200 and mime == "text/event-stream":
+                raw, timing = observe_chat(r, started)
+                observation.update(timing)
+                return r.status, dict(r.getheaders()), raw
+            observation.update(outcome="not_sse", first_content_delta_ms=None, done_event_ms=None)
         return r.status, dict(r.getheaders()), r.read()
     finally:
         c.close()
@@ -175,6 +184,88 @@ def sse(raw):
                 pass
             out.append((ev, d))
     return out
+
+
+def observe_chat(response, started, clock=time.monotonic):
+    """Time completed native chat SSE frames as read by the HTTP client.
+
+    This is caller round-trip, not server token generation or browser paint.
+    No answer text enters the timing record. EOF never dispatches a partial
+    frame. The retained fixture body is bounded and used by the existing
+    content assertions, not by the timing report.
+    """
+    body = bytearray()
+    start, limit = 0, 1024 * 1024
+    first = done = None
+    terminal = None
+    while True:
+        line = response.readline(limit - len(body) + 1)
+        if not line:
+            break
+        body.extend(line)
+        if len(body) > limit:
+            raise ValueError("chat observation exceeds the fixture byte limit")
+        if line not in (b"\n", b"\r\n"):
+            continue
+        arrived = round(1000 * (clock() - started), 3)
+        frame = bytes(body[start:]).replace(b"\r\n", b"\n")
+        start = len(body)
+        for event, data in sse(frame):
+            if terminal is not None or not isinstance(data, dict):
+                continue
+            if event == "delta" and first is None:
+                content = data.get("t")
+                if isinstance(content, str) and content.strip():
+                    first = arrived
+            elif event == "done":
+                terminal, done = "done", arrived
+            elif event == "error":
+                terminal = "error"
+    outcome = terminal or "incomplete"
+    if terminal == "done":
+        outcome = "complete" if first is not None else "no_content"
+    return bytes(body), {"outcome": outcome, "first_content_delta_ms": first, "done_event_ms": done}
+
+
+def chat_observation_cases(ok):
+    """A fake clock distinguishes open, empty, partial and complete frames."""
+    def capture(parts):
+        now = 10
+        lines = iter(parts)
+
+        class Response:
+            def readline(self, _size):
+                nonlocal now
+                offset, line = next(lines, (0, b""))
+                now += offset
+                return line
+
+        return observe_chat(Response(), now, clock=lambda: now)
+
+    first_controls = [(0, b": connected\n"), (0, b"\n"), (0, b"event: queued\n"),
+                      (0.1, b"data: {}\n"), (0, b"\n"), (0, b"event: delta\n"),
+                      (0.1, b'data: {"t": "   "}\n'), (0, b"\n")]
+    answer = [(0.1, b"event: delta\n"), (0, b'data: {"t": "fixture answer"}\n'), (0.1, b"\n")]
+    terminal = [(0.2, b"event: done\n"), (0, b"data: {}\n"), (0.1, b"\n")]
+    raw, timing = capture(first_controls + answer + terminal)
+    ok(b"fixture answer" in raw and timing == {"outcome": "complete", "first_content_delta_ms": 400.0,
+                                               "done_event_ms": 700.0},
+       "chat timing: ignores control/whitespace and waits for a delivered content frame", timing)
+    ok(capture(first_controls + terminal)[1] ==
+       {"outcome": "no_content", "first_content_delta_ms": None, "done_event_ms": 500.0},
+       "chat timing: a done without content does not invent a first delta")
+    ok(capture(first_controls + answer[:-1])[1] ==
+       {"outcome": "incomplete", "first_content_delta_ms": None, "done_event_ms": None},
+       "chat timing: EOF after a partial frame is not a delivered delta")
+    ok(capture(answer + [(0, b"event: error\n"), (0, b"data: {}\n"), (0, b"\n")] + terminal)[1] ==
+       {"outcome": "error", "first_content_delta_ms": 200.0, "done_event_ms": None},
+       "chat timing: an error after content is not a successful completion")
+    try:
+        observe_chat(io.BytesIO(b"x" * (1024 * 1024 + 1)), 0)
+    except ValueError:
+        ok(True, "chat timing: the retained fixture body has a byte limit")
+    else:
+        ok(False, "chat timing: the retained fixture body has a byte limit")
 
 
 def transport_boundary(ok):
@@ -1421,6 +1512,7 @@ def main():
         print("  %s %s%s" % ("ok  " if cond else "FAIL", what, ("   " + str(extra)[:300]) if extra and not cond else ""))
         fails += not cond
 
+    chat_observation_cases(ok)
     transport_boundary(ok)
     generation_admission(ok)
     reply_interruptions(ok)
@@ -1948,7 +2040,14 @@ def main():
             st, _, raw = req(url, "GET", "/api/threads?n=30", headers=bearer)
             ok(st == 200 and json.loads(raw) == {"threads": []}, "/api/threads: empty at first", raw[:100])
             SEEN.clear()
-            st, h, raw = req(url, "POST", "/api/chat", {"text": "count"}, headers=post, timeout=30)
+            observation = {"schema": 1, "kind": "fixture", "workload": "native_forge_chat",
+                           "held_out_quality": "not_run"}
+            st, h, raw = req(url, "POST", "/api/chat", {"text": "count"}, headers=post, timeout=30,
+                             observation=observation)
+            print("chat-observation: " + json.dumps(observation, sort_keys=True))
+            first, done_ms = observation["first_content_delta_ms"], observation["done_event_ms"]
+            ok(observation["outcome"] == "complete" and first is not None and done_ms is not None and done_ms >= first >= 0,
+               "chat timing: content and done reached the loopback fixture client in order", observation)
             evs = sse(raw)
             deltas = "".join(d["t"] for e, d in evs if e == "delta")
             done = [d for e, d in evs if e == "done"]

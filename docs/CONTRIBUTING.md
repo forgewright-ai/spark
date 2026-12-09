@@ -141,6 +141,14 @@ spot checks, but does not establish full coverage. The live run is
 held-out quality, like the line audition's, and only it says how a
 model answers today.
 
+Forge smoke's `chat-observation:` JSON is fixture evidence, not a model
+latency result. The clock runs from just before the HTTP request to the
+first complete native SSE delta with non-whitespace reply text, and
+separately to the completed done frame. It does not count headers,
+queue events, blank or partial deltas, or EOF as completion. It holds
+no text or addresses. This is neither engine first-token time nor time
+to paint a browser or prompt-line response.
+
 ## Branch model
 
 `main` is development. A git tag signed by a release key, a line in
