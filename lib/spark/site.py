@@ -611,6 +611,9 @@ def cmd_client(args):
 
 
 def _login_hint(url):
+    from . import wire
+    if not wire.private_forge_transport(url):
+        return wire.FORGE_TLS_HINT
     host = urlsplit(url).hostname or url
     return "spark user add NAME on %s, then spark user login NAME here" % host
 

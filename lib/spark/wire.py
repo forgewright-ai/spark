@@ -4,6 +4,7 @@
 # in its own slot). Nothing here spawns anything.
 
 import collections
+import ipaddress
 import json
 import os
 import re
@@ -55,28 +56,34 @@ def _origin(url):
 
 
 class _OriginRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect carrying a bearer is followed only on the origin the
+    """A private Forge request or a bearer stays on the origin the
     request went to. Any other target is refused as the HTTP error the
     redirect was: the caller sees the status, and the request counts
     as sent, since it did leave, to the configured origin."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if req.has_header("Authorization"):
+        private = getattr(req, "_spark_private_forge", False)
+        if private or req.has_header("Authorization"):
             try:
                 same = _origin(req.full_url) == _origin(newurl)
             except ValueError:
                 same = False
             if not same:
                 raise urllib.error.HTTPError(req.full_url, code, REDIRECT_REFUSED, headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if private and redirected is not None:
+            redirected._spark_private_forge = True
+        return redirected
 
 
 # Installed once, on the opener every urlopen in the process uses (cli
-# imports wire): no call site has to remember. A request without a
-# bearer keeps urllib's own rules. The trust handler is spark's https:
+# imports wire). A public request without a bearer keeps urllib's
+# own rules. The trust handler is spark's https:
 # the system store plus SPARK_CA_FILE and the roots saved for a host,
 # and a pinned connection where a host's saved file is a leaf (tls.py).
 urllib.request.install_opener(urllib.request.build_opener(_OriginRedirect(), tls.HANDLER))
+# Local Forge conversations and tokens must not reach an environment/system proxy.
+_LOCAL_FORGE = urllib.request.build_opener(urllib.request.ProxyHandler({}), _OriginRedirect())
 
 
 # ------------------------------------------------------------------ token
@@ -95,6 +102,44 @@ def same_origin(url, bound):
         return _origin(url) == _origin(bound)
     except ValueError:
         return False
+
+
+def loopback_host(host):
+    """A loopback IP literal or localhost, never a LAN address or DNS alias."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+FORGE_TLS_HINT = "remote Forge conversations and tokens need HTTPS -- configure HTTPS on the serving machine, then run spark client HTTPS_URL"
+
+
+def private_forge_transport(url):
+    """The HTTPS opener verifies certificates. Plain HTTP is for loopback only."""
+    try:
+        scheme, host, _ = _origin(url)
+    except ValueError:
+        return False
+    return scheme == "https" or loopback_host(host)
+
+
+class ForgeTransportError(OSError):
+    """A local policy refusal, not a failed connection or a sent request."""
+
+
+def open_request(req, timeout, *, forge=False):
+    """A known Forge's account, store and model requests are private even
+    without a token. Public discovery uses forge_health, not this path."""
+    if forge:
+        if not private_forge_transport(req.full_url):
+            raise ForgeTransportError(FORGE_TLS_HINT)
+        req._spark_private_forge = True  # also constrain redirects without a bearer
+        if req.type == "http":
+            return _LOCAL_FORGE.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def _read_file(path):
@@ -142,6 +187,8 @@ def account_token(cfg, url):
     """Only the matching personal login (never the administrator's token).
     Legacy logins retain local use, but remote use needs an explicit login."""
     from . import users
+    if not private_forge_transport(url):
+        return ""
     name, token, origin = users.login_record()
     if not token:
         return ""
@@ -159,6 +206,8 @@ def account_token(cfg, url):
 def forge_token(cfg, url):
     """A peer needs its own login or explicit override. The local admin file
     is only for this machine's Forge, never for a discovered Forge."""
+    if not private_forge_transport(url):
+        return ""
     target = _env_target()
     value = os.environ.get("SPARK_FORGE_TOKEN")
     if value and (same_origin(url, target) if target else _local_forge(cfg, url)):
@@ -205,6 +254,8 @@ def request_headers(cfg, url, forge=False):
 
 def _auth_hint(cfg, url, forge):
     if forge:
+        if not private_forge_transport(url):
+            return FORGE_TLS_HINT
         return "token refused by %s -- spark user login NAME" % url
     if plain(cfg) or (cfg.client and same_origin(url, cfg.peer_ai_url)):
         return "the engine refused the key -- spark client URL --key-file FILE"
@@ -312,7 +363,7 @@ def models(cfg, url, timeout=HEALTH_TIMEOUT, forge=False):
     BrainError(auth) when the token is refused; [] when nothing answers."""
     try:
         req = urllib.request.Request(url + "/v1/models", headers=request_headers(cfg, url, forge=forge))
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with open_request(req, timeout, forge=forge) as r:
             d = _plain_tree(json.load(r))
         out = []
         for e in d["data"]:
@@ -348,8 +399,6 @@ def dest_of(url):
     """Where a request goes, as the turn record keeps it: `host:port` of
     the URL (the host alone when it names no port), or `local` when the
     host is loopback. A label, never a path, never a token."""
-    import ipaddress
-    import urllib.parse
     try:
         u = urllib.parse.urlsplit(url)
         host, port = (u.hostname or "").lower(), u.port
@@ -694,7 +743,9 @@ def _send(cfg, url, data, timeout, forge=False, sent=None):
     this machine either way. A server nothing reached is not a send."""
     req = urllib.request.Request(url + "/v1/chat/completions", data=data, headers=request_headers(cfg, url, forge=forge))
     try:
-        r = urllib.request.urlopen(req, timeout=timeout)
+        r = open_request(req, timeout, forge=forge)
+    except ForgeTransportError as e:
+        raise BrainError("auth", str(e))  # do not re-resolve elsewhere or count a send
     except urllib.error.HTTPError as e:
         if sent is not None:
             sent(_sent(url, data))

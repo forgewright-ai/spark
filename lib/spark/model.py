@@ -81,7 +81,7 @@ def peer_models(cfg):
         return None
     try:
         req = Request(cfg.peer_ai_url.rstrip("/") + "/api/models", headers=wire.request_headers(cfg, cfg.peer_ai_url, forge=True))
-        with urlopen(req, timeout=wire.HEALTH_TIMEOUT) as r:
+        with wire.open_request(req, wire.HEALTH_TIMEOUT, forge=True) as r:
             d = json.load(r)
         return d if isinstance(d, dict) and isinstance(d.get("models"), list) else None
     except (HTTPError, URLError, OSError, ValueError):

@@ -158,7 +158,7 @@ Option-s on a Mac):
     `/read @notes.txt what is due` answers from the file.
 12. See [Phone use](docs/INSTALL.md#5-other-machines-and-your-phone)
     before using `spark serve --login` on a phone. The QR holds an admin
-    token. The page uses plain HTTP until you configure HTTPS there;
+    token. A phone needs HTTPS on the page;
     `spark serve https` only reports certificate status.
 
 ## Apps
@@ -259,8 +259,7 @@ it on a new install. What each command sends:
 - `awaken`: the temperament you chose, once.
 
 `spark stats --sends` counts what left this machine, by destination
-and day. The page shows the same under activity, and under a user's
-settings.
+and day. Only the admin sees those numbers on the page, under activity.
 
 `read`, `do`, `recall` and `edit ? --source` replace secrets with
 `[held]`. They
@@ -270,10 +269,9 @@ file or JSON), a long base64 run, a one-time code and a link token. The
 other commands send the text as it is.
 
 Setup starts the model engine, the page server and a health check. The
-page listens on one LAN address with a token. Between machines, traffic
-is plain HTTP until you [configure
-HTTPS](docs/INSTALL.md#https-for-the-page). Anyone on your
-network can read plain HTTP, including tokens. `spark serve https`
+page answers on this machine only by default. Other devices need HTTPS
+for the page. [Configure HTTPS](docs/INSTALL.md#https-for-the-page)
+before sharing a token or scanning a login QR. `spark serve https`
 only reports certificate status.
 
 spark downloads itself, the llama.cpp engine and the voice from
@@ -287,7 +285,8 @@ moves forward. A clone on `main` is not checked.
 
 ## On this machine
 
-- The server listens on one LAN address and needs a token.
+- The page listens on loopback by default. Configuring HTTPS lets it
+  serve one LAN address. The model engine has its own bind settings.
 - An ordinary user's token opens that user's chat and store. The admin
   token can run commands on this machine. With passwordless sudo, that
   means root. Keep tokens and login QR codes private.

@@ -127,7 +127,7 @@ THE SERVER AND OTHER MACHINES
   spark client [URL|off]          another machine's model; off: your own again
   spark client URL --key-file F   use your own llama-server, its key in F
   spark client URL --pin FP       trust that page's certificate (or --ca FILE)
-  Traffic between machines is plain HTTP unless the page has a certificate.
+  The page is local only until you configure HTTPS for other devices.
   The admin token can run any command on the machine.
 
 THE PAGE (open the address spark serve --login prints)

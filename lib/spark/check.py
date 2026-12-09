@@ -808,7 +808,7 @@ def _peer_status(cfg, path):
     headers = {"Authorization": "Bearer " + token} if token else {}
     try:
         req = urllib.request.Request(cfg.peer_ai_url.rstrip("/") + path, headers=headers)
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with wire.open_request(req, 5, forge=True) as r:
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
@@ -873,7 +873,11 @@ def row_https(ctx):
         days = int(tls.days_left(pc[1])) if pc and pc[1]["not_after"] else -1
         return ok("%s trusted%s" % (host, ", %d days left" % days if days >= 0 else ""))
     if not cfg.forge_cert:
-        return na("plain http", "spark serve https CERT KEY, or spark serve https own")
+        from .wire import loopback_host
+        remedy = "spark serve https CERT KEY, or spark serve https own"
+        if cfg.forge_host and not loopback_host(cfg.forge_host.lower()):
+            return warn("configured page address needs https", remedy + "; or clear SPARK_FORGE_HOST for local use")
+        return na("configured for local http only", remedy)
     own = tls.is_own(cfg.forge_cert)
     again = "spark serve https own" if own else "spark serve https CERT KEY"
     try:
