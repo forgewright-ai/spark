@@ -2100,12 +2100,32 @@ and may change freely.
    {kind: timeout, hint, retry_after: 1}`. No inference or new thread
    starts for either. Waiting sockets are checked every 0.2 seconds and
    again at handoff; cancellation, expiry and completion free their
-   slots. This deadline bounds waiting only; the running generation
-   keeps its existing limits. The two-request allowance keeps one active
+   slots. This deadline bounds waiting only, not the active reply.
+   The two-request allowance keeps one active
    turn plus one queued turn. Four waiters use the existing small
    event-stream budget as a starting point, leaving most of the 64
    connections for other routes. Thirty seconds matches the HTTP socket
    timeout. No model parallelism changes.
+
+   After HTTP headers, the response body has 30 minutes and 8 MiB.
+   SSE has at most 32,768 lines and 256 KiB per frame, including line
+   endings. The idle socket timeout
+   still applies between reads. These limits cover the terminal and the
+   page's v1 proxy, including a reply sent as one JSON object. Reads of
+   `/v1/models`, `/props` and `/api/health` by `wire` use 1 MiB and
+   at most 30 seconds. An HTTP generation error's detail uses
+   16 KiB and at most 5 seconds. Neither exceeds its caller's timeout.
+   Allowed redirects discard the intermediate body without reading it.
+   The deadline interrupts the upstream socket, not DNS, connection
+   setup, response headers or a blocked write to the reader. During a
+   page generation, the body reader also checks for transport hangup
+   every 0.2 seconds. A closed or reset downstream connection need not
+   wait for the model to emit another token. A connected but idle
+   reader, including one with pending TLS bytes, is not a disconnect.
+   A cut, disconnected or expired response frees its slot. The proxy
+   sends no success marker after a cut. A connected reader gets an
+   error. Earlier tokens remain a partial answer, not a completed turn.
+
    Every JSON and SSE answer carries `X-Content-Type-Options:
    nosniff`. `POST /api/soul` writes an audit record too. Every admin
    action is one sealed record in the box account's `audit`

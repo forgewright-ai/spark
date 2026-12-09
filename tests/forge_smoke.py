@@ -262,8 +262,8 @@ def generation_admission(ok):
         stack.enter_context(patch.object(wire, '_post', side_effect=post))
         stack.enter_context(patch.object(do, 'propose', side_effect=propose))
 
-        def request(route, name, owner='admin', stream=False, broken=False):
-            sock, peer = socket.socketpair()
+        def request(route, name, owner='admin', stream=False, broken=False, pair=None):
+            sock, peer = pair or socket.socketpair()
             stack.callback(sock.close)
             stack.callback(peer.close)
             h = object.__new__(fs.Handler)
@@ -387,6 +387,117 @@ def generation_admission(ok):
         t.join(2)
         ok(calls[-2:] == ['write-failed', 'after-write'] and not server.generations.waiting
            and server.generations.active is None, 'failed output releases the slot')
+        # Ordinary finite upstream responses, with deliberately tiny
+        # limits. A long pause after headers uses a real HTTP socket.
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import urllib.request
+        import select
+        paused, finish = threading.Event(), threading.Event()
+        complete = {"/" + name + "-" + ending: eol.join((b"data: {}", b"", marker, b"", b""))
+                    for name, marker in (("spaced", b"data: [DONE]"), ("compact", b"data:[DONE]"))
+                    for ending, eol in (("lf", b"\n"), ("crlf", b"\r\n"))}
+        # A different field name or payload must not swallow the following event.
+        complete["/marker-like"] = b" data:[DONE]\n\ndata:[DONE] \n\ndata: following\n\ndata:[DONE]\n\n"
+
+        class Replies(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                sse = self.path in ("/pause", "/disconnect", "/frame", "/lines") or self.path in complete
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream" if sse else "application/json")
+                self.end_headers()
+                if self.path in ("/pause", "/disconnect"):
+                    self.wfile.write(b"data: first\n\n")
+                    self.wfile.flush()
+                    paused.set()
+                    if self.path == "/pause":
+                        for _ in range(3):
+                            if finish.wait(0.04):
+                                return
+                            self.wfile.write(b": progress\n\n")
+                            self.wfile.flush()
+                    finish.wait(3)
+                    return
+                bodies = {"/frame": b"data: first\n\n" + b"data: " + b"x" * 80 + b"\n\n",
+                          "/lines": b": ping\n\n" * 10, "/whole": b"x" * 400, "/next": b"{}"}
+                self.wfile.write(complete[self.path] if self.path in complete else bodies[self.path])
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Replies) as source:
+            runner = threading.Thread(target=source.serve_forever, daemon=True)
+            runner.start()
+            def open_sample(cfg, up, body, timeout, stream):
+                path = body["messages"][0]["content"]
+                return urllib.request.urlopen("http://127.0.0.1:%d/%s" % (source.server_port, path), timeout=4)
+
+            try:
+                with patch.object(fs, "GENERATION_TIMEOUT", 3), patch.object(wire, "_post", side_effect=open_sample), \
+                     patch.object(wire, "BODY_SECONDS", 0.4), \
+                     patch.object(wire, "REPLY_BYTES", 300), patch.object(wire, "FRAME_BYTES", 60), patch.object(wire, "FRAME_LINES", 8):
+                    h, _, slow = request("v1_chat", "pause", stream=True)
+                    assert paused.wait(2)
+                    next_h, _, next_turn = request("v1_chat", "next")
+                    queued(1)
+                    slow.join(2)
+                    next_turn.join(1)
+                    output = h.wfile.getvalue()
+                    ok(not slow.is_alive() and b"first" in output and b'"timeout"' in output and b"[DONE]" not in output
+                       and next_h.wfile.getvalue() == b"{}" and not next_turn.is_alive(),
+                       "the active body deadline interrupts a paused real socket; the queued generation completes")
+                    for path, expected in complete.items():
+                        h, _, work = request("v1_chat", path[1:], stream=True)
+                        work.join(2)
+                        ok(not work.is_alive() and h._status == 200 and h.wfile.getvalue() == expected,
+                           "v1 " + path[1:] + " completion is forwarded unchanged with no false cut")
+                    for name in ("frame", "lines", "whole"):
+                        h, _, work = request("v1_chat", name, stream=name != "whole")
+                        work.join(2)
+                        output = h.wfile.getvalue()
+                        ok(not work.is_alive() and (h.answers == [(502, "cut", None)] if name == "whole" else
+                           b'"cut"' in output and b"[DONE]" not in output),
+                           "v1 " + name + " limit: explicit incomplete response, no successful completion")
+                    def disconnect(label, pair=None):
+                        with patch.object(wire, "BODY_SECONDS", 10):
+                            paused.clear()
+                            active, reader, a = request("v1_chat", "disconnect", stream=True, pair=pair)
+                            assert paused.wait(2)
+                            following, _, b = request("v1_chat", "next")
+                            queued(1)
+                            reader.close()
+                            a.join(1.5)
+                            b.join(1.5)
+                            ok(not a.is_alive() and active._status == 499 and b"[DONE]" not in active.wfile.getvalue()
+                               and following.wfile.getvalue() == b"{}" and not b.is_alive(),
+                               label + ": a disconnected active reader frees the queued turn during a silent upstream body")
+
+                    disconnect("local socket")
+                    exe = shutil.which("openssl")
+                    if exe:
+                        with tempfile.TemporaryDirectory(prefix="spark-peer-") as d:
+                            smoke.mint_pair(exe, d, {"leaf": (["fixture.test"], ["127.0.0.1"])}, ["fixture.test"])
+                            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                            ctx.load_cert_chain(os.path.join(d, "leaf.crt"), os.path.join(d, "leaf.key"))
+                            with socket.socket() as listener:
+                                listener.bind(("127.0.0.1", 0))
+                                listener.listen(1)
+                                tcp = socket.create_connection(listener.getsockname(), timeout=2)
+                                accepted, _ = listener.accept()
+                            with ctx.wrap_socket(accepted, server_side=True, do_handshake_on_connect=False) as served:
+                                handshake = threading.Thread(target=served.do_handshake)
+                                handshake.start()
+                                trust = ssl.create_default_context(cafile=os.path.join(d, "root.crt"))
+                                with trust.wrap_socket(tcp, server_hostname="fixture.test") as client:
+                                    handshake.join(2)
+                                    client.sendall(b" ")
+                                    assert select.select([served], [], [], 1)[0]
+                                    ok(fs.Handler._connected(SimpleNamespace(connection=served)) and served.recv(1) == b" ",
+                                       "readable TLS peer stays connected; its application byte was not consumed")
+                                    disconnect("verified TLS over loopback", (served, client))
+            finally:
+                finish.set()
+                source.shutdown()
+                runner.join(2)
         ok(not failures and not any(t.is_alive() for t in threads),
            'generation fixtures leave no request threads or unexpected errors', failures)
 
@@ -400,6 +511,12 @@ def reply_interruptions(ok):
     class Response:
         def __init__(self, pieces, failure=None):
             self.pieces, self.failure = pieces, failure
+            self.rows = iter(self)
+
+        def read1(self, n):
+            row = next(self.rows, b"")
+            assert len(row) <= n
+            return row
 
         def __enter__(self):
             return self
@@ -413,6 +530,86 @@ def reply_interruptions(ok):
             if self.failure:
                 raise self.failure
             yield b'data: [DONE]\n'
+
+    # Exercise urllib's real redirect dispatch against an inert HTTPResponse.
+    # Its socket is a memory file: no target or redirect network is contacted.
+    from unittest.mock import Mock
+    import urllib.error
+    import urllib.request
+    class NoDrain(io.BytesIO):
+        def read(self, *args):
+            raise AssertionError("discarded redirect body was read")
+    def redirect_body():
+        sock = Mock()
+        sock.makefile.return_value = NoDrain(b"HTTP/1.1 302 Found\r\nContent-Length: 4\r\n\r\nbody")
+        r = http.client.HTTPResponse(sock)
+        r.begin()
+        return r
+    handler = wire._OriginRedirect()
+    handler.parent = Mock()
+    req = urllib.request.Request("http://127.0.0.1:1/a", headers={"Authorization": "Bearer fixture"})
+    req.timeout = 1
+    target = "http://127.0.0.1:1/b"
+    r = redirect_body()
+    handler.http_error_302(req, r, 302, "found", {"location": target})
+    ok(r.isclosed() and handler.parent.open.call_count == 1 and
+       handler.parent.open.call_args[0][0].full_url == target, "an accepted redirect never drains its body")
+    req.redirect_dict[target] = handler.max_repeats
+    try:
+        handler.http_error_302(req, redirect_body(), 302, "found", {"location": target})
+    except urllib.error.HTTPError as e:
+        e.close()
+        ok(e.code == 302 and handler.parent.open.call_count == 1, "the existing redirect loop cap still stops the next hop")
+    else:
+        ok(False, "an over-limit redirect must not open another URL")
+
+    # A private Forge request may carry conversation data without a login.
+    private = urllib.request.Request(req.full_url)
+    private._spark_private_forge, private.timeout = True, 1
+    r = redirect_body()
+    handler.http_error_302(private, r, 302, "found", {"location": target})
+    following = handler.parent.open.call_args[0][0]
+    ok(r.isclosed() and getattr(following, "_spark_private_forge", False) and not following.has_header("Authorization"),
+       "a private redirect without a bearer discards the old body and preserves its origin restriction")
+
+    # One valid delta can be shown; a later budget cut never makes it
+    # a complete answer. Non-streamed JSON may exceed the SSE frame cap.
+    content = b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
+    reply = b'{"choices":[{"message":{"content":"' + b"x" * 120 + b'"}}]}'
+    with patch.object(wire, "FRAME_BYTES", 64), patch.object(wire, "REPLY_BYTES", 256):
+        seen = []
+        try:
+            wire._read_reply(io.BytesIO(content + b"data: " + b"x" * 65), "fixture", 2, seen.append, False)
+        except wire.BrainError as e:
+            ok(e.kind == "cut" and seen == ["first"], "chat exposes its partial and rejects a long unterminated frame")
+        else:
+            ok(False, "oversized SSE frame must cut the answer")
+        text, _, _ = wire._read_reply(io.BytesIO(reply), "fixture", 2, None, False)
+        ok(text == "x" * 120, "a complete JSON completion uses the body budget, not the line budget")
+        # A diagnostic cap cannot accidentally return a partial JSON error.
+        payload = io.BytesIO(b'{"error":{"kind":"unexpected-kind","hint":"untrusted detail"}}')
+        error = urllib.error.HTTPError("http://127.0.0.1:1", 400, "error", {}, payload)
+        with patch.object(wire, "ERROR_BYTES", 12), patch.object(wire.urllib.request, "urlopen", side_effect=error):
+            try:
+                wire._send(config.load(), "http://127.0.0.1:1", b"{}", 2)
+            except wire.BrainError as e:
+                ok(e.kind == "bad" and "untrusted detail" not in e.hint and payload.closed,
+                   "a long HTTP diagnostic is discarded and its body closed")
+            else:
+                ok(False, "a refused request must not succeed")
+        for size in (0, 1, 8):
+            ok(wire.read_body(io.BytesIO(b"a" * size), size, 1) == b"a" * size, "exact body cap accepted: %d" % size)
+        deep = b'{"forge":true,"data":' + b"[" * 70 + b"0" + b"]" * 70 + b"}"
+        with patch.object(wire.urllib.request, "urlopen", return_value=io.BytesIO(deep)):
+            ok(wire.forge_health("http://127.0.0.1:1") == "down",
+               "valid nested metadata fails closed before display normalization recurses")
+        with patch.object(wire, "META_BYTES", 8):
+            try:
+                wire._metadata(io.BytesIO(b'{"small":1}'), 1)
+            except wire.BodyLimit:
+                ok(True, "metadata stops at its own byte budget")
+            else:
+                ok(False, "oversize metadata must fail")
 
     with tempfile.TemporaryDirectory(prefix='spark-reply-') as tmp, ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, {"SPARK_HISTORY": "7"}))

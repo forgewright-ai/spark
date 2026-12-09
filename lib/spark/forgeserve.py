@@ -864,6 +864,19 @@ class ForgeServer(ThreadingHTTPServer):
             return sum(1 for t in self._fails.get(ip, []) if now - t < 60) >= FAILS_PER_MIN
 
 
+def _watch_reader(method):
+    """Tie upstream body reads in this request thread to the socket peer."""
+    from functools import wraps
+    @wraps(method)
+    def run(self, *args):
+        token = wire.BODY_PEER.set(self._connected)
+        try:
+            return method(self, *args)
+        finally:
+            wire.BODY_PEER.reset(token)
+    return run
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"               # one connection per request: an SSE stream owns its own
     # a per-operation socket timeout: a body whose Content-Length never
@@ -1269,6 +1282,7 @@ class Handler(BaseHTTPRequestHandler):
                 return role
         return None
 
+    @_watch_reader
     def v1_chat(self, body):
         """The api-token goes on and the answer comes back as it is: JSON,
         or the SSE bytes straight through. A missing model means ember;
@@ -1318,20 +1332,39 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.upstream.resolve(fresh=True)
                 return self._error(502, e.kind, e.hint)
             with r:
-                if not stream:
-                    data = r.read()
-                    self._start(200, r.headers.get("Content-Type") or "application/json", NO_STORE, len(data))
-                    self.wfile.write(data)
+                try:
+                    if not stream or r.headers.get("Content-Type", "").partition(";")[0].strip().lower() == "application/json":
+                        data = wire.read_body(r, wire.REPLY_BYTES, wire.BODY_SECONDS)
+                        self._start(200, r.headers.get("Content-Type") or "application/json", NO_STORE, len(data))
+                        self.wfile.write(data)
+                        self._status = 200
+                        return None
+                    self._start(200, "text/event-stream", NO_STORE)
                     self._status = 200
-                    return None
-                self._start(200, "text/event-stream", NO_STORE)
-                self._status = 200
-                while True:
-                    chunk = r.readline()
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                    with wire.Body(r, wire.REPLY_BYTES, wire.BODY_SECONDS) as src:
+                        for line in src.lines():
+                            self.wfile.write(line)
+                            if line.rstrip(b"\r\n") in (b"data:[DONE]", b"data: [DONE]"):
+                                # SSE permits no space after the colon; keep the
+                                # upstream line ending for the event separator.
+                                self.wfile.write(b"\r\n" if line.endswith(b"\r\n") else b"\n")
+                                self.wfile.flush()
+                                return None
+                            self.wfile.flush()
+                    raise wire.BodyLimit("the upstream stream ended before completion")
+                except wire.BodyLimit as e:
+                    # Headers cannot be replaced mid-stream. Give clients an
+                    # error, never a successful [DONE] for an incomplete answer.
+                    kind = e.kind
+                    if kind == "gone":
+                        self._status = 499
+                        return None
+                    hint = "the upstream response was incomplete"
+                    if self._status == 200:
+                        self.wfile.write(("\ndata: " + json.dumps({"error": {"kind": kind, "message": hint}}) + "\n\n").encode())
+                        self.wfile.flush()
+                        return None
+                    return self._error(504 if kind == "timeout" else 502, kind, hint)
         finally:
             self.server.generations.release(ticket)
         return None
@@ -1700,11 +1733,29 @@ class Handler(BaseHTTPRequestHandler):
         return text.strip(), cwd
 
     def _connected(self):
-        """HTTP/1.0 has no next request here; peek without consuming bytes."""
+        """Observe transport EOF without consuming application or TLS bytes.
+        Never call SSLSocket.recv(MSG_PEEK), or race a TLS write with a
+        TLS read. A readable healthy peer can have bytes still buffered."""
+        sock = self.connection
         try:
-            ready, _w, _x = select.select([self.connection], [], [], 0)
-            return not ready or bool(self.connection.recv(1, socket.MSG_PEEK))
-        except OSError:
+            if hasattr(select, "POLLRDHUP"):
+                flags = select.POLLRDHUP | select.POLLHUP | select.POLLERR
+                poll = select.poll()
+                poll.register(sock, flags)
+                return not poll.poll(0)
+            if hasattr(select, "kqueue"):
+                kq = select.kqueue()
+                try:
+                    events = kq.control([select.kevent(sock.fileno(), filter=select.KQ_FILTER_READ,
+                                                       flags=select.KQ_EV_ADD)], 1, 0)
+                finally:
+                    kq.close()
+                return not any(e.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR) for e in events)
+            ready, _w, _x = select.select([sock], [], [], 0)
+            return not ready or bool(socket.socket.recv(sock, 1, socket.MSG_PEEK))
+        except BlockingIOError:
+            return True
+        except (OSError, ValueError):
             return False
 
     def _generating(self, sse=False):
@@ -1734,6 +1785,7 @@ class Handler(BaseHTTPRequestHandler):
                 queue.release(ticket)
         return None
 
+    @_watch_reader
     def api_chat(self, body):
         """One turn of the FORGE in this process, streamed as SSE. The
         Session talks to the upstream llama-server (Upstream.brain), never
@@ -1859,6 +1911,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return cwd
 
+    @_watch_reader
     def api_do_propose(self, body):
         """One step proposed, nothing run; the thread continues or starts.
         A new thread's text is the goal: do.DO_GOAL_MAX at most. On a
