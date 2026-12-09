@@ -26,7 +26,7 @@ USAGE = """%s serve -- serve the model and the page on your network
   spark serve https CERT KEY  serve the page over https with your pair
                               (--name HOST: the name in its links)
   spark serve https own       a certificate of this machine's own, for home
-  spark serve https off       plain http again
+  spark serve https off       plain http on this machine only
   spark serve --login         the page's address and the admin login
                               (--no-qr; --show-token when piped)
   spark serve --login --new   a new admin token; old logins end

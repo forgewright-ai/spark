@@ -527,11 +527,13 @@ def _box_user(url, token):
     '' when it refuses, is down, or is no page server at all."""
     import json
     import urllib.request
-    from . import wire  # noqa: F401 -- the one opener: a bearer stays on its origin, the typed trust applies
+    from . import wire
+    if not wire.private_forge_transport(url):
+        return ""
     req = urllib.request.Request(url.rstrip("/") + "/api/me",
                                  headers={"Authorization": "Bearer " + token})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with wire.open_request(req, 10, forge=True) as r:
             me = json.loads(r.read().decode("utf-8"))
     except (OSError, ValueError):
         return ""
@@ -541,6 +543,9 @@ def _box_user(url, token):
 def _accepted(peer, name, token):
     """Identify the Forge before offering a typed token to its account route."""
     from . import wire
+    if not wire.private_forge_transport(peer):
+        say("spark user -- " + wire.FORGE_TLS_HINT)
+        return False
     if isinstance(wire.forge_health(peer), dict) and _box_user(peer, token) == name:
         return True
     say("! %s did not accept that token as %s -- nothing changed" % (peer, name))
@@ -586,13 +591,16 @@ def cmd_login(args):
     if (cfg.client and (not origin_url or "?" in peer or "#" in peer)) or (explicit and not peer):
         say("spark user -- set a valid peer with spark client URL first")
         return 2
+    local = list_users()
     if peer:
+        if not wire.private_forge_transport(peer) and (explicit or not local):
+            say("spark user -- " + wire.FORGE_TLS_HINT)
+            return 2
         say("peer     %s" % origin_url)
     token = _ask_token()
     if not token:
         say("spark user -- no token given")
         return 2
-    local = list_users()
     if not local:
         # With no local store, a named, verified login belongs to this peer.
         if not name:

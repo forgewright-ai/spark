@@ -14,8 +14,7 @@
 # too, is a session id minted at random and kept in memory, so a restart
 # sends every browser back to the login (the key cannot come back from a
 # cookie). The v1.3 shared ember-token is gone: the server no longer
-# accepts it. No TLS: the trust model is your
-# LAN -- see README "What leaves this machine".
+# accepts it. Plain HTTP is loopback-only; sharing the page needs HTTPS.
 
 import fcntl
 import hashlib
@@ -127,7 +126,7 @@ ROUTES = {
     ("POST", "/api/login"): "none",
     ("GET", "/api/me"): "user",
     ("GET", "/api/check"): "user",
-    ("GET", "/api/stats"): "user",
+    ("GET", "/api/stats"): "admin",
     ("GET", "/api/events"): "user",
     ("GET", "/api/soul"): "user",
     ("GET", "/api/memory"): "user",
@@ -158,79 +157,9 @@ ROUTES = {
     ("POST", "/api/soul"): "admin",
 }
 METHOD = re.compile(r"^[A-Z]{1,16}$")       # a method the log may name as sent
-# The admin rows that act on this machine: a verb run, the do console, the
-# soul written, the check refreshed. Over plain http they answer this
-# machine and a peer on one of its own networks alone (peer_is_local);
-# a routed peer is 403 `boundary` before any body is read. Over TLS a
-# valid session opens them from anywhere. Contract 9 names the seven and
-# tests/policy_test.py holds it to this tuple: every admin POST and
-# DELETE row, and acts() reads a `*` as route_role does.
-ACTS = (("POST", "/api/run"), ("POST", "/api/do/propose"), ("POST", "/api/do/run"),
-        ("POST", "/api/check/refresh"), ("POST", "/api/soul"), ("POST", "/api/users"),
-        ("DELETE", "/api/users/*"))
-# where a peer is local when this machine's own prefixes cannot be read
-# (own_networks found no tool): one named line each, so it can be argued
-# with. The IPv4 blocks are written as their first octets, never as a
-# dotted address: the privacy gate reads a dotted private address as a
-# machine's
-PRIVATE = tuple(ipaddress.ip_network(n) for n in (
-    (10 << 24, 8),                       # RFC 1918, the first block
-    ((172 << 24) | (16 << 16), 12),      # RFC 1918, the second block
-    ((192 << 24) | (168 << 16), 16),     # RFC 1918, the third block
-    ((169 << 24) | (254 << 16), 16),     # IPv4 link-local
-    "fc00::/7",                          # IPv6 unique local
-    "fe80::/10",                         # IPv6 link-local
-))
-NETWORKS_TTL = 60               # own_networks is read again this often
 V1_ROLES = ("spark", "ember")             # the roles /v1/chat/completions serves
 SECRET_KEY = re.compile("KEY|TOKEN|SECRET")   # a config key /api/config never returns
 ID_HINT = "a thread id is 1 to 64 letters, digits, - and _"   # forge.valid_id, said to a client
-
-
-def _parse_networks(text):
-    """The networks in `ip -o addr` (addr/prefix) or `ifconfig` (netmask
-    0x.., prefixlen N) output, as ip_network objects; a line that does
-    not parse is skipped."""
-    nets = []
-    for m in re.finditer(r"\binet6? ([0-9A-Fa-f.:]+)(?:%\w+)?(?:/(\d+)| netmask (0x[0-9A-Fa-f]+)| prefixlen (\d+))", text):
-        addr, plen, mask, plen6 = m.groups()
-        try:
-            if mask:
-                mask = str(ipaddress.IPv4Address(int(mask, 16)))
-            nets.append(ipaddress.ip_network("%s/%s" % (addr, plen or plen6 or mask), strict=False))
-        except ValueError:
-            continue
-    return nets
-
-
-def own_networks():
-    """The networks this machine sits on, one per interface address:
-    `ip -o addr` on Linux, `ifconfig` elsewhere, parsed and never
-    resolved. [] when neither answers; peer_is_local then falls back to
-    PRIVATE."""
-    for argv in (["ip", "-o", "addr"], ["ifconfig"]):
-        try:
-            nets = _parse_networks(subprocess.run(argv, capture_output=True, text=True, timeout=5).stdout)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if nets:
-            return nets
-    return []
-
-
-def peer_is_local(ip, nets):
-    """Whether a peer address is this machine's own or on one of `nets`
-    (own_networks); with no networks known, whether it is in PRIVATE. A
-    name is never looked up, and what does not parse is not local."""
-    try:
-        a = ipaddress.ip_address(ip.split("%")[0])
-    except ValueError:
-        return False
-    if a.is_loopback:
-        return True
-    if a.version == 6 and a.ipv4_mapped:
-        a = a.ipv4_mapped
-    return any(a in n for n in (nets or PRIVATE))
 
 
 def _matches(pat, path):
@@ -255,11 +184,6 @@ def route_role(method, path):
             return role
     return None
 
-
-def acts(method, path):
-    """Whether one request is an acting row (ACTS), read as route_role
-    reads the table."""
-    return any(m == method and _matches(pat, path) for m, pat in ACTS)
 
 USAGE = """%s forge -- run the page's server
 
@@ -685,13 +609,9 @@ class ForgeServer(ThreadingHTTPServer):
         self._conns = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._refused_t = 0.0                   # the last "too many connections" log line
         self._streams = {}                      # (role, user) -> /api/events streams open
-        self._nets = (0.0, [])                  # (epoch, own_networks()): the boundary of the acting rows
-        # the names the page answers to: its address, this machine's
-        # names, the name in its links and every name its certificate
-        # carries (a name the certificate names is a name the page is)
-        names = {self.host, "127.0.0.1", "localhost", cfg.forge_name} | own_hostnames() | {lan_ip()}
+        names = {self.host, "127.0.0.1", "localhost"}
         if served:
-            names |= set(served.names())
+            names |= own_hostnames() | {cfg.forge_name, lan_ip()} | set(served.names())
         self.hosts = {n.lower() for n in names if n} | {"%s:%d" % (n.lower(), self.port) for n in names if n}
 
     def get_request(self):
@@ -931,16 +851,6 @@ class ForgeServer(ThreadingHTTPServer):
         event show; nothing about the pair is baked into the page."""
         return dict((a, st) for a, st, _l in self.models_list(url))
 
-    def local_peer(self, ip):
-        """peer_is_local over this machine's networks, read again every
-        NETWORKS_TTL seconds: an address a lease moved is seen within a
-        minute, and no request pays a subprocess."""
-        t, nets = self._nets
-        if time.time() - t > NETWORKS_TTL:
-            nets = own_networks()
-            self._nets = (time.time(), nets)
-        return peer_is_local(ip, nets)
-
     def failed(self, ip):
         with self._fails_lock:
             now = time.time()
@@ -1172,6 +1082,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "missing", "no such route" if path.startswith(("/api/", "/v1/")) else "no such page")
         if not self._host_ok():
             return self._error(400, "bad", "Host is not this machine")
+        if srv.scheme != "https" and not wire.loopback_host(self._ip()) and path != "/api/health":
+            # The socket peer decides, never Host, forwarded headers, or a LAN prefix.
+            return self._error(403, "boundary", "other machines need https -- spark serve https own, or CERT KEY")
         if role == "none":
             if path == "/api/health":
                 return self.api_health()
@@ -1193,12 +1106,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(401, "auth", "log in with your token (spark user add NAME on %s)" % srv.cfg.name)
         if role == "admin" and self.role != "admin":
             return self._error(403, "role", "this needs the admin token")
-        if acts(method, path) and srv.scheme != "https" and not srv.local_peer(self._ip()):
-            # the boundary: over plain http an action answers this
-            # machine's own networks alone, and the body is never read
-            log("%s refused: %s %s over plain http from beyond this machine's networks" % (self._ip(), method, path))
-            return self._error(403, "boundary", "over plain http an admin action answers this machine and its own "
-                               "networks alone; from farther, spark serve https")
         if method == "GET":
             fn = {"/v1/models": self.v1_models, "/api/me": self.api_me, "/api/check": self.api_check,
                   "/api/stats": self.api_stats,
@@ -1708,7 +1615,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_users_add(self, body):
         """POST /api/users {name}: mint a user from the page, as `spark user
         add NAME` does at the terminal. The token comes back once, with
-        its login link and the link's QR as a matrix the page draws, and
+        its HTTPS login link and QR (empty on local HTTP), and
         is never stored: the terminal's custody rule, on the admin's own
         screen. A name the verb refuses is 400, a name in use 409."""
         from . import users
@@ -1718,11 +1625,18 @@ class Handler(BaseHTTPRequestHandler):
         if users.exists(name):
             return self._error(409, "exists", "%s already exists" % name)
         token = users.add(name)
-        link = page_url(self.server.cfg) + "#t=" + token
-        matrix = qr.encode(link) if "<" not in link else None
+        link, matrix = self._pairing(token)
         log("%s user add %s" % (self._ip(), name))
         self._audit("user add", name=name)
         return self._json(200, {"name": name, "token": token, "link": link, "qr": matrix or []})
+
+    def _pairing(self, token):
+        # A phone scanning an HTTP loopback link would send the token to itself.
+        if self.server.scheme != "https":
+            return "", []
+        url = link_url(self.server.cfg, self.server.url)
+        link = url + "/login#t=" + token
+        return link, qr.encode(link) or []
 
     def api_users_remove(self, name):
         """DELETE /api/users/NAME: the user's store, every kept thread
@@ -1746,15 +1660,14 @@ class Handler(BaseHTTPRequestHandler):
     def api_user_token(self, body):
         """POST /api/user/token: rotate the requesting user's own token.
         The session already holds their key; the new token is returned
-        once, with its login link and the link's QR as the add-user
+        once, with its HTTPS login link and QR as the add-user
         answer carries them (a lost phone), and never stored."""
         from . import users
         if self.role != "user":
             return self._error(403, "role", "the admin rotates with spark serve --login --new")
         new = users.rewrap(self.user, self.dk)
         sid = self.server.new_session("user", new, self.user, self.dk)
-        link = page_url(self.server.cfg) + "#t=" + new
-        matrix = qr.encode(link) if "<" not in link else None
+        link, matrix = self._pairing(new)
         log("%s user token rotated %s" % (self._ip(), self.user))
         self._audit("user token", name=self.user)
         return self._json(200, {"token": new, "link": link, "qr": matrix or []},
@@ -2161,17 +2074,24 @@ def _env_token_ok():
     return True
 
 
-def _bind_refused(host):
-    """The refusal for an address the forge must never bind, else "":
-    the unspecified address in any spelling. An address the whole
-    Internet can route to is bound, with a warning said and logged."""
+def _bind_refused(host, scheme):
+    """Refuse an unspecified address or an off-host cleartext bind."""
     verdict, why = bind_check(host)
     if verdict == "refuse":
-        return why + " -- choose one LAN address (--host ADDR)"
+        return why + " -- choose one address, or use 127.0.0.1"
+    if scheme != "https" and not wire.loopback_host(host):
+        return "plain http serves loopback only -- use 127.0.0.1, or configure spark serve https own or CERT KEY"
     if verdict:
         say("%s forge -- warning: %s" % (MARK, why))
         log("warning: %s" % why)
     return ""
+
+
+def _configured_host(cfg, override="", foreground=False):
+    host = override or cfg.forge_host
+    if host:
+        return "127.0.0.1" if host.lower() == "localhost" else host
+    return wait_lan_ip(foreground, "forge") if cfg.forge_scheme == "https" else "127.0.0.1"
 
 
 def _host_port(cfg, args, foreground):
@@ -2182,7 +2102,7 @@ def _host_port(cfg, args, foreground):
     if "--port" in args:
         i = args.index("--port")
         port = args[i + 1] if i + 1 < len(args) else ""
-    host = host or cfg.forge_host or wait_lan_ip(foreground, "forge")
+    host = _configured_host(cfg, host, foreground)
     try:
         port = int(port) if port else cfg.forge_port
     except ValueError:
@@ -2195,7 +2115,7 @@ def _url_of(cfg):
     u = forge_url()
     if u:
         return u
-    return "%s://%s:%d" % (cfg.forge_scheme, cfg.forge_host or lan_ip() or "<lan-ip>", cfg.forge_port)
+    return "%s://%s:%d" % (cfg.forge_scheme, _configured_host(cfg) or "<lan-ip>", cfg.forge_port)
 
 
 def link_url(cfg, url=None):
@@ -2203,7 +2123,7 @@ def link_url(cfg, url=None):
     in place of the bound address when one is set (a certificate names
     a name; the links say it)."""
     u = url or _url_of(cfg)
-    if not cfg.forge_name or "<" in u:
+    if not cfg.forge_name or not u.startswith("https://") or "<" in u:
         return u
     parts = urllib.parse.urlsplit(u)
     return "%s://%s:%d" % (parts.scheme, cfg.forge_name, parts.port or (443 if parts.scheme == "https" else 80))
@@ -2276,7 +2196,7 @@ def cmd_foreground(args):
     host, port = _host_port(cfg, args, True)
     if not host:
         return _die("no LAN address to bind -- set SPARK_FORGE_HOST", EX_CONFIG)
-    why = _bind_refused(host)
+    why = _bind_refused(host, cfg.forge_scheme)
     if why:
         return _die(why, EX_CONFIG)
     if not (0 < port < 65536):
@@ -2345,7 +2265,7 @@ def cmd_start(args):
     host, port = _host_port(cfg, args, False)
     if not host:
         return _die("no LAN address to bind -- set SPARK_FORGE_HOST", EX_CONFIG)
-    why = _bind_refused(host)
+    why = _bind_refused(host, cfg.forge_scheme)
     if why:
         return _die(why, EX_CONFIG)
     why = _misconfigured(cfg)
@@ -2483,7 +2403,7 @@ def print_qr(link):
     token, and a pipe has no camera. False (and silence) when the URL
     is still a placeholder or the link outgrows the encoder -- the
     lines already printed stand."""
-    if "<" in link:
+    if "<" in link or ("#t=" in link and not link.startswith("https://")):
         return False
     block = qr.render(link)
     if not block:
@@ -2499,6 +2419,9 @@ def cmd_print_url(args):
         say("%s serve -- each user has a token now: spark user add NAME" % MARK)
         return 2
     url = link_url(cfg)
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" and not wire.loopback_host(parts.hostname):
+        return _die("old plain http address -- configure spark serve https own or CERT KEY, or restart on loopback", EX_CONFIG)
     say(url + "/login")
     cert_lines(cfg)
     own = cfg.forge_scheme == "https" and tls.is_own(cfg.forge_cert)
@@ -2543,6 +2466,8 @@ def cert_lines(cfg):
 def client_steps(url):
     """How another machine joins, three lines, no secret: a user minted
     here (its token shown once), the client there, the login there."""
+    if not url.startswith("https://"):
+        return ["this page is local only; for another machine, configure spark serve https own or CERT KEY"]
     base = url[:-len("/login")] if url.endswith("/login") else url
     return ["here:   spark user add NAME     copy the token: it shows once",
             "there:  spark client %s" % base,
@@ -2554,7 +2479,8 @@ def cmd_print_client(args):
     is printed here -- a user's token is shown once, at the mint."""
     cfg = config.load()
     url = link_url(cfg)
-    say("SITE_PEER_AI_URL=%s" % url)
+    if url.startswith("https://"):
+        say("SITE_PEER_AI_URL=%s" % url)
     say("\n".join(client_steps(url)))
     say("keep the admin token here: a client logs in as a user (spark serve --login shows the admin's)")
     return 0
@@ -2590,7 +2516,7 @@ HTTPS_USAGE = """%s serve https -- the page over https
                                (--name HOST: the name in the page's links)
   spark serve https own        a root and a certificate of this machine's
                                own: each device installs the root once
-  spark serve https off        plain http again
+  spark serve https off        plain http on this machine only
 """ % MARK
 
 
@@ -2693,6 +2619,8 @@ def _https_off(cfg):
         say("%s serve https -- the page is plain http already" % MARK)
         return 0
     from . import site
+    if cfg.forge_host and not wire.loopback_host(cfg.forge_host.lower()):
+        return _die("clear SPARK_FORGE_HOST or set it to 127.0.0.1 before turning https off", EX_CONFIG)
     named = cfg.forge_name
     site.set_keys(_file=SPARK_ENV, SPARK_FORGE_CERT="", SPARK_FORGE_KEY="", SPARK_FORGE_NAME="")
     tls.HANDLER.refresh()

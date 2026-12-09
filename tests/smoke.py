@@ -2537,7 +2537,7 @@ def credential_cases(t):
         stack.enter_context(patch.object(wire, "serve_url", return_value=local))
         stack.enter_context(patch.object(wire, "forge_url", return_value=page))
         stack.enter_context(patch("urllib.request.urlopen", side_effect=receive))
-        stack.enter_context(patch.object(model, "urlopen", side_effect=receive))
+        direct = stack.enter_context(patch.object(wire._LOCAL_FORGE, "open", side_effect=receive))
         def write(name, value):
             with open(path(name), "w", encoding="utf-8") as f:
                 f.write(value)
@@ -2567,6 +2567,35 @@ def credential_cases(t):
         kinds[page] = "forge"
         t.ok(ask() == (page, "/v1/chat/completions", "Bearer fixture-admin"),
              "credentials: local Forge can still use its own administrator")
+        # Configure an inert proxy value: transport spies below never open a socket.
+        with patch.dict(os.environ, {"http_proxy": "http://proxy.invalid:1234", "no_proxy": ""}):
+            t.ok(direct.call_count == 1 and any(isinstance(h, wire._OriginRedirect) for h in wire._LOCAL_FORGE.handlers)
+                 and not any(isinstance(h, urllib.request.ProxyHandler) and h.proxies for h in wire._LOCAL_FORGE.handlers),
+                 "credentials: authenticated loopback Forge goes direct with origin redirects, no proxy handler")
+            direct.reset_mock()
+            for target, is_forge, headers in ((local, False, {"Authorization": "Bearer fixture-engine"}),
+                                              (peer, True, {"Authorization": "Bearer fixture-personal"})):
+                req = urllib.request.Request(target + "/v1/models", headers=headers)
+                kinds[target] = "forge" if is_forge else "engine"
+                wire.open_request(req, 1, forge=is_forge).close()
+            wire.forge_health(page)
+            t.ok(direct.call_count == 0, "credentials: public discovery, raw engine and HTTPS retain normal proxy selection")
+            req = urllib.request.Request(page + "/v1/chat/completions", data=b"fixture")
+            wire.open_request(req, 1, forge=True).close()
+            t.ok(direct.call_count == 1 and direct.call_args.args[0] is req and not req.has_header("Authorization"),
+                 "credentials: a private loopback Forge request without a token bypasses ambient proxies")
+            handler = wire._OriginRedirect()
+            next_req = handler.redirect_request(req, None, 303, "", {}, page + "/new")
+            try:
+                handler.redirect_request(next_req, None, 302, "", {}, peer + "/other")
+            except urllib.error.HTTPError as e:
+                t.ok(e.msg == wire.REDIRECT_REFUSED, "credentials: private redirects keep the original boundary without a token")
+            else:
+                t.ok(False, "credentials: private cross-origin redirect was not refused")
+            direct.reset_mock()
+            # Confirm the separate account-verification route selects direct transport too.
+            users._box_user(page, "fixture-personal")
+            t.ok(direct.call_count == 1, "credentials: loopback login verification bypasses ambient proxies")
         kinds[peer] = "forge"
         write("login", "name=reader\ntoken=fixture-personal\n")
         t.ok(ask()[-1] is None and users.account()[0] == "reader",
@@ -2575,6 +2604,49 @@ def credential_cases(t):
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = users.cmd_login(["reader"])
         t.ok(rc == 0 and ask()[-1] == "Bearer fixture-personal", "credentials: explicit peer login enables that Forge")
+        # Old HTTP Forge configurations cannot send newly typed, saved or
+        # overridden bearer tokens over the LAN. The transport remains mocked.
+        http = "http://page.example.invalid:8081"
+        kinds[http] = "forge"
+        cfg._file["SITE_PEER_AI_URL"] = http
+        seen.clear()
+        with patch.object(users, "_ask_token", side_effect=AssertionError("unexpected token prompt")), \
+                patch.object(users, "list_users", return_value=[]), contextlib.redirect_stdout(io.StringIO()) as hint:
+            rc = users.cmd_login(["reader", "--peer"])
+        t.ok(rc == 2 and "HTTPS" in hint.getvalue() and not seen and not users._box_user(http, "fixture-unused")
+             and not seen, "credentials: remote plaintext login refuses before requesting or transmitting a token")
+        users.write_login("reader", "fixture-old", origin=wire.origin_url(http))
+        with patch.dict(os.environ, SPARK_BASE_URL=http, SPARK_FORGE_TOKEN="fixture-override"):
+            seen.clear()
+            receipts = []
+            brain = wire.resolve_brain(cfg, fresh=True)
+            try:
+                wire._send(cfg, brain.url, b"fixture", 2, forge=brain.forge, sent=receipts.append).close()
+            except wire.BrainError as error:
+                refused = error.kind == "auth" and "HTTPS" in error.hint
+            else:
+                refused = False
+            t.ok(refused and brain.url == http and brain.forge and not receipts and not wire.account_token(cfg, http)
+                 and seen == [(http, "/api/health", None)],
+                 "credentials: public HTTP discovery works; a recognized Forge never receives an unauthenticated conversation")
+            try:
+                wire.open_request(urllib.request.Request(http + "/api/do/propose", data=b"fixture"), 1, forge=True).close()
+                refused = False
+            except wire.ForgeTransportError:
+                refused = True
+            t.ok(refused and seen == [(http, "/api/health", None)],
+                 "credentials: a private Forge action without a bearer is also refused before dispatch")
+            forge.peer_head(cfg)
+            check._peer_status(cfg, "/api/me")
+            model.peer_models(cfg)
+            t.ok(all(token is None for _, _, token in seen), "credentials: remote HTTP status and models have no bearer; no peer threads")
+            with patch.dict(os.environ, SPARK_API_KEY="fixture-engine"):
+                t.ok(wire.request_headers(cfg, http).get("Authorization") == "Bearer fixture-engine",
+                     "credentials: explicit raw HTTP engine key policy stays separate")
+        t.ok(all(wire.private_forge_transport(u) for u in (page, "http://localhost:8081", "http://[::1]:8081", peer))
+             and all(not wire.private_forge_transport(u) for u in (http, "http://not.localhost", "http://0.0.0.0")),
+             "credentials: only HTTPS, localhost and loopback literals permit a Forge bearer")
+        users.write_login("reader", "fixture-personal", origin=wire.origin_url(peer))
         cfg._file["SITE_PEER_AI_URL"] = other
         kinds[other] = "forge"
         seen.clear()
@@ -13374,10 +13446,17 @@ def main():
         for _args, _want in ((("forge", "-h"), "spark forge -- "), (("forge", "audit", "x"), "spark serve -- --audit takes a count"),
                              (("forge", "token"), "spark forge -- "), (("ember", "-h"), "spark model --chat -- "),
                              (("headless", "-h"), "spark serve boot -- "), (("share", "-h"), "spark serve share -- "),
-                             (("brain", "-h"), "spark status -- "), (("forge", "--print-client"), "SITE_PEER_AI_URL="),
-                             (("serve", "--print-client"), "SITE_PEER_AI_URL="), (("forge", "--print-url"), "http")):
+                             (("brain", "-h"), "spark status -- "), (("forge", "--print-url"), "http")):
             _rc, _txt, _ = spark(*_args, extra=off)
             t.ok(_txt.startswith(_want), "spark %s: the older spelling still answers" % " ".join(_args), _txt[:120])
+        _printed = []
+        for _verb in ("forge", "serve"):
+            _rc, _txt, _ = spark(_verb, "--print-client", extra=off)
+            _printed.append(_txt)
+            t.ok(_rc == 0 and "local only" in _txt and "spark serve https" in _txt
+                 and not any(marker in _txt for marker in ("SITE_PEER_AI_URL=", "http://", "spark client ")),
+                 "spark %s --print-client: local-only advice, no plaintext join instructions" % _verb, _txt[:160])
+        t.ok(_printed[0] == _printed[1], "forge and serve --print-client print the same pairing advice")
         # the aliases run what the new words run: forge bare is the serve
         # view, brain bare is the status, forge off is the page's half
         _here = dict(off, SPARK_BASE_URL="")          # this machine's own view, not a client's

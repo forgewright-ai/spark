@@ -875,8 +875,8 @@ and may change freely.
      `SPARK_FORGE_CERT` and `SPARK_FORGE_KEY` are the page's
      certificate pair, PEM files, the key 0600, both or neither: with
      them the page serves https (`spark serve https`, contract 9).
-     `SPARK_FORGE_NAME` is the name in the page's links, the bind
-     address when unset. `SPARK_CA_FILE` is a PEM bundle trusted beside
+     `SPARK_FORGE_NAME` is the name in the page's HTTPS links; otherwise
+     links use the bound address. `SPARK_CA_FILE` is a PEM bundle beside
      the system store for every TLS connection spark makes. What `spark
      client URL --ca FILE` and `--pin FINGERPRINT` save lives under
      `~/.config/spark/trust/`, one file a host, 0600: a root verifies
@@ -1796,11 +1796,13 @@ and may change freely.
    serve -- WSL 2 stops with its last window: it cannot stay on and
    answer (a Linux machine can)` (exit 2), from `spark serve boot on`.
 9. The `FORGE` HTTP API. `lib/spark/forgeserve.py` serves it on
-   `SPARK_FORGE_HOST:SPARK_FORGE_PORT`: one LAN address, never the
+   `SPARK_FORGE_HOST:SPARK_FORGE_PORT`: loopback (127.0.0.1) by default.
+   Off-host binds require HTTPS. With a certificate and key, the page
+   uses the configured host or one LAN address. It never binds the
    unspecified address in any spelling. `bind_check` in
    `lib/spark/__init__.py` reads IPv4 the way the socket layer does, so
    `0`, `0.0` and `00.0.0.0` are `0.0.0.0` and refused like `::`. An
-   address neither private nor loopback is bound with a warning, said
+   public address under HTTPS is bound with a warning, said
    and logged. `spark serve` shares the check. `GET /api/health` answers
    without a token: `{status, forge: true, name, version, model,
    upstream, models, roles, names}`, where `models` is `{role:
@@ -1817,7 +1819,8 @@ and may change freely.
    config and help exist. Monitor and do redirect to chat. The login
    link `/login#t=<token>` signs in by itself: `spark
    serve --login` and `spark user add` draw it as a QR at a
-   terminal. The page reads the fragment before routing, strips it with
+   terminal only for HTTPS; local HTTP shows the token for local use.
+   The page reads the fragment before routing, strips it with
    history.replaceState, and posts it to `/api/login` once. A stale link
    is one 401, never a retry loop. A browser never sends a fragment, so
    it cannot reach the server or its log, which drops query strings
@@ -1873,7 +1876,7 @@ and may change freely.
    POST    /api/login                 none
    GET     /api/me                    user
    GET     /api/check                 user
-   GET     /api/stats                 user
+   GET     /api/stats                 admin
    GET     /api/events                user
    GET     /api/soul                  user
    GET     /api/memory                user
@@ -1904,21 +1907,13 @@ and may change freely.
    POST    /api/soul                  admin
    ```
 
-   Seven admin rows act on this machine: `POST /api/run`, `POST
-   /api/do/propose`, `POST /api/do/run`, `POST /api/check/refresh`,
-   `POST /api/soul`, `POST /api/users` and `DELETE /api/users/*`. They
-   are every admin `POST` and `DELETE` row (`forgeserve.ACTS`), a `*`
-   read as the table reads it. Over plain http they answer this
-   machine and a peer on one of its own networks alone. The networks
-   are the interface
-   prefixes `own_networks` reads, or the private and link-local ranges
-   when it reads none. A routed peer is 403 `{error: {kind: boundary}}`
-   before any body is read, with the remedy, and one line in `forge.log`
-   says so. Over TLS a valid session acts from anywhere. spark reads no
-   `Forwarded` or `X-Forwarded-*` header: a reverse proxy is the peer,
-   and its address decides. `tests/policy_test.py` holds `ACTS` to the
-   table and to this paragraph; `tests/forge_smoke.py` proves the
-   boundary with synthetic peers. `GET /v1/models` lists one entry a
+   On a plain listener only the loopback socket peer may sign in, send
+   a token, or use the page. Other peers get 403 `boundary` before
+   the route reads any credential or body; anonymous health is not an
+   authentication check. Neither LAN membership nor forwarded headers
+   grant an exception. A reverse proxy is the socket peer: do not
+   publish the local HTTP port through one. Over TLS the route table
+   decides who may act. `GET /v1/models` lists one entry a
    served role, in the shape the router lists: the file's stem as id,
    the role among its aliases, its status. Nothing of the engine's own
    listing passes, never a path. A `model` that is neither a role nor a
@@ -1939,10 +1934,12 @@ and may change freely.
    7 or 3650) answers the turns' numbers for the window and `sends`,
    the rows of `spark stats --sends` for it. A row is day,
    destination, bytes and turns: what left this machine, never a word
-   of it. The page shows them under activity, and under a user's
-   settings. `GET /api/models`
-   answers this machine's model table `{name, total_gb, budget_gb,
-   budget_pct, backend, cap_note, models: model.model_rows}`, what
+   of it. Only the admin sees this machine-wide report, under activity.
+   A named user gets 403, with no baseline, path, runtime settings or
+   activity numbers. There is no per-user activity ledger.
+   `GET /api/models` answers this machine's model table:
+   `{name, total_gb, budget_gb, budget_pct, backend, cap_note,
+   models: model.model_rows}`, what
    `spark model` on a client prints instead of its own numbers. The
    server answers every route from site.env and spark.env as they are
    now: `ForgeServer.cfg` re-reads them when either changes, the
@@ -1989,7 +1986,7 @@ and may change freely.
    answer to a Host that is a name carries `Strict-Transport-Security:
    max-age=604800`, one week. The names the page answers to grow by
    `SPARK_FORGE_NAME` and the certificate's DNS names. The links say
-   `SPARK_FORGE_NAME` when it is set, and `state/forge-url` keeps the
+   `SPARK_FORGE_NAME` over HTTPS when set. `state/forge-url` keeps the
    bound address. In own mode (`spark serve https own`) a second, plain
    listener runs on the page's port plus one, with two routes and
    nothing else. `GET /` says what to do, and `GET /ca` is the root in
@@ -3195,6 +3192,11 @@ One grammar for every verb. A verb that breaks a rule is a bug.
   key or login. An older key file or login without a binding must be
   selected again for remote use; local sealed history stays. A token
   already accepted by the local store is not sent elsewhere on login.
+  Private Forge requests, even without a token, require verified HTTPS
+  or direct HTTP on localhost or a literal loopback address. Only public
+  discovery and gate probes run over a network HTTP connection. For an
+  old HTTP Forge peer, switch to HTTPS and log in again. Raw engine
+  keys and connections are separate.
   To bind it, use `spark user login NAME --peer`. The displayed peer
   must identify itself as a Forge and accept NAME before spark saves
   a new binding. Its health and account checks use that one origin.
@@ -3314,7 +3316,7 @@ source or conversation contents.
 spark check                     # must exit 0
 spark check --selftest          # every fixture-testable row flips
 spark check --chaos             # every rehearsed failure: break, red, remedy, green
-spark serve                     # the engine and the page: up, at one LAN address
+spark serve                     # the engine and the page: where each one answers
 python3 tests/forge_smoke.py    # the API and the page, against a stub model
 python3 tests/docs_test.py      # the docs say what the tree holds (credits, counts)
 python3 tests/widget_pty.py pager        # $PAGER at a tty; plain when absent

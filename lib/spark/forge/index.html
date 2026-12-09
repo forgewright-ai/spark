@@ -258,7 +258,7 @@
       <span id="user-add-note" class="muted small"></span>
     </form>
     <div id="user-new" hidden>
-      <p class="muted small">the token, shown once, never stored; it is the only key. Scan the QR on that person's phone, or give them the token.</p>
+      <p class="muted small">the token, shown once, never stored; it is the only key. Give that person the token. Over HTTPS they can scan the QR instead.</p>
       <div id="user-root" hidden>
         <p class="muted small">scan 1: the root, installed once on that phone</p>
         <div id="user-root-qr" class="qr" aria-label="the root certificate's QR"></div>
@@ -311,7 +311,7 @@
     <p data-doc="docs/INSTALL.md">An ordinary user's token opens only that user's chat and store. The
       admin token can run commands here; with passwordless <code>sudo</code>, it can
       run as root.</p>
-    <p data-doc="README.md">Anyone on your network can read plain HTTP, including tokens.</p>
+    <p data-doc="README.md">Other devices need HTTPS for the page.</p>
     <p>Every button on this page is a <code>spark</code> verb run on the machine, and the
       page never runs a command you did not click. The theme at the top changes
       this browser only.</p>

@@ -30,10 +30,9 @@ erase existing data. The rest is for later.
 spark runs a model here by default, with no telemetry. If you
 configure a model server elsewhere, it receives the text you send;
 README.md says what each command sends, under What leaves this
-machine. Setup starts the model engine, a page server on one LAN
-address, and a health check. The page needs a token but uses plain
-HTTP until you configure https (section 5, HTTPS for the page).
-Anyone on that network can read plain HTTP. Conversations are kept
+machine. Setup starts the model engine, the page and a health check.
+The page is local only unless you configure HTTPS for other devices.
+Conversations are kept
 locally for 30 days by default; `SPARK_HISTORY=off` keeps none.
 Section 5 covers sharing. Section 8, the threat model, covers access
 and storage.
@@ -549,10 +548,9 @@ answers more often: `spark model list` shows them.
 
 ## 5. Other machines and your phone
 
-This machine can serve its model to other machines and to a browser,
-at `http://<host>:8081`. The traffic is plain HTTP unless you give the
-page a certificate (below). Anyone on your network can read plain
-HTTP.
+By default, open `http://127.0.0.1:8081` on this machine. For another
+machine or phone, configure HTTPS below. This changes how the page
+listens, not the model engine's address or port.
 
 - `spark serve on` starts the engine and the page's server. They come
   back after a restart. `spark serve off` stops them.
@@ -568,8 +566,8 @@ sudo firewall-cmd --permanent --add-port=8081/tcp
 sudo firewall-cmd --reload
 ```
 
-With a cable and Wi-Fi both connected, spark serves at one address: the
-one your default route uses. `spark serve` prints it.
+With HTTPS, the page serves at one address. With cable and Wi-Fi both
+connected, it uses your default route. `spark serve` prints the address.
 
 Another machine of yours:
 
@@ -613,8 +611,7 @@ from your own, so it treats both the same way.
 
 A browser or a phone:
 
-Use a trusted network for plain HTTP, or set up HTTPS for the page,
-below, before sharing. An ordinary
+Set up HTTPS before sharing the page. An ordinary
 user's token opens only that user's chat and store. The admin token
 can run commands here; with passwordless `sudo`, it can run as root.
 The login QR holds that admin token. Keep it private and never put a
@@ -633,14 +630,20 @@ person's phone. The same card removes a user: click remove twice. A
 user who lost their phone rotates their token under settings and scans
 the new QR. Under machine, `https` turns the page's https on and
 `update` moves spark to the newest release. Both restart the page, so
-log in again. What left this machine is under activity, and under a
-user's settings.
+log in again. Only the admin can read machine-wide activity.
 
 ### HTTPS for the page
 
-The page is plain HTTP until you give it a certificate. Then it serves
-https on the same port, and the login link, the QR and `spark client
-URL` follow.
+Plain HTTP is for this machine only. If another device used an older
+HTTP address, configure one of the two choices below, then give it the
+new HTTPS link. Restart the old page so it no longer serves HTTP.
+Rotate tokens used over the old network connection. For local-only use,
+clear an explicit LAN `SPARK_FORGE_HOST`, restart the page and use the
+loopback address. An explicit non-loopback HTTP bind is refused.
+Clients may discover an old network HTTP Forge, but send it no
+conversations, actions or tokens, even when not logged in.
+After switching to trusted HTTPS, log in again at the new origin.
+The raw model engine's key policy is separate.
 
 1. A pair you were given, from your office, certbot, step or `tailscale
    cert`: `spark serve https CERT KEY`. When the certificate carries a
@@ -652,20 +655,20 @@ URL` follow.
    it, and renews the certificate itself. Each phone installs the root
    once: `spark serve --login` shows its QR first, then the login's.
    On the page, the root's link and QR are under machine, and beside
-   a new user's login QR.
+   a new user's login QR. Before trusting the downloaded root, compare
+   its SHA256 fingerprint with the one on the serving machine, using
+   a separate trusted channel. Never bypass a certificate warning.
    On iOS, after the profile, turn the root on under General, About,
    Certificate Trust Settings. Android says the network may be
    monitored: that is the root. The root signs for this machine's
    names and no other.
 3. `spark serve https` only shows certificate status and who must trust
    it; it does not turn on HTTPS. Follow step 1 or 2 to configure it.
-   `spark serve https off` is plain HTTP again.
+   `spark serve https off` returns to local-only HTTP. Clear an explicit
+   LAN host first.
 
-Over plain HTTP an admin action (a verb run, the do console, the soul,
-the check) answers this machine and its own networks alone. A request
-routed in from farther is refused and told to serve https. A reverse
-proxy in front of the page is the peer: spark reads no forwarded
-header, so put the proxy on this network or serve https.
+Do not expose the local HTTP port through a network proxy. The socket
+peer, not a forwarded header, is what the page sees.
 
 Another spark that does not trust the issuer pins the certificate:
 `spark client https://HOST:8081 --pin FINGERPRINT`, with the
@@ -679,10 +682,10 @@ Another OS user on this Linux machine: run `spark serve share on` and
 install line. They share one engine and keep their own soul and memory.
 
 A program, a script or a CI job gets its own user and token. The API
-has the OpenAI shape:
+has the OpenAI shape. Use your server's trusted HTTPS address:
 
 ```sh
-curl -sN http://<host>:8081/v1/chat/completions \
+curl -sN https://studio.example:8081/v1/chat/completions \
   -H "Authorization: Bearer $YOUR_SPARK_USER_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"messages":[{"role":"user","content":"hello"}],"stream":true}'
@@ -930,18 +933,15 @@ the same under Bugs.
 
 ## 8. What an attacker can and cannot do
 
-spark serves plain HTTP on one address of your network, or https with
-a certificate you configured above. Without one, your
-network is the trust boundary.
+The page binds loopback by default. Sharing it requires HTTPS. The raw
+model engine is a separate listener: its address has not changed.
+Do not expose it just to share the page.
 
-- Over plain HTTP, anyone on your network can read the traffic, tokens
-  included. A captured token works until it is rotated. Rotate with
-  `spark user token --new`, or `spark serve --login --new` for the
-  admin.
-- Over plain HTTP a captured admin token acts from this network alone:
-  a verb run or a command through the do console answers no peer
-  routed in from outside it. Over https it acts from anywhere a valid
-  session reaches.
+- With a token copied from an older plain HTTP setup, someone can still
+  sign in until you rotate it. Rotate with `spark user token --new`,
+  or `spark serve --login --new` for the admin.
+- HTTPS protects the trip to the server, not a token copied from a
+  device or a login QR. Verify the certificate before signing in.
 - Guessing a token is slow: 10 wrong tokens in a minute lock that
   address out for a minute.
 - The admin token can run any command on this machine. With

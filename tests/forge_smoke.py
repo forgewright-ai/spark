@@ -7,7 +7,6 @@
 import hashlib
 import http.client
 import io
-import ipaddress
 import json
 import os
 import re
@@ -178,73 +177,34 @@ def sse(raw):
     return out
 
 
-def admin_boundary(ok):
-    """The acting admin rows over plain http: a routed peer is 403
-    boundary before any body is read; loopback and a peer on one of this
-    machine's networks answer, and over TLS the routed peer answers too.
-    A fake server, the real _route and the real bearer check."""
-    import email.message
+def transport_boundary(ok):
+    """The real dispatcher with a synthetic socket peer: transport precedes auth."""
     from types import SimpleNamespace
-    from unittest.mock import patch
+    from unittest.mock import Mock, patch
     from spark import forgeserve as fs
-
-    nets = [ipaddress.ip_network("192.0.2.0/24"), ipaddress.ip_network("2001:db8::/64")]
-    cases = (("127.0.0.1", True), ("::1", True), ("192.0.2.7", True), ("2001:db8::9", True),
-             ("::ffff:192.0.2.7", True), ("203.0.113.9", False), ("2001:db8:1::9", False), ("nonsense", False))
-    got = [(ip, fs.peer_is_local(ip, nets)) for ip, _w in cases]
-    ok(got == list(cases), "peer_is_local: loopback and the own networks are local, a routed peer is not", got)
-    # the three RFC 1918 blocks, built from their numbers: a dotted
-    # private address is what the privacy gate refuses in the tree
-    blocks = [str(ipaddress.ip_address(n)) for n in ((10 << 24) + 66051, (172 << 24) + (31 << 16) + 7, (192 << 24) + (168 << 16) + 7)]
-    ok(all(fs.peer_is_local(ip, []) for ip in blocks) and fs.peer_is_local("fe80::1", []) and fs.peer_is_local("fd00::9", [])
-       and not fs.peer_is_local("203.0.113.9", []) and not fs.peer_is_local("2001:db8::9", []),
-       "with no networks read, the private and link-local ranges stand in", blocks)
-    linux = ("1: lo    inet 127.0.0.1/8 scope host lo\n2: enp2s0    inet 192.0.2.10/24 brd 192.0.2.255 scope global\n"
-             "2: enp2s0    inet6 2001:db8::10/64 scope global\n")
-    mac = ("lo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\n\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x1\n"
-           "en0: flags=8863\n\tinet 192.0.2.10 netmask 0xffffff00 broadcast 192.0.2.255\n")
-    got = [str(n) for n in fs._parse_networks(linux)]
-    ok(got == ["127.0.0.0/8", "192.0.2.0/24", "2001:db8::/64"], "ip -o addr parsed to this machine's networks", got)
-    got = [str(n) for n in fs._parse_networks(mac)]
-    ok(got == ["127.0.0.0/8", "fe80::/64", "192.0.2.0/24"], "ifconfig parsed to this machine's networks", got)
-
-    token = "fixture-admin-" + "x" * 40
-    logged = []
-
-    def ask(ip, scheme, method, path, as_admin=True):
-        server = SimpleNamespace(scheme=scheme, hosts={"127.0.0.1:1"}, cfg=SimpleNamespace(name="fixture"),
-                                 admin_token=lambda: token, locked_out=lambda ip: False, failed=lambda ip: None,
-                                 user_by_bearer=lambda t: None, session_of=lambda sid: None,
-                                 local_peer=lambda ip: fs.peer_is_local(ip, nets))
-        h = object.__new__(fs.Handler)
-        h.server, h.client_address, h.command = server, (ip, 1), method
-        h.headers = email.message.Message()
-        h.headers["Host"] = "127.0.0.1:1"
-        h.headers["X-Spark"] = "1"
-        if as_admin:
-            h.headers["Authorization"] = "Bearer " + token
-        answers = []
-        h._error = lambda code, kind, hint, extra=None: answers.append((code, kind))
-        h._body = lambda: {}
-        for name in ("api_run", "api_do_propose", "api_do_run", "api_check_refresh", "api_soul_write", "api_users_add",
-                     "api_users_remove", "api_serve"):
-            setattr(h, name, lambda body=None, name=name: answers.append(name))
-        with patch.object(fs, "log", lambda line: logged.append(line)):
-            h._route(method, path)
-        return answers
-
-    for method, pattern in fs.ACTS:
-        path = pattern.replace("*", "nobody")      # a `*` is one segment: the boundary reads it as the table does
-        a = ask("203.0.113.9", "http", method, path)
-        ok(a == [(403, "boundary")], "%s %s over plain http from a routed peer: 403 boundary, the body unread" % (method, path), a)
-        for ip, scheme in (("203.0.113.9", "https"), ("192.0.2.7", "http"), ("127.0.0.1", "http"), ("2001:db8::9", "http")):
-            a = ask(ip, scheme, method, path)
-            ok(len(a) == 1 and isinstance(a[0], str), "%s %s from %s over %s: the route runs" % (method, path, ip, scheme), a)
-    a = ask("203.0.113.9", "http", "GET", "/api/serve")
-    ok(a == ["api_serve"], "a view (GET /api/serve) is no act: it answers a routed peer over plain http", a)
-    a = ask("203.0.113.9", "http", "POST", "/api/run", as_admin=False)
-    ok(a == [(401, "auth")], "no bearer from a routed peer: the 401 comes first, nothing about the boundary", a)
-    ok(sum("refused: POST /api/run over plain http" in line for line in logged) == 1, "the refusal is one line in the log", logged)
+    cfg = SimpleNamespace(forge_scheme="http", forge_port=8081, forge_host="", forge_name="fixture.example")
+    with patch.object(fs, "wait_lan_ip", return_value="192.0.2.7") as lan, patch.object(fs, "forge_url", return_value=""):
+        ok(fs._host_port(cfg, [], True)[0] == "127.0.0.1" and fs.link_url(cfg) == "http://127.0.0.1:8081" and not lan.called,
+           "local HTTP never asks for a LAN address or uses a certificate's name")
+        cfg.forge_scheme = "https"
+        ok(fs._host_port(cfg, [], True)[0] == "192.0.2.7" and fs.link_url(cfg) == "https://fixture.example:8081",
+           "configured HTTPS preserves LAN selection and the certificate name")
+    for ip in ("192.0.2.7", "2001:db8::9"):
+        for method, path in fs.ROUTES:
+            if path == "/api/health":
+                continue
+            h = object.__new__(fs.Handler)
+            h.server, h.client_address = Mock(scheme="http"), (ip, 1)
+            h._host_ok, h._auth, h._body, h._error = Mock(return_value=True), Mock(), Mock(), Mock()
+            h._route(method, path.replace("*", "fixture"))
+            ok(h._error.call_args is not None and h._error.call_args[0][:2] == (403, "boundary")
+               and not h._auth.called and not h._body.called,
+               "%s %s: off-host http refused before auth or body" % (method, path))
+    # The named user's UI never requests machine statistics; keep the
+    # endpoint check on the wire below as an independent server-side proof.
+    js = open(os.path.join(REPO, "lib/spark/forge/spark.js")).read()
+    ok(js.count('api.get("/api/stats') == 1 and 'monitor.loadSends' not in js,
+       "only the admin activity view requests machine statistics")
 
 
 def generation_admission(ok):
@@ -873,6 +833,12 @@ def tls_cases(ok, spark, env, home, state, exe):
             st, _, _ = hreq("GET", "/api/health", headers={"Host": "evil.example"})
             ok(st == 400, "a Host that is not the page's is 400 over TLS too", st)
             admin = open(state + "/forge-token").read().strip()
+            st, _, raw = hreq("POST", "/api/users", {"name": "securepair"},
+                              {"X-Spark": "1", "Authorization": "Bearer " + admin})
+            d = json.loads(raw)
+            from spark import qr
+            ok(st == 200 and d.get("link") == url + "/login#t=" + d.get("token", "") and
+               d.get("qr") and d["qr"] == qr.encode(d["link"]), "trusted TLS pairing keeps named-user link and QR")
             st, hd, _ = hreq("POST", "/api/login", {"token": admin}, {"X-Spark": "1", "Origin": url})
             ok(st == 200 and "; Secure" in hd.get("Set-Cookie", ""), "login over TLS with its own origin: 200, a Secure cookie", (st, hd.get("Set-Cookie", "")[-40:]))
             st, _, _ = hreq("POST", "/api/login", {"token": admin}, {"X-Spark": "1", "Origin": "http://127.0.0.1:%d" % port})
@@ -1071,9 +1037,9 @@ def page_units(ok):
         forge_scheme, forge_cert, forge_name = "http", "", ""
     saved = (forgeserve.link_url, forgeserve.tls.is_own)
     try:
-        forgeserve.link_url = lambda cfg, url=None: "http://192.0.2.9:8081"
+        forgeserve.link_url = lambda cfg, url=None: "http://127.0.0.1:8081"
         d = forgeserve.https_facts(Cfg())
-        ok(d == {"mode": "off", "link": "http://192.0.2.9:8081/login"}, "https_facts over plain http: mode off, the page's link, nothing else", d)
+        ok(d == {"mode": "off", "link": "http://127.0.0.1:8081/login"}, "https_facts over plain http: mode off, the page's link, nothing else", d)
         Cfg.forge_scheme, Cfg.forge_cert = "https", "/nowhere/leaf.crt"
         forgeserve.link_url = lambda cfg, url=None: "https://192.0.2.9:8081"
         forgeserve.tls.is_own = lambda c: True
@@ -1237,7 +1203,7 @@ def main():
         print("  %s %s%s" % ("ok  " if cond else "FAIL", what, ("   " + str(extra)[:300]) if extra and not cond else ""))
         fails += not cond
 
-    admin_boundary(ok)
+    transport_boundary(ok)
     generation_admission(ok)
     reply_interruptions(ok)
     verb_runner(ok)
@@ -1278,7 +1244,7 @@ def main():
         env.update({"HOME": home, "XDG_CONFIG_HOME": home + "/.config", "XDG_STATE_HOME": home + "/.local/state",
                     "XDG_DATA_HOME": home + "/.local/share", "PATH": bins + ":" + env.get("PATH", ""),
                     "SPARK_SERVE_HOST": "127.0.0.1", "SPARK_API_KEY": smoke.TOKEN,
-                    "SPARK_FORGE_HOST": "127.0.0.1", "SPARK_FORGE_PORT": str(port),
+                    "SPARK_FORGE_PORT": str(port),
                     "SPARK_NO_APPLY": "1", "SPARK_NO_REFRESH": "1", "SPARK_SERVICE": "none", "SPARK_TIMEOUT": "5",
                     "SITE_NAME": "fixture", "SHELL": "/bin/bash", "TERM": "xterm-256color",
                     "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
@@ -1293,6 +1259,16 @@ def main():
 
         print("forge_smoke: stub llama-server at %s, forge at %s, HOME %s" % (stub_url, url, home))
 
+        # No host was configured: the first run below serves at loopback.
+        for command in (("forge", "--foreground"), ("forge", "on")):
+            rc, out, err = spark(*command, extra={"SPARK_FORGE_HOST": "192.0.2.7"})
+            ok(rc == 78 and "spark serve https" in out + err,
+               "explicit LAN address without TLS: startup refused with remedy", out + err)
+        rc, out, err = spark("serve", "--login", "--show-token", extra={"SPARK_FORGE_HOST": "192.0.2.7"})
+        ok(rc == 78 and "token  " not in out and "#t=" not in out,
+           "misconfigured off-host cleartext never prints pairing credentials")
+        rc, out, _ = spark("check", "--porcelain", extra={"SPARK_FORGE_HOST": "192.0.2.7"})
+        ok("configured page address needs https" in out, "check flags a LAN bind without claiming the page is running")
         # refusals before anything binds
         rc, out, err = spark("forge", "--foreground", "--host", "0.0.0.0")
         ok(rc == 78 and "0.0.0.0" in err, "--foreground --host 0.0.0.0 -> 78", err)
@@ -1566,7 +1542,7 @@ def main():
                and all(set(r) == {"day", "dest", "bytes", "turns"} and isinstance(r["bytes"], int) for r in d["sends"]),
                "/api/stats carries sends: day, dest, bytes, turns a row (%d rows)" % len(d.get("sends") or []), raw[:200])
             st, _, raw = req(url, "GET", "/api/stats?days=1", headers=ubearer, timeout=30)
-            ok(st == 200 and isinstance(json.loads(raw).get("sends"), list), "/api/stats answers a user with sends too", raw[:100])
+            ok(st == 403 and set(json.loads(raw)) == {"error"}, "/api/stats exposes no host metadata to a named user", raw[:100])
             # /api/models: the box's table for a client's `spark model`, any role
             st, _, raw = req(url, "GET", "/api/models", headers={"Authorization": "Bearer " + utoken}, timeout=30)
             dm = json.loads(raw)
@@ -2326,16 +2302,12 @@ def main():
 
             # a user minted from the page: the admin's POST /api/users, the
             # token once with its login link and the link's QR as a matrix
-            from spark import qr as _qr
             xs = {"X-Spark": "1"}
             st, _, raw = req(url, "POST", "/api/users", {"name": "upage"}, headers=dict(bearer, **xs))
             dn = json.loads(raw) if st == 200 else {}
             ok(st == 200 and set(dn) == {"name", "token", "link", "qr"} and dn["name"] == "upage"
-               and len(dn["token"]) >= 40 and dn["link"].endswith("#t=" + dn["token"]),
-               "POST /api/users: a user minted, the token and its link once", raw[:120] if st != 200 else "")
-            nq = len(dn.get("qr") or [])
-            ok(nq >= 21 and all(len(r) == nq and set(r) <= {0, 1} for r in dn["qr"]) and dn["qr"] == _qr.encode(dn["link"]),
-               "POST /api/users: the QR is qr.encode of the login link, a square 0/1 matrix", nq)
+               and len(dn["token"]) >= 40 and dn["link"] == "" and dn["qr"] == [],
+               "POST /api/users: local token returned once, no phone link or QR")
             st, _, raw = req(url, "GET", "/api/me", headers={"Authorization": "Bearer " + dn.get("token", "x")})
             ok(st == 200 and json.loads(raw).get("user") == "upage", "the minted token opens /api/me as that user", raw[:100])
             st, _, _ = req(url, "POST", "/api/users", {"name": "upage"}, headers=dict(bearer, **xs))
@@ -2534,7 +2506,7 @@ def main():
             st, _, _ = req(url, "GET", "/api/check", headers=ubearer)
             ok(st == 200, "user /api/check 200", st)
             st, _, _ = req(url, "GET", "/api/stats?days=1", headers=ubearer)
-            ok(st == 200, "user /api/stats 200", st)
+            ok(st == 403, "user /api/stats needs admin", st)
             st, _, _ = req(url, "GET", "/api/bar", headers=ubearer, timeout=30)
             ok(st == 404, "user /api/bar 404 (gone with v1.97)", st)
             st, _, raw = req(url, "POST", "/v1/chat/completions",
@@ -2626,23 +2598,18 @@ def main():
                 return p.returncode, buf.decode("utf-8", "replace")
 
             sys.path.insert(0, os.path.join(REPO, "lib"))
-            from spark import qr as _qr
-            link = url + "/login#t=" + token
             rc, out = at_pty("forge", "--print-url")
             ok(rc == 0 and out.splitlines()[0] == url + "/login"
                and "token  " + token in out, "--print-url at a pty: url and token", out[:200])
-            ok(_qr.render(link, ascii_=False) in out or _qr.render(link, ascii_=True) in out,
-               "--print-url at a pty: the QR is qr.render of the login link", repr(out[:1200]))
-            ok("scan:" in out and link in out, "--print-url at a pty: the scan line and the link", out[-300:])
+            ok("#t=" not in out and "scan:" not in out, "no phone pairing link on loopback")
             rc, out = at_pty("forge", "--print-url", "--no-qr")
             ok(rc == 0 and "\u2588" not in out and "#t=" not in out
                and len([l for l in out.splitlines() if l.strip()]) == 2,
                "--print-url --no-qr: the two legacy lines", out)
             rc, out = at_pty("serve", "--login")
             ok(rc == 0 and out.splitlines()[0] == url + "/login" and "token  " + token in out
-               and (_qr.render(link, ascii_=False) in out or _qr.render(link, ascii_=True) in out)
-               and ("spark client " + url) in out and "spark user add NAME" in out,
-               "serve --login at a pty: the url, the token, the QR, then how another machine joins", out[-300:])
+               and "spark serve https" in out and "#t=" not in out and ("spark client " + url) not in out,
+               "local login offers HTTPS setup for a phone, not a loopback QR", out[-300:])
             rc, out, _ = spark("serve", "--login")
             ok(rc == 0 and out.splitlines()[0] == url + "/login" and token not in out and "#t=" not in out,
                "serve --login piped: the url and the joining steps, never the token", out)
@@ -2654,10 +2621,8 @@ def main():
                 if len(s) == 43 and all(c.isalnum() or c in "-_" for c in s):
                     got_tok = s
             ok(rc == 0 and got_tok, "user add at a pty: a token printed", out[:200])
-            ok(_qr.render(url + "/login#t=" + got_tok, ascii_=False) in out
-               or _qr.render(url + "/login#t=" + got_tok, ascii_=True) in out,
-               "user add at a pty: the QR is qr.render of that user's link")
-            ok("scan on qrguy's phone" in out, "user add at a pty: the scan line", out[-200:])
+            ok("scan on qrguy's phone" not in out and "#t=" not in out,
+               "a local user gets the token, not a cross-device login link")
 
             # the page carries the fragment-login wiring
             st, _, body = req(url, "GET", "/static/spark.js")
@@ -2675,11 +2640,8 @@ def main():
             rc, out, _ = spark("forge", "--print-url", "--user", "--show-token")
             ok(rc == 2 and "spark user add" in out, "--print-url --user: gone, names spark user add", out)
             rc, out, _ = spark("forge", "--print-client")
-            ls = out.splitlines()
-            ok(rc == 0 and ls[0] == "SITE_PEER_AI_URL=" + url and "spark user add NAME" in out
-               and ("spark client " + url) in out and "spark user login NAME" in out
-               and "keep the admin token here" in out,
-               "--print-client: mint here, client and login there, no secret", out)
+            ok(rc == 0 and "SITE_PEER_AI_URL=" not in out and "spark serve https" in out,
+               "--print-client: no plain peer URL; instructions to configure HTTPS", out)
             ok(token not in out and "forge-token" not in out, "--print-client never hands out the admin token", out)
             rc, out, _ = spark("forge")
             ok(rc == 0 and ("page     " + url + "/login") in out and "stub-7b-q4" in out
@@ -2722,8 +2684,8 @@ def main():
             drot = json.loads(raw)
             utoken2 = drot.get("token", "")
             ok(st == 200 and utoken2 and utoken2 != utoken, "POST /api/user/token: a fresh token, returned once", raw[:80])
-            ok(set(drot) == {"token", "link", "qr"} and drot["link"].endswith("/login#t=" + utoken2) and drot["qr"] == _qr.encode(drot["link"]),
-               "POST /api/user/token: the login link and its QR too (v1.97)", sorted(drot))
+            ok(set(drot) == {"token", "link", "qr"} and drot["link"] == "" and drot["qr"] == [],
+               "POST /api/user/token: no phone pairing link or QR in local mode", sorted(drot))
             st, _, _ = req(url, "POST", "/api/user/token", {}, headers=dict(bearer, **{"X-Spark": "1", "Origin": url}))
             ok(st == 403, "the admin has no personal token to rotate here", st)
             st, _, _ = req(url, "GET", "/api/check", headers=ubearer)
@@ -2850,6 +2812,7 @@ def main():
         if not exe:
             print("  skip the page over TLS   (no openssl binary here)")
         else:
+            env["SPARK_FORGE_HOST"] = "127.0.0.1"  # TLS fixture stays on loopback too
             tls_cases(ok, spark, env, home, state, exe)
         # v1.64: a unit here (runit, played by an sv stub under SPARK_OS=
         # Linux): `forge on` starts the page's server through it and waits
