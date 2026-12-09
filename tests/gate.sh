@@ -267,6 +267,7 @@ group_lint() {
     static
     tree_privacy
     run docs_test.py "$PY" tests/docs_test.py
+    run advisories_test.py "$PY" tests/advisories_test.py
     run patch_test.py "$PY" tests/patch_test.py
     # the patch lane's fence proven on a scratch repository; the runner on stand-ins
     run "patch_test selftest" "$PY" tests/patch_test.py --selftest

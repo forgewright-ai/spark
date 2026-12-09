@@ -35,3 +35,4 @@ finish_test.sh	0.7
 widget_pty pager	0.4
 patch_test.py	0.1
 qr_test.py	0.1
+advisories_test.py	0.1

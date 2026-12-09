@@ -603,9 +603,14 @@ tests/          smoke.py (the spine end to end against a stub engine; its
                 section, on a signed v* tag whose commit ci.yml passed
                 workflows/codeql.yml: GitHub's static analysis over the python
                 and the javascript, on a push to main, a pull request and weekly
-                workflows/advisories.yml: weekly, one job per pin: one issue
-                when llama.cpp published a security advisory after the
-                engine pin's date, or sherpa-onnx after the voice pin's
+                workflows/advisories.yml: checks published upstream advisories
+                weekly for the pinned native llama.cpp and sherpa-onnx releases.
+                Exact pin hits and recent unmapped advisories can open one issue
+                per pin; older unmapped advisories stay in the run summary for
+                review. Publication date never establishes a fix. The helper
+                compares literal llama.cpp build tags and stable sherpa-onnx
+                version bounds only for matching native package identities and
+                verified upstream tag mappings. No automated pin changes
                 workflows/line-audition-help.yml: by hand, each OS's --help for
                 the commands the prompt-line audition names, as artifacts
                 dependabot.yml: the workflows' action sha pins, kept current weekly

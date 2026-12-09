@@ -54,6 +54,7 @@ runner, then the 3 groups of suites side by side on each OS:
 sh tests/gate.sh full lint
 # every fast check over the tree, and the privacy gate over the whole tree
 python3 tests/docs_test.py
+python3 tests/advisories_test.py
 python3 tests/patch_test.py
 python3 tests/patch_test.py --selftest
 python3 tests/gate_run.py --selftest
@@ -152,9 +153,9 @@ bootstrap on the runner. The `debian`, `arch`, `void`, `fedora` and
 `void` job starts a runsvdir first, so it proves `spark-check` running
 supervised. The `green` job needs every other job: the one name a
 ruleset on `main` can require. `codeql.yml` is GitHub's static analysis
-over the python and the javascript. `advisories.yml` opens one issue
-when llama.cpp publishes a security advisory after the engine pin's
-date, and one when sherpa-onnx does after the voice pin's.
+over the python and the javascript. `advisories.yml` checks the exact
+llama.cpp and sherpa-onnx pins. It gives unresolved cases to a person
+and retains the after-pin notice when the versions cannot be mapped.
 `dependabot.yml` keeps every action's sha pin current. The Debian image
 is pinned by its digest, moved by hand. `tests/context_bench.py`
 measures bounded file and thread context with synthetic inputs, without
