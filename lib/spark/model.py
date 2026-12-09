@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -462,6 +463,156 @@ def _model_add(args):
     return cmd_model([name])
 
 
+def _removal_engine_live(cfg):
+    """True/False/unknown. A deletion needs proof, not the port-scoped PID list
+    used for service control. This observer never signals or changes a server."""
+    from . import PID_FILE, TOKEN_FILE, run
+    try:
+        with open(PID_FILE, encoding="ascii") as f:
+            tracked = int(f.read(32).strip())
+        if not 0 < tracked <= 2**31 - 1:
+            return None
+    except FileNotFoundError:
+        tracked = None
+    except (OSError, ValueError):
+        return None
+
+    rc, out = run(["ps", "-axww", "-o", "pid=,ppid=,command="])
+    if rc or not out.strip():
+        return None
+    tokens = {TOKEN_FILE} if cfg.client else {TOKEN_FILE, cfg.token_file}
+    marks = [" --api-key-file %s " % f for f in tokens if f]
+    parents = {}
+    wrappers = set()
+    for line in out.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) != 3 or not all(f.isascii() and f.isdecimal() for f in fields[:2]):
+            return None
+        pid, ppid, cmd = fields
+        if pid == str(tracked):
+            # The PID may have been recycled, or ps may hide its command.
+            if "llama-server" not in cmd and "serve --foreground" not in cmd:
+                return None
+            tracked = None
+        elif not ("llama-server" in cmd and any(mark in " " + cmd + " " for mark in marks)):
+            continue
+        parents[pid] = ppid
+        args = cmd.split(None, 4)
+        prog = os.path.basename(args[0])
+        if ((prog == "sg" and args[1:4] == ["render", "-c", "exec"])
+                or (prog in ("sh", "bash", "dash") and args[1:3] == ["-c", "exec"])):
+            wrappers.add(pid)
+    if tracked is not None:
+        # Even a successful process listing can omit a PID. ESRCH proves
+        # exit; permission failure or a still-live unseen PID proves nothing.
+        try:
+            os.kill(tracked, 0)  # existence probe only, no signal is sent
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return None
+        else:
+            return None
+    if len(parents) > 1:
+        # One record can describe one native engine and its actual wrapper
+        # ancestors, not two engines (even on the same port at different IPs).
+        native = parents.keys() - wrappers
+        if len(native) != 1:
+            return None
+        pid = next(iter(native))
+        chain = {pid}
+        while parents[pid] in wrappers and parents[pid] not in chain:
+            pid = parents[pid]
+            chain.add(pid)
+        if chain != parents.keys():
+            return None
+    return bool(parents)
+
+
+def _running_weights():
+    """Check both launch records. A missing ember is valid only for a one-role launch."""
+    import configparser
+    from . import engine
+    try:
+        presets = configparser.ConfigParser(interpolation=None)
+        with open(os.path.join(engine.ROUTER_DIR, "presets.ini"), encoding="utf-8") as f:
+            presets.read_file(f)
+        roles = set(presets.sections())
+        if roles not in ({"spark"}, set(engine.ROLES)):
+            return None
+        files = []
+        for role in engine.ROLES:
+            link = os.path.join(engine.ROUTER_DIR, role + ".gguf")
+            if role not in roles:
+                if os.path.lexists(link):
+                    return None
+                continue
+            path = presets[role]["model"]
+            actual = os.stat(link)
+            if not (os.path.islink(link) and stat.S_ISREG(actual.st_mode)
+                    and os.path.samestat(actual, os.stat(path))):
+                return None
+            files.append(actual)
+        return files
+    except (OSError, ValueError, KeyError, configparser.Error):
+        return None
+
+
+def _remove_weight(cfg, name, rows):
+    """Remove one direct regular GGUF. A catalog entry is data, not authority to name a path."""
+    from . import engine
+    fname = next((row[1] for row in rows if row[0] == name), name)
+    if (os.path.basename(fname) != fname or not fname.endswith(".gguf")
+            or any(ord(c) < 32 or ord(c) == 127 for c in fname)):
+        say("spark model -- choose a downloaded model name or a .gguf filename from spark model list")
+        return 2
+    try:
+        # Resolve the configured inventory once. Neither stat nor unlink follows a
+        # subdirectory; a final symlink does not count as a downloaded weight.
+        dfd = os.open(cfg.models_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            target = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
+            if not stat.S_ISREG(target.st_mode):
+                say("spark model -- %s is not a regular model file" % fname)
+                return 2
+            # Preserve the configured rows as well as the effective spark override
+            # or fallback. Match by inode: a link/alternate spelling may name it.
+            held = [os.path.join(cfg.models_dir, row[1]) for row in engine.chosen_rows(cfg).values() if row]
+            held.append(engine.model_file(cfg))
+            live = _removal_engine_live(cfg)
+            if live is None:
+                say("spark model -- cannot verify engine state; check spark status and process visibility before removing weights")
+                return 1
+            launched = _running_weights() if live else []
+            if launched is None:
+                say("spark model -- cannot verify the running model; stop the engine before removing weights")
+                return 1
+            for path in filter(None, held):
+                try:
+                    active = os.stat(path)
+                except FileNotFoundError:
+                    continue
+                launched.append(active)
+            if any(os.path.samestat(target, active) for active in launched):
+                say("spark model -- %s is in use: choose another first" % name)
+                return 1
+            current = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
+            if not os.path.samestat(target, current):
+                say("spark model -- %s changed; list the models again" % fname)
+                return 1
+            os.unlink(fname, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+    except FileNotFoundError:
+        say("spark model -- %s is not downloaded" % name)
+        return 2
+    except OSError as e:
+        say("spark model -- could not remove %s: %s" % (fname, e.strerror))
+        return 1
+    say("ok     removed      %s" % name)
+    return 0
+
+
 def cmd_model(args):
     from . import engine
     cfg = config.load()
@@ -524,18 +675,7 @@ def cmd_model(args):
             return 2
         if cfg.client:
             return _client_no(cfg, "model rm")
-        match = [r for r in rows if r[0] == args[1]]
-        fname = match[0][1] if match else args[1]
-        path = os.path.join(cfg.models_dir, fname)
-        if not os.path.isfile(path):
-            say("spark model -- %s is not downloaded" % args[1])
-            return 2
-        if fname == engine.chosen_model_name(cfg) or path == engine.model_file(cfg):
-            say("spark model -- %s is in use: choose another first" % args[1])
-            return 1
-        os.remove(path)
-        say("ok     removed      %s" % args[1])
-        return 0
+        return _remove_weight(cfg, args[1], rows)
     name = args[0]
     match = [r for r in rows if r[0] == name]
     if name not in ("auto", "none") and not match:

@@ -3331,6 +3331,146 @@ def continuing_tag_cases(t):
          "chat: the continuing line skips a turn's tags", a + " | " + b)
 
 
+def model_removal_cases(t):
+    """Only a direct, inactive weight file in the configured inventory can be removed."""
+    from pathlib import Path
+    with tempfile.TemporaryDirectory(prefix="spark-model-rm-") as tmp:
+        home = Path(tmp)
+        models = home / "models"
+        conf = home / ".config" / "spark"
+        models.mkdir()
+        conf.mkdir(parents=True)
+        entries = {"LINE_TEST": "line.gguf", "CHAT_TEST": "chat.gguf", "SPARE_TEST": "spare.gguf",
+                   "MOVED_TEST": "../moved.gguf"}
+        (conf / "models.env").write_text("".join(
+            'MODEL_%s="%s https://example.invalid/test.gguf 1 %s 1"\nMODEL_%s_LICENSE="MIT"\n'
+            % (key, file, "0" * 64, key) for key, file in entries.items()))
+        progs = home / "bin"
+        progs.mkdir()
+        ps = progs / "ps"
+
+        def fake_ps(body):
+            ps.write_text("#!/bin/sh\n" + body + "\n")
+            ps.chmod(0o755)
+
+        idle = "echo '301 1 ps -axww -o pid=,ppid=,command='"
+        fake_ps(idle)
+        env = {"HOME": tmp, "PATH": str(progs) + os.pathsep + os.defpath, "SPARK_MODELS_DIR": str(models),
+               "SITE_AI_MODEL": "line-test", "SITE_EMBER_MODEL": "chat-test", "SPARK_NO_REFRESH": "1",
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        for f in ("line.gguf", "chat.gguf", "spare.gguf", "manual file.gguf", "readme.txt"):
+            (models / f).write_bytes(b"fixture")
+        (models / "folder.gguf").mkdir()
+        moved = home / "moved.gguf"
+        moved.write_bytes(b"outside inventory")
+        (models / "linked.gguf").symlink_to(moved)
+        os.link(models / "chat.gguf", models / "other-name.gguf")
+        (home / "line-alias").symlink_to(models / "line.gguf")
+
+        def rm(arg, extra=None):
+            p = subprocess.run([sys.executable, SPARK, "model", "rm", arg], env=dict(env, **(extra or {})),
+                               cwd=tmp, text=True, capture_output=True, timeout=15)
+            return p.returncode, p.stdout + p.stderr
+
+        for arg, path in (("line-test", models / "line.gguf"), ("chat-test", models / "chat.gguf"),
+                          ("other-name.gguf", models / "other-name.gguf")):
+            rc, msg = rm(arg)
+            t.ok(rc == 1 and path.is_file() and "in use" in msg, "model rm keeps the active role: " + arg, msg)
+        rc, msg = rm("line.gguf", {"SITE_AI_MODEL": "none", "SPARK_MODEL": str(home / "line-alias")})
+        t.ok(rc == 1 and (models / "line.gguf").is_file(), "model rm keeps an overridden model by file identity", msg)
+        for label, arg in (("absolute path", str(moved)), ("parent path", "../moved.gguf"),
+                           ("out-of-inventory catalog entry", "moved-test"), ("wrong suffix", "readme.txt"),
+                           ("symlink", "linked.gguf"), ("directory", "folder.gguf")):
+            rc, msg = rm(arg)
+            t.ok(rc == 2 and moved.is_file() and (models / "readme.txt").is_file()
+                 and (models / "linked.gguf").is_symlink() and (models / "folder.gguf").is_dir(),
+                 "model rm refuses: " + label, msg)
+        # The last launch names different weights from today's choices. Stub ps:
+        # no engine, weights, host service or network access is needed here.
+        router = home / ".local" / "state" / "spark" / "router"
+        router.mkdir(parents=True)
+        tok = router.parent / "api-token"
+        fake_ps("echo '123456 1 llama-server --port 45450 --api-key-file %s'" % tok)
+        live = {"SPARK_PORT": "45450"}
+        rc, msg = rm("spare-test", live)
+        t.ok(rc == 1 and (models / "spare.gguf").exists() and "stop the engine" in msg,
+             "model rm refuses when a running engine's launch weights are unknown", msg)
+        roles = (("spark", "spare.gguf"), ("ember", "manual file.gguf"))
+        presets = router / "presets.ini"
+        presets.write_text("".join("[%s]\nmodel = %s\n" % (role, models / file) for role, file in roles))
+        for role, file in roles:
+            (router / (role + ".gguf")).symlink_to(models / file)
+        for file in ("spare.gguf", "manual file.gguf"):
+            rc, msg = rm(file, live)
+            t.ok(rc == 1 and (models / file).is_file() and "in use" in msg,
+                 "model rm keeps a weight from the still-running engine: " + file, msg)
+        # The tracked launch predates both port and token changes. No real PID
+        # or signal is needed; the evidence is a disposable process listing.
+        pidfile = router.parent / "serve.pid"
+        pidfile.write_text("913579\n")
+        fake_ps("echo '913579 1 /usr/bin/llama-server --port 45449 --api-key-file /former/key'")
+        for file in ("spare.gguf", "manual file.gguf"):
+            rc, msg = rm(file, live)
+            t.ok(rc == 1 and (models / file).is_file() and "in use" in msg,
+                 "model rm keeps the tracked previous-port weight: " + file, msg)
+            (models / file).touch()  # keep failures independent
+        (router / "ember.gguf").unlink()
+        rc, msg = rm("manual file.gguf", live)
+        t.ok(rc == 1 and (models / "manual file.gguf").exists() and "cannot verify" in msg,
+             "model rm refuses an incomplete two-role launch record", msg)
+        (models / "manual file.gguf").touch()
+        presets.write_text("[spark]\nmodel = %s\n" % (models / "spare.gguf"))
+        # This is a third weight, not a role in either the old or current pair.
+        unused = models / "unused.gguf"
+        unused.write_bytes(b"fixture")
+        rc, msg = rm(unused.name, live)
+        t.ok(rc == 0 and not unused.exists(), "model rm can remove an unrelated weight during a tracked launch", msg)
+        # Two distinct native servers with different bind addresses can share
+        # a numeric port. The one set of role links cannot describe them both.
+        left = "/usr/bin/llama-server --host 127.0.0.1 --port 45450 --api-key-file %s" % tok
+        right = left.replace("127.0.0.1", "127.0.0.2")
+        fake_ps("echo '913579 1 %s'\necho '914579 1 %s'" % (left, right))
+        rc, msg = rm("manual file.gguf", live)
+        t.ok(rc == 1 and (models / "manual file.gguf").is_file() and "cannot verify" in msg,
+             "model rm refuses two native engines sharing one port", msg)
+        (models / "manual file.gguf").touch()
+        # A render-group wrapper and its own native child are one launch.
+        fake_ps("echo '913579 1 sg render -c exec %s'\necho '914579 913579 %s'" % (left, left))
+        unused.write_bytes(b"fixture")
+        rc, msg = rm(unused.name, live)
+        t.ok(rc == 0 and not unused.exists(), "model rm counts a wrapper and its child only once", msg)
+        competing = ("echo '913579 1 llama-server --port 45449'\n"
+                     "echo '914579 1 llama-server --port 45450 --api-key-file %s'" % tok)
+        for label, listing in (("failed ps", "exit 1"), ("empty ps", ":"), ("invalid ps", "echo unavailable"),
+                               ("multiple managed ports", competing)):
+            fake_ps(listing)
+            rc, msg = rm("spare-test", live)
+            t.ok(rc == 1 and (models / "spare.gguf").exists() and "cannot verify" in msg,
+                 "model rm refuses uncertain launch state: " + label, msg)
+            (models / "spare.gguf").touch()
+        fake_ps(idle)
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from spark import model as _model
+        for probe, expected in ((PermissionError(), None), (None, None), (ProcessLookupError(), False)):
+            with patch("spark.PID_FILE", str(pidfile)), patch("spark.run", return_value=(0, "301 1 ps")), \
+                    patch("os.kill", side_effect=probe) as kill:
+                state = _model._removal_engine_live(SimpleNamespace(client=True))
+            t.ok(state is expected and kill.call_args.args == (913579, 0),
+                 "model rm distinguishes an omitted PID from a proven exit: " + str(probe.__class__.__name__))
+        pidfile.write_text("invalid\n")
+        rc, msg = rm("manual file.gguf", live)
+        t.ok(rc == 1 and (models / "manual file.gguf").exists() and "cannot verify" in msg,
+             "model rm refuses an unreadable launch identity", msg)
+        (models / "manual file.gguf").touch()
+        pidfile.unlink()
+        for arg, path in (("spare-test", models / "spare.gguf"), ("manual file.gguf", models / "manual file.gguf")):
+            rc, msg = rm(arg)
+            t.ok(rc == 0 and not path.exists(), "model rm removes an unused catalog or manual weight: " + arg, msg)
+        rc, msg = rm("spare-test")
+        t.ok(rc == 2 and "not downloaded" in msg, "model rm names an already absent weight", msg)
+
+
 def model_name_cases(t):
     """v1.72: a model is named by its row in the list wherever a person
     reads it -- a stem, a file or a path; a file no row names keeps its
@@ -12966,6 +13106,7 @@ def main():
 
 
     def part_machine():
+        model_removal_cases(t)
         # the client shape: spark client (state, URL, off); the check's client rows
         rc, out, _ = spark("client", extra=off)
         t.ok(rc == 0 and "off: this machine runs its own model" in out, "spark client: not a client", out)
