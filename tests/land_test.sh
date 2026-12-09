@@ -307,4 +307,129 @@ then
     bad "release proof fixtures"
 fi
 
+# Verify the published file set from an actual annotated tag in an
+# isolated repository. The release key here exists only in this fixture.
+if command -v ssh-keygen >/dev/null 2>&1; then
+    A="$T/asset-tree"
+    mkdir -p "$A" "$T/ambient/spark"
+    git -C "$REPO" archive HEAD get bin lib engine.env models.env voice.env distro .github/workflows \
+        | tar -xf - -C "$A"
+    git -C "$A" init -q -b main
+    git -C "$A" add -A
+    GIT_AUTHOR_DATE=2001-02-03T04:05:06Z GIT_COMMITTER_DATE=2001-02-03T04:05:06Z \
+        git -C "$A" commit -q -m "asset fixture"
+    base=$(git -C "$A" rev-parse HEAD)
+    ssh-keygen -q -t ed25519 -N '' -C t -f "$T/asset-key"
+    ssh-keygen -q -t ed25519 -N '' -C t -f "$T/other-key"
+    for label in asset other; do
+        printf 'spark-release namespaces="git" %s\n' "$(cut -d' ' -f1,2 "$T/$label-key.pub")" > "$T/$label-signers"
+    done
+    git -C "$A" -c gpg.format=ssh -c user.signingkey="$T/asset-key" tag -s -m "asset fixture" v9.9
+    tag_object=$(git -C "$A" rev-parse 'refs/tags/v9.9^{tag}')
+    asset() { (cd "$A" && python3 "$REPO/.github/release-assets.py" "$@"); }
+    asset build v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" >/dev/null
+    git -C "$A" show "$base:get" > "$T/tree-get"
+    cmp -s "$T/tree-get" "$T/bundle/get" \
+        && ok "release assets: get uses the exact signed tree's bytes" || bad "release assets: get bytes"
+
+    if python3 - "$T/bundle" "$base" "$tag_object" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+bundle, commit, tag_object = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+manifest = json.loads((bundle / "release-manifest.json").read_bytes())
+assert manifest["source"] == {"tag": "v9.9", "tag_object": tag_object, "commit": commit}
+assert manifest["inventory"] == "declared"
+assert manifest["sha256"] == {name: hashlib.sha256((bundle / name).read_bytes()).hexdigest()
+                              for name in ("get", "sbom.cdx.json")}
+bom = json.loads((bundle / "sbom.cdx.json").read_bytes())
+assert bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.5"
+assert bom["metadata"]["timestamp"] == "2001-02-03T04:05:06Z"
+assert bom["metadata"]["component"]["version"] == "9.9"
+assert {"name": "spark:inventory", "value": "declared"} in bom["metadata"]["properties"]
+PY
+    then ok "release assets: manifest binds both hashes and the tag object to a declared SBOM"
+    else bad "release assets: manifest metadata"; fi
+
+    printf '\nworktree-only bytes\n' >> "$A/get"
+    printf 'not a model table in the working tree\n' > "$A/models.env"
+    printf 'not a model table in the home directory\n' > "$T/ambient/spark/models.env"
+    XDG_CONFIG_HOME="$T/ambient" TZ=Pacific/Honolulu SPARK_REPO="$T/ambient" \
+        asset build v9.9 "$T/rebuilt" --allowed-signers "$T/asset-signers" >/dev/null
+    for name in get sbom.cdx.json release-manifest.json; do
+        cmp -s "$T/bundle/$name" "$T/rebuilt/$name" \
+            && ok "release assets: $name ignores wall clock and ambient source" || bad "release assets: changed $name"
+    done
+    printf 'lib/spark/sbom.py export-ignore\nmodels.env export-ignore\n' > "$A/.git/info/attributes"
+    asset build v9.9 "$T/with-attributes" --allowed-signers "$T/asset-signers" >/dev/null
+    cmp -s "$T/rebuilt/get" "$T/with-attributes/get" && cmp -s "$T/rebuilt/sbom.cdx.json" "$T/with-attributes/sbom.cdx.json" \
+        && cmp -s "$T/rebuilt/release-manifest.json" "$T/with-attributes/release-manifest.json" \
+        && ok "release assets: local export-ignore attributes do not change any bytes" \
+        || bad "release assets: local export attributes changed assets"
+    asset verify v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" >/dev/null \
+        && ok "release assets: offline verification accepts the trusted signed tag" || bad "release assets: verification"
+    rc=0; out=$(asset verify v9.9 "$T/bundle" --allowed-signers "$T/other-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'not trusted by the supplied SSH allowlist' \
+        && ok "release assets: an unrelated SSH allowlist is refused" || bad "release assets: wrong key: $out"
+
+    for name in get sbom.cdx.json release-manifest.json; do
+        printf 'different bytes\n' >> "$T/bundle/$name"
+        rc=0; out=$(asset verify v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+        [ "$rc" -eq 1 ] && echo "$out" | grep -Fq "$name does not match" \
+            && ok "release assets: modified $name is refused" || bad "release assets: modified $name: $out"
+        cp "$T/rebuilt/$name" "$T/bundle/$name"
+    done
+    printf 'different bytes\n' >> "$T/bundle/get"
+    python3 - "$T/bundle" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+p = root / "release-manifest.json"
+d = json.loads(p.read_bytes())
+d["sha256"]["get"] = hashlib.sha256((root / "get").read_bytes()).hexdigest()
+p.write_text(json.dumps(d, indent=2) + "\n")
+PY
+    rc=0; out=$(asset verify v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'get does not match' \
+        && ok "release assets: a coordinated manifest change cannot vouch for new get bytes" \
+        || bad "release assets: coordinated change: $out"
+    rm "$T/bundle/get"
+    ln -s "$T/rebuilt/get" "$T/bundle/get"
+    rc=0; out=$(asset verify v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'read the bundle' \
+        && ok "release assets: a downloaded asset cannot redirect the verifier through a link" \
+        || bad "release assets: linked get: $out"
+
+    git -C "$A" update-ref refs/tags/v9.8 "$tag_object"
+    rc=0; out=$(asset verify v9.8 "$T/rebuilt" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'its own matching name' \
+        && ok "release assets: a renamed signed object is refused" || bad "release assets: renamed tag: $out"
+    git -C "$A" add -A
+    git -C "$A" commit -q -m "different fixture bytes"
+    git -C "$A" replace "$base" HEAD
+    asset verify v9.9 "$T/rebuilt" --allowed-signers "$T/asset-signers" >/dev/null \
+        && ok "release assets: verification ignores Git replacement objects and working HEAD" \
+        || bad "release assets: replaced object or wrong working HEAD"
+    rc=0; out=$(asset build v9.9 "$T/wrong-head" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'not at the checked-out commit' \
+        && ok "release assets: the builder refuses the wrong checked-out commit" || bad "release assets: build wrong HEAD: $out"
+
+    git -C "$A" replace -d "$base" >/dev/null
+    rm "$A/models.env"
+    ln -s engine.env "$A/models.env"
+    git -C "$A" add models.env
+    git -C "$A" commit -qm "linked input fixture"
+    git -C "$A" -c gpg.format=ssh -c user.signingkey="$T/asset-key" tag -s -m "linked input fixture" v9.10
+    rc=0; out=$(asset build v9.10 "$T/linked-input" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'expected a regular file' \
+        && ok "release assets: signed linked inputs are refused before execution" || bad "release assets: linked input: $out"
+else
+    echo "land_test: NOTICE: ssh-keygen not found; release assets fixture skipped"
+fi
+
 [ "$fail" -eq 0 ] && echo "land_test: all ok" || { echo "land_test: FAILED"; exit 1; }

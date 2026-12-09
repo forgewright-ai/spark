@@ -3446,11 +3446,23 @@ ssh-keygen (openssh). `get` asks for both before it clones.
    proofs without rerunning the tests. It verifies the signature
    against `allowed-signers` and checks the CHANGELOG heading and
    `spark ver` at the tag.
-   Then it creates the GitHub Release with that CHANGELOG section as
-   its notes and two assets. The assets
-   are `get` (`releases/latest/download/get`, the one-liner) and
-   `sbom.cdx.json` (`spark ver --sbom` at the tag: what the tree depends
-   on, CycloneDX 1.5, `lib/spark/sbom.py`). Nothing is rerun.
+   Then it creates the GitHub Release with that CHANGELOG section and
+   three assets: `get`, `sbom.cdx.json` and `release-manifest.json`.
+   `get` is the one-liner at `releases/latest/download/get`. The
+   CycloneDX 1.5 SBOM is the signed tree's declared inventory, not an
+   installed inventory. Its timestamp is the commit time at the tag.
+   The manifest names the tag object and commit and the two hashes.
+   To verify a downloaded bundle offline, use a trusted checkout and
+   an independently trusted prior SSH `allowed-signers` file:
+
+   ```sh
+   python3 .github/release-assets.py verify vX.Y DIR \
+     --allowed-signers TRUSTED_FILE
+   ```
+
+   The verifier checks the tag before it regenerates the three files
+   from the signed Git tree and compares the exact bytes. The manifest
+   is not a signature or a builder attestation.
 3. The project site (spark.forgewright.ai) is rendered outside this
    tree, at the newest signed tag. Run its render by hand now (`gh
    workflow run` in the repository that renders it), or let its
