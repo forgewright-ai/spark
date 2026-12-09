@@ -4,11 +4,15 @@
 # in its own slot). Nothing here spawns anything.
 
 import collections
+from contextvars import ContextVar
+import http.client
 import ipaddress
 import json
 import os
 import re
+import socket
 import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -43,6 +47,155 @@ class BrainError(Exception):
         self.kind, self.hint = kind, hint
 
 
+# Body limits start after HTTP headers; the socket's idle timeout still applies.
+REPLY_BYTES = 8 * 1024 * 1024
+FRAME_BYTES = 256 * 1024
+FRAME_LINES = 32768
+META_BYTES = 1024 * 1024
+ERROR_BYTES = 16 * 1024
+BODY_SECONDS = 30 * 60
+READ_BYTES = 32 * 1024
+# The active page request only. Ordinary CLI calls have no downstream peer.
+BODY_PEER = ContextVar("body_peer", default=None)
+PEER_INTERVAL = 0.2
+
+
+class BodyLimit(ValueError):
+    def __init__(self, hint, kind="cut"):
+        super().__init__(hint)
+        self.kind = kind
+
+
+def _socket_timeout(exc):
+    # socket.timeout did not become an alias of TimeoutError until Python 3.10.
+    return isinstance(exc, (socket.timeout, TimeoutError))
+
+
+class Body:
+    """One bounded HTTP body. Close its caller-owned response on leaving
+    the outer with. A deadline also interrupts an in-progress socket read,
+    including partial HTTP chunk framing that read1 itself may wait for."""
+    def __init__(self, response, limit, seconds):
+        self.response, self.left = response, limit
+        self.seconds = seconds
+        self.stop = threading.Event()
+        self.gone = False
+
+    def __enter__(self):
+        self.deadline = time.monotonic() + self.seconds
+        peer = BODY_PEER.get()
+        # HTTPError wraps HTTPResponse. urllib's HTTP(S) file owns the socket;
+        # an in-memory response needs only the monotonic checks below.
+        r = self.response.fp if isinstance(self.response, urllib.error.HTTPError) else self.response
+        sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            def watch():
+                while True:
+                    left = self.deadline - time.monotonic()
+                    if self.stop.wait(max(0, min(left, PEER_INTERVAL) if peer else left)):
+                        return
+                    self.gone = bool(peer and not peer())
+                    if self.gone or time.monotonic() >= self.deadline:
+                        try:
+                            sock.shutdown(socket.SHUT_RD)
+                        except OSError:  # response already closed
+                            pass
+                        return
+            threading.Thread(target=watch, name="spark-response", daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+
+    def check_time(self):
+        if self.gone:
+            raise BodyLimit("the page reader disconnected", "gone")
+        if time.monotonic() >= self.deadline:
+            raise BodyLimit("the response body exceeded its time limit", "timeout")
+
+    def chunks(self):
+        # read1 returns after one buffered/raw read, even before a line
+        # ends. Never allocate from a peer's length or wait for a newline.
+        while True:
+            self.check_time()
+            try:
+                b = self.response.read1(min(READ_BYTES, self.left + 1))
+            except http.client.HTTPException:
+                self.check_time()
+                raise BodyLimit("the response body ended early") from None
+            except OSError as e:
+                self.check_time()
+                if _socket_timeout(e):
+                    raise BodyLimit("the upstream went quiet", "timeout") from e
+                raise BodyLimit("the upstream connection closed early") from e
+            self.check_time()
+            if not b:
+                if getattr(self.response, "length", None):
+                    raise BodyLimit("the response body ended early")
+                return
+            if len(b) > self.left:
+                if self.left:
+                    yield b[:self.left]
+                raise BodyLimit("the response body exceeded its byte limit")
+            self.left -= len(b)
+            yield b
+
+    def lines(self, json_fallback=False):
+        buf, count, frame_size = bytearray(), 0, 0
+        chunks = self.chunks()
+        for b in chunks:
+            pos = 0
+            while pos < len(b):
+                self.check_time()
+                end = b.find(b"\n", pos)
+                piece = b[pos:] if end == -1 else b[pos:end + 1]
+                first = piece.lstrip() if json_fallback else b""
+                if first.startswith(b"{"):
+                    # One JSON completion, including a minified single line:
+                    # the body cap applies, not the smaller SSE line cap.
+                    buf.extend(b[pos:])
+                    for rest in chunks:
+                        buf.extend(rest)
+                    yield bytes(buf)
+                    return
+                if first:
+                    json_fallback = False
+                frame_size += len(piece)
+                if frame_size > FRAME_BYTES:
+                    raise BodyLimit("an upstream stream frame exceeded its byte limit")
+                buf.extend(piece)
+                if end < 0:
+                    break
+                count += 1
+                if count > FRAME_LINES:
+                    raise BodyLimit("the stream exceeded its line limit")
+                line = bytes(buf)
+                if line in (b"\n", b"\r\n"):
+                    frame_size = 0
+                buf.clear()
+                yield line
+                pos = end + 1
+        if buf:
+            if count >= FRAME_LINES:
+                raise BodyLimit("the stream exceeded its line limit")
+            yield bytes(buf)
+
+
+def read_body(response, limit, seconds):
+    with Body(response, limit, seconds) as body:
+        data = bytearray()
+        for chunk in body.chunks():
+            data.extend(chunk)
+        return bytes(data)
+
+
+def _metadata(r, timeout):
+    try:
+        return json.loads(read_body(r, META_BYTES, min(timeout, 30.0)))
+    except RecursionError:
+        raise ValueError("invalid response nesting") from None
+
+
 REDIRECT_REFUSED = "a redirect spark did not follow -- use the server's direct URL on the configured origin"
 
 
@@ -71,8 +224,13 @@ class _OriginRedirect(urllib.request.HTTPRedirectHandler):
             if not same:
                 raise urllib.error.HTTPError(req.full_url, code, REDIRECT_REFUSED, headers, fp)
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if private and redirected is not None:
-            redirected._spark_private_forge = True
+        if redirected is not None:
+            if private:
+                redirected._spark_private_forge = True
+            if fp is not None:
+                # urllib would drain the unused redirect body with read() before
+                # opening the next URL. A closed HTTPResponse reads as EOF.
+                fp.close()
         return redirected
 
 
@@ -285,7 +443,7 @@ def forge_health(url, timeout=HEALTH_TIMEOUT, cfg=None):
     public. A response may identify a server kind, never authorize a key."""
     try:
         with urllib.request.urlopen(urllib.request.Request(url + "/api/health"), timeout=timeout) as r:
-            d = json.load(r)
+            d = _metadata(r, timeout)
         return _plain_tree(d) if isinstance(d, dict) and d.get("forge") is True else None
     except urllib.error.HTTPError:
         return None
@@ -364,7 +522,7 @@ def models(cfg, url, timeout=HEALTH_TIMEOUT, forge=False):
     try:
         req = urllib.request.Request(url + "/v1/models", headers=request_headers(cfg, url, forge=forge))
         with open_request(req, timeout, forge=forge) as r:
-            d = _plain_tree(json.load(r))
+            d = _plain_tree(_metadata(r, timeout))
         out = []
         for e in d["data"]:
             st = e.get("status") if isinstance(e.get("status"), dict) else {}
@@ -379,6 +537,7 @@ def models(cfg, url, timeout=HEALTH_TIMEOUT, forge=False):
         return out
     except urllib.error.HTTPError as e:
         if e.code == 401:
+            e.close()
             raise BrainError("auth", _auth_hint(cfg, url, forge))
         return []
     except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
@@ -507,7 +666,7 @@ def props_ctx(cfg, url, timeout=HEALTH_TIMEOUT):
     0 when it does not say."""
     try:
         with urllib.request.urlopen(urllib.request.Request(url + "/props", headers=request_headers(cfg, url)), timeout=timeout) as r:
-            n = json.load(r)["default_generation_settings"]["n_ctx"]
+            n = _metadata(r, timeout)["default_generation_settings"]["n_ctx"]
         return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
     except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
         return 0
@@ -519,7 +678,7 @@ def props_slots(cfg, url, timeout=HEALTH_TIMEOUT):
     With a unified cache the slots share one pool of that size (#157)."""
     try:
         with urllib.request.urlopen(urllib.request.Request(url + "/props", headers=request_headers(cfg, url)), timeout=timeout) as r:
-            d = json.load(r)
+            d = _metadata(r, timeout)
         slots, n = d.get("total_slots"), d["default_generation_settings"]["n_ctx"]
         ok = all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in (slots, n))
         return (slots, n) if ok else (0, 0)
@@ -711,16 +870,18 @@ def _plain(said, limit=160):
     return said
 
 
-def _plain_tree(d):
+def _plain_tree(d, depth=0):
     """A server's JSON answer with every string in it made plain: a name,
     a model or a version from /api/health or /v1/models is printed, and
     must carry no escape either. Keys stay as they came."""
+    if depth > 64:
+        raise ValueError("server metadata is nested too deeply")
     if isinstance(d, str):
         return _plain(d, 200)
     if isinstance(d, dict):
-        return {k: _plain_tree(v) for k, v in d.items()}
+        return {k: _plain_tree(v, depth + 1) for k, v in d.items()}
     if isinstance(d, list):
-        return [_plain_tree(v) for v in d]
+        return [_plain_tree(v, depth + 1) for v in d]
     return d
 
 
@@ -750,10 +911,13 @@ def _send(cfg, url, data, timeout, forge=False, sent=None):
         if sent is not None:
             sent(_sent(url, data))
         if e.code == 401:
+            e.close()
             raise BrainError("auth", _auth_hint(cfg, url, forge))
         if e.code == 503:
+            e.close()
             raise BrainError("loading", LOADING)
         if e.code in (301, 302, 303, 307, 308):
+            e.close()
             raise BrainError("bad", "%s answered HTTP %d, %s" % (url, e.code, REDIRECT_REFUSED))
         # a FORGE classifies its own failures: the body is
         # {"error": {"kind", "hint"}}. Honour it -- a 502 while the forge
@@ -762,12 +926,14 @@ def _send(cfg, url, data, timeout, forge=False, sent=None):
         # is the same transient: the server is coming back.
         detail = ""
         try:
-            detail = e.read().decode(errors="replace")
-        except OSError:
+            detail = read_body(e, ERROR_BYTES, min(timeout, 5.0)).decode(errors="replace")
+        except (OSError, ValueError, http.client.HTTPException):
             pass
+        finally:
+            e.close()
         try:
             err = json.loads(detail).get("error", {})
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, RecursionError):
             err = {}
         if not isinstance(err, dict):
             err = {}
@@ -1113,7 +1279,7 @@ def chat_stream(cfg, url, messages, on_delta, max_tokens=600, temperature=0.3, f
     """Stream the answer through on_delta(text); returns (text, timings).
     `model` as in chat_json: the role, or None for no model field;
     `timeout` as in chat_json (the socket timeout: the connect, then each
-    read -- a long answer that keeps streaming never trips it). `schema`
+    read; BODY_SECONDS separately bounds the whole response body). `schema`
     shapes the answer as chat_json's does, the text then that JSON as it
     streams, with no thinking before it (NO_THINKING); `slot` asks for one
     llama-server slot (LINE_SLOT). A server that refuses the request with
@@ -1172,22 +1338,26 @@ def _read_reply(r, url, wait, on_delta, json_ask):
     server learns to stop writing a thought nobody will read. Without it
     (chat, explain) a thought is the model's own business and the stream
     runs on. Every reply read is noted for SPARK_RECORD (_record)."""
+    with Body(r, REPLY_BYTES, BODY_SECONDS) as body:
+        return _reply_lines(body.lines(json_fallback=True), url, wait, on_delta, json_ask)
+
+
+def _reply_lines(lines, url, wait, on_delta, json_ask):
     out, timings, done, thought, sse = [], {}, False, False, False
     try:
-        lines = iter(r)
         for raw in lines:
             line = raw.decode("utf-8", errors="replace").strip()
             if not sse and line.startswith("{"):
                 # the whole completion in one JSON body: a server (a stub,
                 # a proxy) that answered a streamed request in one piece
                 try:
-                    d = json.loads((raw + b"".join(lines)).decode("utf-8", errors="replace"))
+                    d = json.loads(raw.decode("utf-8", errors="replace"))
                     choice = d["choices"][0]
                     msg = choice.get("message") or {}
                     text = msg.get("content") or ""
                     if not isinstance(text, str):
                         raise TypeError("content is not text")
-                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
                     raise BrainError("bad", "%s returned something that is not a chat completion" % url)
                 timings = timings_of(d)
                 if isinstance(choice.get("finish_reason"), str):
@@ -1208,7 +1378,9 @@ def _read_reply(r, url, wait, on_delta, json_ask):
                 break
             try:
                 chunk = json.loads(payload)
-            except ValueError:
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(chunk, dict):
                 continue
             if "timings" in chunk:
                 timings = dict(timings_of(chunk), **({"finish": timings["finish"]} if "finish" in timings else {}))
@@ -1239,7 +1411,12 @@ def _read_reply(r, url, wait, on_delta, json_ask):
                 out.append(delta)
                 if on_delta:
                     on_delta(delta)
-    except OSError as e:
+    except BodyLimit as e:
+        _record(out, None)
+        if _socket_timeout(e.__cause__):
+            raise BrainError("timeout", "%s went quiet for %ss mid-reply -- the answer above is incomplete" % (url, wait)) from None
+        raise BrainError("cut" if e.kind == "gone" else e.kind, "%s -- the answer above is incomplete" % e) from None
+    except (OSError, http.client.HTTPException) as e:
         # the socket died or went quiet MID-REPLY (a server restarted
         # under the answer, a model that stalled past the timeout):
         # _send's try covers the connect only, so this is the read's
