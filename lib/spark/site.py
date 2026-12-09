@@ -6,53 +6,180 @@
 # bootstrap.sh so the machine follows; editing site.env by hand and
 # running bootstrap does the same thing.
 
+import errno
+import fcntl
 import os
 import pwd
 import re
+import stat
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
-from . import (CONFIG_DIR, HOME, IS_MAC, MARK, REPO, SHARE_TOKEN, SHARE_URL, SITE_ENV, SPARK_ENV,
-               TOKEN_FILE, VAR_SERVICE, config, glyph, init_shape, is_wsl, runit_live, say)
+from . import (HOME, IS_MAC, MARK, REPO, SHARE_TOKEN, SHARE_URL, SITE_ENV, SPARK_ENV,
+               TOKEN_FILE, VAR_SERVICE, config, die, glyph, init_shape, is_wsl, runit_live, say)
 from . import vault
 
 # WSL 2 cannot stay on and answer (contract 8 line)
 WSL_NO_BRAIN = "WSL 2 stops with its last window: it cannot stay on and answer (a Linux machine can)"
+CONFIG_LOCK_WAIT = 5.0
 
 
-def set_keys(_file=None, _quiet=False, **kv):
-    """Rewrite KEY= lines in site.env (or _file; append the missing ones);
-    keep it 0600. One `ok site KEY=value` row per key unless _quiet.
-    A value contract 3 would refuse is refused HERE: written, it poisons
-    the whole file and every verb dies with exit 2 before its help."""
-    for key, val in kv.items():
-        bad = re.search(r"[;`$()|&<>]", str(val))
-        if bad:
-            raise ValueError("%s: a config value cannot hold %s (contract 3)" % (key, bad.group(0)))
-    path = _file or SITE_ENV
-    lines = []
+class _ConfigBusy(Exception):
+    pass
+
+
+class _ConfigPrivateFailed(Exception):
+    pass
+
+
+class _ConfigDirSyncFailed(Exception):
+    """The file was renamed into place, but the directory sync failed."""
+
+    def __init__(self, error):
+        self.unsupported = error.errno in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+
+
+@contextmanager
+def _config_lock(path):
+    """Lock a stable, private sibling; closing it or dying releases it."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | vault.PRIVATE_FLAGS
+    fd = os.open(path + ".lock", flags, 0o600)
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        pass
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
+            raise OSError(errno.EINVAL, "not a private config lock")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        end = time.monotonic() + CONFIG_LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise _ConfigBusy from None
+                time.sleep(min(0.05, left))
+        yield
+    finally:
+        os.close(fd)
+
+
+def _config_lines(path, label, make_private=False):
+    """Read and validate from a regular file, or return None if absent."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | vault.PRIVATE_FLAGS)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, encoding="utf-8", newline="") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular config file")
+        text = f.read()
+        lines = text.removesuffix("\n").split("\n") if text else []
+        for i, line in enumerate(lines, 1):
+            line = line.removesuffix("\r")
+            if not line.strip(" \t\r\v\f") or line.lstrip(" \t\r\v\f").startswith("#"):
+                continue
+            if "\0" in line or not config.LINE.fullmatch(line):
+                die("%s:%d: not KEY=value -- not saved" % (label, i), 2)
+        if make_private and stat.S_IMODE(st.st_mode) != 0o600:
+            if st.st_uid != os.geteuid() or st.st_nlink != 1:
+                raise _ConfigPrivateFailed
+            try:
+                os.fchmod(f.fileno(), 0o600)
+            except OSError:
+                raise _ConfigPrivateFailed from None
+    return text, lines
+
+
+def _sync_config_dir(path):
+    """Unlike the vault default, distinguish errors after publication."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise _ConfigDirSyncFailed(e) from None
+
+
+def set_keys(_file=None, _quiet=False, _seed=None, **kv):
+    """Publish under the file's lock. A supplied template seeds only a
+    missing file. With only a template, keep an existing file's bytes
+    and make it private. Return True when a file was published."""
+    if not kv and _seed is None:
+        return False
+    path = os.path.abspath(_file or SITE_ENV)
+    label = os.path.basename(path)
+    row = "site" if path == os.path.abspath(SITE_ENV) else "spark.env"
+    path = os.path.join(os.path.realpath(os.path.dirname(path)), label)
+    changes = {}
     for key, val in kv.items():
-        done = False
-        for i, line in enumerate(lines):
-            if line.startswith(key + "="):
-                lines[i] = "%s=%s" % (key, val)
-                done = True
-        if not done:
-            lines.append("%s=%s" % (key, val))
-        if not _quiet:
-            say("ok     %-12s %s=%s" % ("site" if path == SITE_ENV else "spark.env", key, val))
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    # Path and credential origin in spark.env must become visible together.
-    vault.write_private(path, ("\n".join(lines) + "\n").encode("utf-8"), durable=True)
+        val = str(val)
+        if (not re.fullmatch(r"[A-Z_][A-Z_0-9]*", key) or re.search(r"[\r\n\0]", val)
+                or not config.LINE.fullmatch("%s=%s" % (key, val))):
+            die("%s: invalid KEY=value setting -- not saved" % label, 2)
+        changes[key] = val
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with _config_lock(path):
+            try:
+                snapshot = _config_lines(path, label, make_private=not changes)
+            except OSError:
+                die("%s: cannot read existing settings -- not saved" % label)
+            except UnicodeError:
+                die("%s: existing settings are not UTF-8 -- not saved" % label, 2)
+            if not changes and snapshot is not None:
+                return False             # only seed; preserve existing user choices
+            if snapshot is None and _seed is not None:
+                try:
+                    snapshot = _config_lines(_seed, label + " template")
+                except (OSError, UnicodeError):
+                    die("%s: cannot read the settings template -- not saved" % label)
+                if snapshot is None:
+                    die("%s: settings template is missing -- not saved" % label)
+            output, lines = snapshot if snapshot is not None else ("", [])
+            if changes:
+                seen = set()
+                for i, line in enumerate(lines):
+                    text = line.removesuffix("\r")
+                    if text.lstrip(" \t\r\v\f").startswith("#"):
+                        continue
+                    key = text.split("=", 1)[0]
+                    if key in changes:
+                        lines[i] = "%s=%s%s" % (key, changes[key], line[len(text):])
+                        seen.add(key)
+                lines.extend("%s=%s" % (key, val) for key, val in changes.items() if key not in seen)
+                output = "\n".join(lines) + "\n"
+            # Path and credential origin in spark.env become visible together.
+            try:
+                data = output.encode("utf-8")
+            except UnicodeError:
+                die("%s: settings must be UTF-8 -- not saved" % label, 2)
+            vault.write_private(path, data, durable=True, sync_parent=_sync_config_dir)
+    except _ConfigBusy:
+        die("%s: another writer is saving it -- retry this command" % label)
+    except _ConfigPrivateFailed:
+        die("%s: cannot make existing settings private -- not changed" % label)
+    except _ConfigDirSyncFailed as e:
+        why = "directory sync is unsupported" if e.unsupported else "directory sync failed"
+        die("%s: settings published, but %s; durability is not confirmed" % (label, why))
+    except OSError:
+        die("%s: could not save settings -- check permissions and free space, then retry" % label)
+    if not _quiet:
+        for key, val in changes.items():
+            say("ok     %-12s %s=%s" % (row, key, val if key in config.KEYS else "[saved]"))
+    return True
 
 
-def apply(rows, stream=False):
+def apply(rows, stream=False, *, settings_saved=False):
     """Run bootstrap.sh and show the rows that matter for this change.
     stream=True at a terminal hands bootstrap the terminal unfiltered, so
     a model download shows curl's progress bar live; captured output (a
@@ -60,16 +187,20 @@ def apply(rows, stream=False):
     every row that is not ok (the non-stream branch): a caller that does
     not know which rows changed, like `spark update`, wants everything
     bootstrap did.
-    SPARK_NO_APPLY=1 (tests) writes the key only."""
+    SPARK_NO_APPLY=1 (tests) writes the key only. Set settings_saved only
+    after publishing the requested settings."""
     if os.environ.get("SPARK_NO_APPLY"):
         return 0
     cmd = ["sh", os.path.join(REPO, "bootstrap.sh")]
-    if stream and sys.stdout.isatty():
-        if subprocess.run(cmd).returncode != 0:
-            say("! setup failed (see above)")
-            return 1
-    else:
-        p = subprocess.run(cmd, capture_output=True, text=True)
+    live = stream and sys.stdout.isatty()
+    prefix = "! settings saved, but " if settings_saved else "! "
+    try:
+        p = subprocess.run(cmd) if live else subprocess.run(cmd, capture_output=True, text=True)
+    except OSError:
+        # A launch or I/O error does not establish whether setup ran.
+        say(prefix + "setup could not run to completion; changes may be partly applied")
+        return 1
+    if not live:
         if rows:
             pattern = r"^(ok|would|skip|todo)\s+(%s)\b" % "|".join(rows)
             for line in p.stdout.splitlines():
@@ -79,9 +210,10 @@ def apply(rows, stream=False):
             for line in p.stdout.splitlines():
                 if not re.match(r"^ok\s", line):
                     say(line)
-        if p.returncode != 0:
-            say("! setup failed:\n" + (p.stderr or p.stdout)[-800:])
-            return 1
+    if p.returncode != 0:
+        detail = "setup failed; changes may be partly applied" if settings_saved else "setup failed"
+        say(prefix + detail + (" (see above)" if live else ":\n" + (p.stderr or p.stdout)[-800:]))
+        return 1
     from . import check
     check.refresh()
     return 0
@@ -202,7 +334,7 @@ def cmd_headless(args):
     set_keys(SITE_HEADLESS="yes" if args[0] == "on" else "no")
     if args[0] == "off":
         os.environ["SPARK_HEADLESS_UNDO"] = "1"    # only this verb unmasks sleep and frees the lid
-    return apply(HEADLESS_ROWS)
+    return apply(HEADLESS_ROWS, settings_saved=True)
 
 
 # ------------------------------------------------------------------ share
@@ -315,7 +447,7 @@ def cmd_share(args):
         say("%s serve share -- %s" % (MARK, why))
         return 2
     set_keys(SITE_SHARE="yes" if args[0] == "on" else "no")
-    return apply(SHARE_ROWS)
+    return apply(SHARE_ROWS, settings_saved=True)
 
 
 # ----------------------------------------------------------------- client
@@ -537,7 +669,7 @@ def cmd_client(args):
     wire.drop_cache()
     cfg = config.load()
     its = wire.plain(cfg, probe=True)       # the user's own llama-server answers there
-    rc = apply(["configs", "rc", "engine", "model", "services", "token"])
+    rc = apply(["configs", "rc", "engine", "model", "services", "token"], settings_saved=True)
     if rc == 0:
         if its:
             say("* using your engine at %s -- spark never starts or stops it" % url)

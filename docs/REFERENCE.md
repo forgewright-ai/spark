@@ -849,6 +849,24 @@ and may change freely.
    Within each file, the first non-empty value of a key wins.
    Every line is checked, even a duplicate or a shadowed value; a bad
    line refuses the file before any of its values are applied.
+   Writers using `site.set_keys` hold a private sibling lock from the
+   read through the atomic replacement of one file. Setup combines
+   its choices with the example only if the file is missing.
+   Bootstrap seeds missing files from their examples through the same
+   lock. It keeps existing settings and can make their mode private
+   only on a regular file owned by the caller with no other hard links.
+   A dry run neither takes the lock nor changes the mode or settings.
+   A symlink or a file that cannot be read or validated is left alone.
+   The empty lock file stays in place; remove
+   it only after all writers have stopped. Other writers and external
+   edits do not take this lock.
+   Before replacement, the new file is synced. After replacement, its
+   directory is synced. A failed or unsupported directory sync reports
+   that the settings were published but durability is not confirmed;
+   it is not a success. Applying settings to packages or services is a
+   separate step. If it fails after a save, the setter reports that
+   the settings were saved and setup may have applied only part of the
+   change. It does not roll back the saved settings or outside effects.
    The keys:
    - `site.env`: `SITE_NAME SITE_USER SITE_SET_HOSTNAME SITE_PEER_AI_URL
      SITE_PEER_SSH SITE_AI_MODEL SITE_EMBER_MODEL SITE_AI_BUDGET

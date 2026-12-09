@@ -254,26 +254,35 @@ if loud; then printf 'spark bootstrap | %s %s | %s\n' "$OS" "$ARCH" "$MODE"; fi
 
 # =============================================================== 1. site
 section site
-if [ ! -f "$SPARK_CONFIG_DIR/site.env" ]; then
-    if need site "create $SPARK_CONFIG_DIR/site.env from site.env.example"; then
-        mkdir -p "$SPARK_CONFIG_DIR"
-        cp "$REPO/site.env.example" "$SPARK_CONFIG_DIR/site.env"
-        chmod 0600 "$SPARK_CONFIG_DIR/site.env"
-        ok site "created"
+seed_env() {  # row target template: no lock or permission change on a dry run
+    if [ "$MODE" = dry ]; then
+        if [ ! -e "$2" ] && [ ! -L "$2" ]; then
+            need "$1" "create $2 from ${3##*/}" || true
+        elif [ ! -f "$2" ] || [ -L "$2" ]; then
+            row todo "$1" "$2 is not a regular settings file"
+        elif [ "$1" = site ]; then
+            ok "$1" "$2"
+        fi
+        return 0
     fi
-else
-    # yours to edit, but never world-readable: it names you and your peers
-    [ "$MODE" = dry ] || chmod 0600 "$SPARK_CONFIG_DIR/site.env" "$SPARK_CONFIG_DIR/spark.env" 2>/dev/null || true
-    ok site "$SPARK_CONFIG_DIR/site.env"
-fi
+    # The caller's cwd and Python environment are not part of this checkout.
+    seeded=$(python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from spark.site import set_keys
+if set_keys(_file=sys.argv[2], _seed=sys.argv[3], _quiet=True):
+    print("created")
+' "$REPO/lib" "$2" "$3")
+    if [ "$seeded" = created ]; then
+        need "$1" "create $2 from ${3##*/}"
+        ok "$1" "created"
+    elif [ "$1" = site ]; then
+        ok "$1" "$2"
+    fi
+}
+seed_env site "$SPARK_CONFIG_DIR/site.env" "$REPO/site.env.example"
 # spark.env: optional, every key a default -- but a documented file beats an empty one
-if [ ! -f "$SPARK_CONFIG_DIR/spark.env" ]; then
-    if need spark.env "create $SPARK_CONFIG_DIR/spark.env from spark.env.example"; then
-        cp "$REPO/home/.config/spark/spark.env.example" "$SPARK_CONFIG_DIR/spark.env"
-        chmod 0600 "$SPARK_CONFIG_DIR/spark.env"
-        ok spark.env "created"
-    fi
-fi
+seed_env spark.env "$SPARK_CONFIG_DIR/spark.env" "$REPO/home/.config/spark/spark.env.example"
 ok name "$SITE_NAME  (user $SITE_USER)"
 pick=$(model_pick spark | awk '{ print $1 " (" $6 " GB)" }')
 case $SITE_AI_MODEL in

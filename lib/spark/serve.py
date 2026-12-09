@@ -489,7 +489,7 @@ def cmd_on(args):
     from . import site
     wire.ensure_token(cfg)                   # bootstrap enables the unit only once a token exists
     site.set_keys(_file=SPARK_ENV, SPARK_SERVICE="auto", SPARK_FORGE="on")
-    rc = site.apply(UNIT_ROWS)
+    rc = site.apply(UNIT_ROWS, settings_saved=True)
     if rc:
         return rc
     rc = cmd_serve(args, wait_unit=not os.environ.get("SPARK_NO_APPLY"), start_disabled=True)
@@ -524,7 +524,7 @@ def cmd_off(args):
     # does not leave with a unit, and cmd_stop ends it at once
     unit = engine.service_state(cfg) == "loaded"
     site.set_keys(_file=SPARK_ENV, SPARK_SERVICE="none", SPARK_FORGE="off")
-    rc = site.apply(UNIT_ROWS)
+    rc = site.apply(UNIT_ROWS, settings_saved=True)
     page = forgeserve.cmd_stop(["--force"])
     if unit:
         engine.wait_gone(engine.server_pids(cfg.port), 20)
