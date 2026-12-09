@@ -2,6 +2,10 @@
 
 ## v1.117
 
+- A named model that is not downloaded no longer starts the engine on
+  another file: the launch is refused with the model's name. `auto` and
+  `none` keep their meaning, and one file named for both roles is
+  served once (#190).
 - The Forge page loads again. Its login, chat and task controls respond.
 
 ## v1.116
