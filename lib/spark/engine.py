@@ -203,10 +203,10 @@ def chosen_model_name(cfg, role="spark"):
 
 def model_file(cfg, role="spark"):
     """The .gguf a role serves. spark: SPARK_MODEL (name in the models dir,
-    or a path); else the file SITE_AI_MODEL chose, when it is there; else
-    the newest .gguf in the models dir. ember: the file SITE_EMBER_MODEL
-    chose, when it is there and is not the spark file. Empty when there
-    is none."""
+    or a path); else the file SITE_AI_MODEL chose, when it is there.
+    Only auto may fall back to the newest .gguf in the models dir.
+    ember: the file SITE_EMBER_MODEL chose, when it is there and is not
+    the spark file. Empty when there is none."""
     if role == "ember":
         chosen = chosen_model_name(cfg, "ember")
         p = os.path.join(cfg.models_dir, chosen) if chosen else ""
@@ -215,11 +215,14 @@ def model_file(cfg, role="spark"):
     if m:
         p = m if os.path.isabs(m) else os.path.join(cfg.models_dir, m)
         return p if os.path.isfile(p) else ""
-    if cfg.get("SITE_AI_MODEL", "auto").strip().lower() == "none":
+    choice = cfg.model_choice
+    if choice.strip().lower() == "none":
         return ""    # the user chose none; a stray .gguf on disk is not a choice
     chosen = chosen_model_name(cfg)
     if chosen and os.path.isfile(os.path.join(cfg.models_dir, chosen)):
         return os.path.join(cfg.models_dir, chosen)
+    if choice != "auto":
+        return ""    # a named choice is not permission to serve a different file
     try:
         files = [os.path.join(cfg.models_dir, f) for f in os.listdir(cfg.models_dir) if f.endswith(".gguf")]
     except OSError:
@@ -233,19 +236,42 @@ def roles(cfg):
     return {r: model_file(cfg, r) for r in ROLES}
 
 
+def unavailable_model_hint(cfg):
+    """A specific hint after an explicit primary choice could not be resolved."""
+    if cfg.model:
+        return "model from SPARK_MODEL is unavailable -- check its file path"
+    choice = cfg.model_choice
+    if choice != "auto" and choice.strip().lower() != "none":
+        return "selected model %s is unavailable -- spark model list or spark update" % choice
+    return ""
+
+
 def resolve_for_spawn(cfg):
     """(engine binary, the spark role's model path), or EngineError(78)
-    naming bootstrap. A named ember that is not in models.env is a
-    misconfiguration too: say so rather than serve one model quietly."""
+    naming the remedy. A named ember without a catalog row or a downloaded
+    file cannot silently become the prompt line's model."""
     b = engine_bin(cfg)
     if not b:
         raise EngineError("the engine is missing -- spark update", EX_CONFIG)
     m = model_file(cfg)
     if not m:
-        raise EngineError("no model downloaded -- spark update", EX_CONFIG)
+        raise EngineError(unavailable_model_hint(cfg) or "no model downloaded -- spark update", EX_CONFIG)
     ec = cfg.ember_model
-    if ec not in ("auto", "none") and not chosen_model_name(cfg, "ember"):
-        raise EngineError("no chat model named %s -- spark model --chat list" % ec, EX_CONFIG)
+    if ec not in ("auto", "none"):
+        chosen = chosen_model_name(cfg, "ember")
+        if not chosen:
+            # The picker omits a second role for the same catalog file.
+            # Accept that intentional one-model launch, not an unknown name.
+            try:
+                shared = any(r[0] == ec and os.path.join(cfg.models_dir, r[1]) == m
+                             for r in config.model_tables())
+            except SystemExit:
+                shared = False
+            if shared:
+                return b, m
+            raise EngineError("no chat model named %s -- spark model --chat list" % ec, EX_CONFIG)
+        if not os.path.isfile(os.path.join(cfg.models_dir, chosen)):
+            raise EngineError("selected chat model %s is unavailable -- spark update" % ec, EX_CONFIG)
     return b, m
 
 

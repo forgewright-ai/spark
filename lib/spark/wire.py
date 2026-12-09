@@ -535,6 +535,9 @@ def no_brain_hint(cfg):
         return "no engine awake -- it is off on purpose; spark serve on starts it and keeps it"
     m = engine.model_file(cfg)
     if not m:
+        hint = engine.unavailable_model_hint(cfg)
+        if hint:
+            return "no engine awake -- " + hint
         return "no engine awake -- no model in %s (./bootstrap.sh downloads one)" % cfg.models_dir
     gb = os.path.getsize(m) / 2**30
     return "no engine awake -- spark serve on loads %s (%.1f GB)" % (os.path.basename(m), gb)
