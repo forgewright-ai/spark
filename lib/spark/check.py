@@ -1346,19 +1346,14 @@ def row_privacy(ctx):
 
 @row("NONFUNCTIONAL")
 def row_sends(ctx):
-    """What left this machine today, by destination, from the turn
-    records (`out_bytes`, `dest`: a count and a host, never a word). The
-    promise is that spark sends only to the server you named: local, an
-    address this machine owns (a wire and a Wi-Fi are both this machine,
-    whichever one the servers hold now), the peer, the FORGE or the
-    engine served here, SPARK_BASE_URL. Bytes to any other host are a
-    warn, never a fail -- the records say where they went, and `spark
-    stats --sends` shows the days."""
+    """Recorded model request body bytes acknowledged today, by destination.
+    This is not a traffic monitor. A recorded destination other than this
+    machine or a configured server is a warning; stats --sends shows the days."""
     from . import forge_url, own_address, stats, wire
     today = time.strftime("%Y-%m-%d")
     rows = stats.sends([t for t in stats.turns(1) if str(t.get("ts", "")).startswith(today)])
     if not rows:
-        return ok("nothing sent today")
+        return ok("no acknowledged model request bodies recorded today")
     known = {"local"} | {wire.dest_of(u) for u in (ctx.cfg.base_url, ctx.cfg.prefer_url, ctx.cfg.peer_ai_url,
                                                   forge_url(), wire.serve_url()) if u}
     strange = [(dest, b) for _day, dest, b, _n in rows if dest not in known and not own_address(wire.host_of(dest))]

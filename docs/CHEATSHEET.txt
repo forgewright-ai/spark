@@ -150,7 +150,7 @@ THE MACHINE
   spark uninstall [--dry-run]     remove spark from this machine (asks first)
   spark uninstall --purge         your soul, memory and users too
   spark stats [--week|--all]      how fast the model answers, waits, cache hits
-  spark stats --sends             what left this machine, over the network
+  spark stats --sends             recorded bytes for acknowledged model requests
   spark bench [--spark|--chat]    measure the model's speed
   spark bench --line [N]          time N prompt-line questions
   spark bench tune [show|apply]   find the fastest settings, then use them

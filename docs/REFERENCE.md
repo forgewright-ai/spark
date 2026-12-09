@@ -332,7 +332,7 @@ lib/spark/      __init__ config wire engine serve session persona cli check
                 keys (spark keys: the keys the widgets add to the shell --
                 the list, what each replaced, a key moved through keys.env,
                 the whole set off or on through its KEYS line)
-                stats (turns -> numbers; --sends: bytes out by destination and day)
+                stats (turns -> numbers; --sends: recorded model request bytes)
                 bench (llama-bench, bench tune [show|apply])
                 soul memory (the identity files; memory's writers refuse a
                 sealed file that does not open, never write over it)
@@ -1951,10 +1951,11 @@ and may change freely.
    runs `spark update` through `/api/run`. `GET /api/stats?days=N` (1,
    7 or 3650) answers the turns' numbers for the window and `sends`,
    the rows of `spark stats --sends` for it. A row is day,
-   destination, bytes and turns: what left this machine, never a word
-   of it. Only the admin sees this machine-wide report, under activity.
-   A named user gets 403, with no baseline, path, runtime settings or
-   activity numbers. There is no per-user activity ledger.
+   destination, bytes and turns. Bytes count acknowledged model request
+   bodies from recorded turns, not all network traffic. Only the admin
+   sees this machine-wide report, under activity. A named user gets 403,
+   with no baseline, path, runtime settings or activity numbers. There
+   is no per-user activity ledger.
    `GET /api/models` answers this machine's model table:
    `{name, total_gb, budget_gb, budget_pct, backend, cap_note,
    models: model.model_rows}`, what
@@ -3064,14 +3065,21 @@ One grammar for every verb. A verb that breaks a rule is a bug.
   `spark clear --history` never touch it (`/keep` in `spark chat`, `POST
   /api/threads` for a program, contract 9). `spark clear --history`
   also removes the check's history, `check-history.jsonl` (contract
-  7). What a request weighed and
-  where it went do ride the record: `out_bytes` and `dest` (`host:port`,
-  or `local` for loopback), `wire._sent`'s pair on every chat shape's
-  timings. A turn that made more than one request records their sum
-  (`Session.note_sent`). A request the prompt line asked again, one
-  stopped at a thought and one the server refused all count. So the
-  `sends` row and `spark stats --sends` count what left
-  by destination and day without a word of it. A prompt-line question
+  7). `spark stats --sends` counts encoded model request bodies for
+  recorded turns, not all network traffic. A stream counts a received
+  HTTP response, including a refusal; JSON asks contribute returned
+  timings. An observed HTTP response does not prove the server read the
+  entire request body. An unacknowledged connection, an unrecorded turn,
+  headers and response bytes are not counted; no receipt is not proof
+  nothing was sent. No history means no new records. If a retry changes
+  origin, `sends_by_origin` keeps the destination label, byte count and
+  request count for each origin. A single-origin turn keeps `out_bytes`
+  and `dest` as before. Loopback is always `local`, never an address or
+  port. Reports group by day and destination (host[:port] or `local`); a
+  turn counts once at each destination it touched. Today is the local
+  calendar date; a week is today plus the preceding six dates. Activity
+  records keep fixed completion and failure labels; other labels are
+  recorded as `other`. A prompt-line question
   that got no answer is a turn of the kind `empty` (contract 4).
   `spark stats` prints `no answer N of M questions (asked again: K)`
   when N or K is above 0, and `--porcelain` always carries `line_empty`

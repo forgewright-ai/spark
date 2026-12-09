@@ -7,7 +7,7 @@ import sys
 import time
 
 from . import TURNS_DIR, log_exc, state_dir
-from . import vault
+from . import bounded, vault
 from . import forge, persona, wire
 from . import text as textmod
 
@@ -22,18 +22,30 @@ def _turns_dir():
     return TURNS_DIR
 
 
-# Turns are telemetry: numbers, enums, ids -- never what was said. The
-# words live only in the sealed threads; this is the one choke point that
-# keeps free text out of the turn log, whatever a caller passes. What a
-# request weighed and where it went ride the same record -- `out_bytes`
-# (the encoded body) and `dest` (`host:port`, or `local`), wire._sent's
-# pair, carried in the timings every chat shape returns -- so `spark
-# stats --sends` and check's `sends` row can count what left by
-# destination without a word of it. A turn that made more than one
-# request (the prompt line asked again, a stream stopped at a thought)
-# records the SUM of them: Session.note_sent adds each one up, and the
-# destination is the same for all.
-TEXT_FIELDS = ("line", "command", "hint", "answer", "cwd", "context", "proof")
+# Turn records describe the work, not the prompt, headers or answer.
+TEXT_FIELDS = ("line", "command", "hint", "answer", "cwd", "context", "proof", "prompt", "messages",
+               "content", "headers", "authorization", "token")
+# Providers may send their own labels; the activity file keeps only fixed names.
+TURN_LABELS = (
+    ("finish", ("stop", "length", "tool_calls", "content_filter", "function_call")),
+    ("failed", ("auth", "bad", "cut", "down", "loading", "timeout")),
+)
+
+
+def _destination(url):
+    """Path/credential-free HTTP origin and the report's existing destination
+    label. Loopback is one private bucket; its address and port stay out."""
+    try:
+        scheme, host, port = wire._origin(url)
+        if any(ch.isspace() or not ch.isprintable() for ch in host):
+            return "?", "?"
+    except (ValueError, TypeError, AttributeError):
+        return "?", "?"
+    label = wire.dest_of(url)
+    if label == "local":
+        return "local", "local"
+    authority = "[" + host + "]" if ":" in host else host
+    return "%s://%s:%d" % (scheme, authority, port), label
 
 
 def record(cfg, **fields):
@@ -43,11 +55,17 @@ def record(cfg, **fields):
     try:
         for k in TEXT_FIELDS:
             fields.pop(k, None)
+        for k, labels in TURN_LABELS:
+            if k in fields and (not isinstance(fields[k], str) or fields[k] not in labels):
+                fields[k] = "other"
         fields["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        path = os.path.join(_turns_dir(), time.strftime("%Y-%m-%d") + ".jsonl")
-        fd = vault.open_private(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(json.dumps(textmod.clean(fields), ensure_ascii=False) + "\n")
+        path = os.path.join(_turns_dir(), fields["ts"][:10] + ".jsonl")
+        fd = vault.open_private(path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+        with os.fdopen(fd, "ab") as f:
+            # A partial final line must not swallow the next complete turn.
+            size = os.fstat(fd).st_size
+            sep = b"\n" if size and os.pread(fd, 1, size - 1) != b"\n" else b""
+            f.write(sep + json.dumps(textmod.clean(fields), ensure_ascii=False).encode() + b"\n")
     except OSError:
         log_exc("record turn")
 
@@ -77,37 +95,40 @@ def clear():
 
 
 def recent_turns(n=8):
-    """The newest n turn records, newest first, across today's and the
-    days before (the JSONL files sorted by name); [] when none."""
+    """Newest complete objects first; one bounded suffix budget across all days."""
     out = []
+    budget = bounded.HISTORY_BYTES
+    if n <= 0:
+        return out
     try:
         names = sorted(x for x in os.listdir(TURNS_DIR) if x.endswith(".jsonl"))
-        for name in reversed(names):
-            with open(os.path.join(TURNS_DIR, name), encoding="utf-8") as f:
-                lines = [l for l in f.read().splitlines() if l.strip()]
-            for line in reversed(lines):
-                try:
-                    out.append(json.loads(line))
-                except ValueError:
-                    continue
-                if len(out) >= n:
-                    return out
     except OSError:
-        pass
+        return out
+    for name in reversed(names):
+        if budget <= 0:
+            break
+        try:
+            with bounded.regular(os.path.join(TURNS_DIR, name), nofollow=True) as f:
+                window = min(os.fstat(f.fileno()).st_size, budget)
+                budget -= window
+                for line in bounded.newest_lines(f, budget=window):
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict):
+                        out.append(row)
+                        if len(out) >= n:
+                            return out
+        except OSError:
+            continue
     return out
 
 
 def last_turn():
-    try:
-        names = sorted(n for n in os.listdir(TURNS_DIR) if n.endswith(".jsonl"))
-        for name in reversed(names):
-            with open(os.path.join(TURNS_DIR, name), encoding="utf-8") as f:
-                lines = [l for l in f.read().splitlines() if l.strip()]
-            if lines:
-                return json.loads(lines[-1])
-    except (OSError, ValueError):
-        pass
-    return None
+    return next(iter(recent_turns(1)), None)
 
 
 READ_MAX = 800          # what the reading pass looks at: the first chars
@@ -231,7 +252,7 @@ class Session:
         self.role = role or ("spark" if mode == "line" else "ember")
         self.history = list(history or [])      # earlier turns of a continued thread
         self.timings = {}
-        self.sent_bytes, self.sent_dest = 0, ""     # this turn's requests so far, summed (note_sent)
+        self._sends = {}  # safe origin -> [legacy destination label, bytes, acknowledged requests]
         self.empties = 0        # the prompt line: replies of this turn that were a thought and no answer
         self._brain = brain or (lambda fresh: _resolve(cfg, fresh))
         self.url, self.model, self.forge = self._brain(False)
@@ -294,16 +315,22 @@ class Session:
             forge=self.forge, model=self.role, timeout=timeout, sent=self.note_sent), can_retry=lambda: not delivered)
         return out, int((time.time() - t0) * 1000)
 
+    @property
+    def sent_bytes(self):
+        return sum(bucket[1] for bucket in self._sends.values())
+
     def note_sent(self, pair):
-        """One request of this turn left the machine (wire._sent's pair,
-        from wire.chat_stream as it makes each one): its bytes add to
-        the turn's. An answered request, one stopped at a thought and
-        one the server refused all count; record() writes the sum."""
-        try:
-            self.sent_bytes += int(pair["out_bytes"])
-            self.sent_dest = pair.get("dest") or self.sent_dest
-        except (KeyError, TypeError, ValueError, AttributeError):
-            pass
+        """One encoded body acknowledged by an HTTP response. This synchronous
+        callback runs before a retry can change self.url. Never keep the body."""
+        n = pair.get("out_bytes") if isinstance(pair, dict) else None
+        if type(n) is not int or n < 0:
+            return
+        origin, label = _destination(self.url)
+        if pair.get("dest") != label:
+            origin, label = "?", "?"  # do not invent an origin for a mismatched receipt
+        bucket = self._sends.setdefault(origin, [label, 0, 0])
+        bucket[1] += n
+        bucket[2] += 1
 
     def answered_model(self):
         """The stem of the model this session's role got: the roles map
@@ -323,12 +350,26 @@ class Session:
         return m
 
     def record(self, **fields):
-        """One turn, with the throughput the server reported for its last
-        request and what the turn sent: out_bytes summed over every
-        request note_sent heard of since the last record (else the last
-        request's own, from its timings), and where they went (dest)."""
-        timings = dict(getattr(self, "timings", {}) or {})
-        if getattr(self, "sent_bytes", 0):
-            timings["out_bytes"], timings["dest"] = self.sent_bytes, self.sent_dest
-            self.sent_bytes = 0
-        record(self.cfg, backend=self.url, model=self.answered_model(), mode=self.mode, **dict(timings, **fields))
+        """Record each acknowledged body once, without charging a retry to its last host."""
+        if getattr(self.cfg, "history", 1) <= 0:
+            self._sends.clear()
+            self.timings = {}
+            return
+        timings = dict(self.timings or {})
+        if not self._sends:
+            self.note_sent(timings)  # direct JSON callers return their completed request's receipt
+        for k in ("out_bytes", "dest"):
+            timings.pop(k, None)
+            self.timings.pop(k, None)  # a later record must not consume this receipt again
+        backend, _ = _destination(self.url)
+        if self._sends:
+            timings["out_bytes"] = self.sent_bytes
+            timings["send_requests"] = sum(bucket[2] for bucket in self._sends.values())
+            single = len(self._sends) == 1
+            timings["dest"] = next(iter(self._sends.values()))[0] if single else "multiple"
+            # The common case already has backend, dest and out_bytes. Keep the
+            # buckets only for a switch, including a final host that never answered.
+            if not single or backend not in self._sends:
+                timings["sends_by_origin"] = self._sends
+            self._sends = {}
+        record(self.cfg, backend=backend, model=self.answered_model(), mode=self.mode, **dict(timings, **fields))

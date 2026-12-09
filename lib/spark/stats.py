@@ -3,7 +3,7 @@
 
 import json
 import os
-import time
+from datetime import date, timedelta
 
 from . import MARK, TURNS_DIR, config, glyph, paged, say
 from . import bench, engine, wire
@@ -14,7 +14,7 @@ USAGE = """%s stats -- how fast spark answers
 
   spark stats                  today: speed, waits and cache hits
   spark stats --week | --all   a wider window
-  spark stats --sends          what left this machine, over the network (7 days)
+  spark stats --sends          acknowledged request body bytes (7 days)
   spark stats --porcelain      the same, tab separated, for a program
 """ % MARK
 
@@ -22,21 +22,32 @@ SENDS_DAYS = 7
 
 
 def turns(days):
-    """Turns recorded in the last `days` days, oldest first."""
+    """Today and the previous days-1 local calendar dates, oldest first."""
     out = []
-    cutoff = time.time() - days * 86400
+    if days <= 0:
+        return out
+    today = date.today()
+    cutoff = today - timedelta(days=days - 1)
+    first, last = cutoff.isoformat(), today.isoformat()
     try:
         names = sorted(n for n in os.listdir(TURNS_DIR) if n.endswith(".jsonl"))
     except OSError:
         return out
     for name in names:
         try:
-            if time.mktime(time.strptime(name[:-6], "%Y-%m-%d")) < cutoff - 86400:
+            day = date.fromisoformat(name[:-6])
+            if not cutoff <= day <= today or day.isoformat() != name[:-6]:
                 continue
-            with open(os.path.join(TURNS_DIR, name), encoding="utf-8") as f:
+            with open(os.path.join(TURNS_DIR, name), "rb") as f:
                 for line in f:
                     try:
-                        out.append(json.loads(line))
+                        row = json.loads(line)
+                        if isinstance(row, dict):
+                            # Older writers sampled the filename and timestamp
+                            # separately; they can straddle local midnight.
+                            stamp = row.get("ts") or name[:-6]
+                            if isinstance(stamp, str) and first <= stamp[:10] <= last:
+                                out.append(row)
                     except ValueError:
                         pass
         except (OSError, ValueError):
@@ -104,19 +115,24 @@ def answers(rows):
 
 
 def sends(rows):
-    """[(day, dest, bytes, turns)] of the turns that carry `out_bytes` --
-    what left this machine, where, per day (wire._sent's pair on the
-    record): newest day first, the heaviest destination first within it.
-    A record from before the count was kept has no `out_bytes` and is
-    not a send here."""
+    """(day, destination, acknowledged body bytes, turns touching that
+    destination). Mixed turns contribute once per destination, not once
+    per retry. Older single-destination records need no migration."""
     acc = {}
     for t in rows:
-        n = t.get("out_bytes")
-        if not isinstance(n, int) or isinstance(n, bool):
-            continue
-        key = (str(t.get("ts", ""))[:10], str(t.get("dest") or "?"))
-        b, c = acc.get(key, (0, 0))
-        acc[key] = (b + n, c + 1)
+        buckets = t.get("sends_by_origin")
+        if isinstance(buckets, dict):
+            pairs = ((row[0], row[1]) for row in buckets.values() if isinstance(row, list) and len(row) == 3)
+        else:
+            pairs = [(t.get("dest") or "?", t.get("out_bytes"))]
+        by_dest = {}
+        for dest, n in pairs:
+            if isinstance(dest, str) and type(n) is int and n >= 0:
+                by_dest[dest] = by_dest.get(dest, 0) + n
+        for dest, n in by_dest.items():
+            key = (str(t.get("ts", ""))[:10], dest)
+            b, c = acc.get(key, (0, 0))
+            acc[key] = (b + n, c + 1)
     out = [(day, dest, b, c) for (day, dest), (b, c) in acc.items()]
     out.sort(key=lambda r: (-r[2], r[1]))
     out.sort(key=lambda r: r[0], reverse=True)
@@ -156,16 +172,15 @@ def main(argv):
 
 
 def _sends(argv):
-    """Bytes out by destination and day, the last SENDS_DAYS days: the
-    turn records' own count (nothing is measured now, nothing is sent)."""
+    """Acknowledged body bytes in recorded turns, by destination and day."""
     rows = sends(turns(SENDS_DAYS))
     if "--porcelain" in argv:
         for day, dest, b, c in rows:
             say("%s\t%s\t%d\t%d" % (day, dest, b, c))
         return 0
-    say("%s stats%ssends, last %d days" % (MARK, glyph("sep"), SENDS_DAYS))
+    say("%s stats%ssends, last %d days: recorded model request bodies" % (MARK, glyph("sep"), SENDS_DAYS))
     if not rows:
-        say("  nothing sent in the last %d days" % SENDS_DAYS)
+        say("  no acknowledged request bodies recorded in the last %d days" % SENDS_DAYS)
         return 0
     say("  %-12s %-28s %10s %6s" % ("day", "destination", "kB", "turns"))
     for day, dest, b, c in rows:
@@ -210,7 +225,7 @@ def _report(argv):
             say("gpu_busy\t%s" % g.get("busy", ""))
             say("vram_total\t%s" % g.get("vram_total", ""))
         return 0
-    label = {1: "today", 7: "this week", 3650: "all time"}[days]
+    label = {1: "today", 7: "last 7 days", 3650: "all time"}[days]
     say("%s stats%s%s" % (MARK, sep, label))
     if not s["turns"]:
         say("  no turns yet -- ask something at the prompt")
