@@ -2,6 +2,9 @@
 
 ## v1.117
 
+- The use-case replay in the gate requires its 45 indexed stable cases
+  to run against the recorded replies, and names a missing, stale,
+  empty or unrecorded case instead of passing without it (#188).
 - A named model that is not downloaded no longer starts the engine on
   another file: the launch is refused with the model's name. `auto` and
   `none` keep their meaning, and one file named for both roles is
