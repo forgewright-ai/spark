@@ -477,6 +477,7 @@ def generation_admission(ok):
                         with tempfile.TemporaryDirectory(prefix="spark-peer-") as d:
                             smoke.mint_pair(exe, d, {"leaf": (["fixture.test"], ["127.0.0.1"])}, ["fixture.test"])
                             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                             ctx.load_cert_chain(os.path.join(d, "leaf.crt"), os.path.join(d, "leaf.key"))
                             with socket.socket() as listener:
                                 listener.bind(("127.0.0.1", 0))
@@ -487,6 +488,7 @@ def generation_admission(ok):
                                 handshake = threading.Thread(target=served.do_handshake)
                                 handshake.start()
                                 trust = ssl.create_default_context(cafile=os.path.join(d, "root.crt"))
+                                trust.minimum_version = ssl.TLSVersion.TLSv1_2
                                 with trust.wrap_socket(tcp, server_hostname="fixture.test") as client:
                                     handshake.join(2)
                                     client.sendall(b" ")
@@ -530,6 +532,25 @@ def reply_interruptions(ok):
             if self.failure:
                 raise self.failure
             yield b'data: [DONE]\n'
+
+    # Apple Python 3.9's socket.timeout is an OSError, not TimeoutError.
+    # Keep the two exception shapes independent even on newer Pythons.
+    class LegacySocketTimeout(OSError):
+        pass
+
+    with patch.object(wire, "socket", wraps=socket) as sock:
+        sock.timeout = LegacySocketTimeout
+        for err, kind in [(LegacySocketTimeout("quiet"), "timeout"), (TimeoutError("quiet"), "timeout"),
+                          (ConnectionResetError("timed out"), "cut")]:
+            visible = []
+            try:
+                wire._read_reply(Response(["first"], err), "fixture", 2, visible.append, False)
+            except wire.BrainError as e:
+                ok(e.kind == kind and visible == ["first"]
+                   and ("quiet for 2s mid-reply" in e.hint) == (kind == "timeout"),
+                   "an interrupted reply keeps its partial and classifies " + type(err).__name__)
+            else:
+                ok(False, "an interrupted reply must not finish")
 
     # Exercise urllib's real redirect dispatch against an inert HTTPResponse.
     # Its socket is a memory file: no target or redirect network is contacted.

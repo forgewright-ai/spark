@@ -66,6 +66,11 @@ class BodyLimit(ValueError):
         self.kind = kind
 
 
+def _socket_timeout(exc):
+    # socket.timeout did not become an alias of TimeoutError until Python 3.10.
+    return isinstance(exc, (socket.timeout, TimeoutError))
+
+
 class Body:
     """One bounded HTTP body. Close its caller-owned response on leaving
     the outer with. A deadline also interrupts an in-progress socket read,
@@ -120,7 +125,7 @@ class Body:
                 raise BodyLimit("the response body ended early") from None
             except OSError as e:
                 self.check_time()
-                if isinstance(e, TimeoutError):
+                if _socket_timeout(e):
                     raise BodyLimit("the upstream went quiet", "timeout") from e
                 raise BodyLimit("the upstream connection closed early") from e
             self.check_time()
@@ -1408,7 +1413,7 @@ def _reply_lines(lines, url, wait, on_delta, json_ask):
                     on_delta(delta)
     except BodyLimit as e:
         _record(out, None)
-        if isinstance(e.__cause__, TimeoutError):
+        if _socket_timeout(e.__cause__):
             raise BrainError("timeout", "%s went quiet for %ss mid-reply -- the answer above is incomplete" % (url, wait)) from None
         raise BrainError("cut" if e.kind == "gone" else e.kind, "%s -- the answer above is incomplete" % e) from None
     except (OSError, http.client.HTTPException) as e:
