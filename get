@@ -7,8 +7,8 @@
 # SPARK_HOME is where the clone goes (default ~/.spark); SPARK_URL where it
 # comes from (default the public https URL); SPARK_REF checks out a ref
 # right after a fresh clone (developers: SPARK_REF=main) -- with no ref, a
-# fresh clone detaches at the newest v* tag on origin, or stays on the
-# default branch when there is none. An existing spark clone: fetch tags,
+# fresh clone detaches at the newest signed release, or refuses if
+# none verifies. An existing spark clone: fetch tags,
 # then pull --ff-only on a branch, or move to the newest tag when detached
 # -- so this line is also the updater (`spark update` is the same, from
 # inside a checkout). A tag is a release only when a known key signed it
@@ -32,35 +32,58 @@ spark-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHWFn/BBzVEs9
 
 notice() { printf 'NOTICE: %s\n' "$*"; }
 refuse() { printf 'spark get: %s\n' "$*" >&2; exit 1; }
-# why DIR TAG SIGNERS [forward]: nothing when TAG is a release to land on,
-# else one short reason. The signature covers the tag object, not the ref
-# naming it: an old signed release pushed again as v99.0 verifies, so the
-# object's own `tag` header must say TAG; with `forward` (an update) TAG
-# must be at or ahead of HEAD
-why() {
-    [ "$(git -C "$1" cat-file -t "refs/tags/$2" 2>/dev/null)" = tag ] || { echo "not signed by a known key"; return 0; }
-    n=$(git -C "$1" cat-file tag "refs/tags/$2" 2>/dev/null | sed -n '/^$/q; s/^tag //p')
-    [ "$n" = "$2" ] || { echo "named $(printf '%s' "${n:-nothing}" | tr -c 'A-Za-z0-9._+-' '?' | cut -c1-40) inside"; return 0; }
-    if [ -n "${4:-}" ] && ! git -C "$1" merge-base --is-ancestor HEAD "$2" 2>/dev/null; then
-        echo "behind this checkout"; return 0
-    fi
-    git -C "$1" -c "gpg.ssh.allowedSignersFile=$3" verify-tag "$2" >/dev/null 2>&1 || echo "not signed by a known key"
+# Read, verify and check out release objects without Git's local replacements.
+release_git() {
+    repo=$1; shift
+    git --no-replace-objects -C "$repo" "$@"
 }
-# pick DIR SIGNERS [forward]: $found is the newest v* tag that passes
-# (empty: none), $skipped the newer ones passed over, three named at most
+
+# release DIR TAG SIGNERS [forward]: records $candidate or a skip $reason.
+# The signature covers the tag object, not the ref naming it. Use the same
+# object for its embedded name, its peeled commit and its signature.
+release() {
+    reason='not signed by a known key'
+    tag_object=$(release_git "$1" show-ref --verify --hash "refs/tags/$2" 2>/dev/null) || return 1
+    [ "$(release_git "$1" cat-file -t "$tag_object" 2>/dev/null)" = tag ] || return 1
+    tag_name=$(release_git "$1" cat-file tag "$tag_object" 2>/dev/null | sed -n '/^$/q; s/^tag //p')
+    if [ "$tag_name" != "$2" ]; then
+        reason="named $(printf '%s' "${tag_name:-nothing}" | tr -c 'A-Za-z0-9._+-' '?' | cut -c1-40) inside"
+        return 1
+    fi
+    candidate=$(release_git "$1" rev-parse --verify "$tag_object^{commit}" 2>/dev/null) || return 1
+    if [ -n "${4:-}" ] && ! release_git "$1" merge-base --is-ancestor HEAD "$candidate" 2>/dev/null; then
+        reason='behind this checkout'; return 1
+    fi
+    # Git selects the verifier from the signature itself. Only an SSH
+    # signature with a key in this allowlist counts as a release.
+    release_git "$1" -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
+        -c gpg.ssh.program=ssh-keygen -c gpg.minTrustLevel=fully \
+        -c "gpg.ssh.allowedSignersFile=$3" verify-tag "$tag_object" >/dev/null 2>&1
+}
+# pick DIR SIGNERS [forward]: $found and $found_commit are the newest v*
+# release, or empty. $skipped names at most three newer tags passed over.
 pick() {
-    found='' skipped='' n_skipped=0
+    found='' found_commit='' skipped='' n_skipped=0
     for t in $(git -C "$1" tag -l 'v[0-9]*' --sort=-v:refname); do
-        w=$(why "$1" "$t" "$2" "${3:-}")
-        if [ -z "$w" ]; then found=$t; break; fi
+        if release "$1" "$t" "$2" "${3:-}"; then
+            found=$t found_commit=$candidate
+            break
+        fi
         n_skipped=$((n_skipped + 1))
-        [ "$n_skipped" -gt 3 ] || skipped="${skipped:+$skipped, }$t ($w)"
+        [ "$n_skipped" -gt 3 ] || skipped="${skipped:+$skipped, }$t ($reason)"
     done
     [ "$n_skipped" -le 3 ] || skipped="$skipped and $((n_skipped - 3)) more"
 }
 
+checkout_release() {
+    release_git "$1" checkout -q --detach "$found_commit" \
+        && [ "$(release_git "$1" rev-parse --verify HEAD)" = "$found_commit" ]
+}
+
 main() {
     dir=${SPARK_HOME:-$HOME/.spark}
+    # A trailing slash would make rename require an existing directory.
+    while [ "$dir" != / ] && [ "${dir%/}" != "$dir" ]; do dir=${dir%/}; done
     url=${SPARK_URL:-https://github.com/forgewright-ai/spark.git}
     ref=${SPARK_REF:-}
     clone_only=0
@@ -139,55 +162,69 @@ main() {
     if [ -x "$dir/bin/spark" ] && [ -d "$dir/.git" ]; then
         git -C "$dir" fetch -q --tags origin || refuse "git fetch --tags failed in $show -- git -C $show status says why"
         if git -C "$dir" symbolic-ref -q HEAD >/dev/null 2>&1; then
+            notice "the existing branch checkout is not release-verified"
             git -C "$dir" pull -q --ff-only || refuse "git pull --ff-only failed in $show -- git -C $show status says why"
             printf 'ok     clone        %s is spark already: pulled\n' "$show"
         else
             cur=$(git -C "$dir" describe --tags --exact-match 2>/dev/null) || cur=""
             if [ -z "$(git -C "$dir" tag -l 'v[0-9]*')" ]; then
+                notice "the existing checkout has no release tags and is not release-verified"
                 printf 'ok     clone        %s is spark already: at %s\n' "$show" "${cur:-no tag}"
             else
                 # an update: the clone's own allowed-signers, forward only
-                pick "$dir" "$dir/allowed-signers" forward
+                pick "$dir" allowed-signers forward
                 [ -z "$skipped" ] || printf '!      clone        skipped %s\n' "$skipped"
                 [ -n "$found" ] || refuse "no signed release ahead of $show: refused -- it stays at ${cur:-an untagged commit}"
-                if [ "$(git -C "$dir" rev-parse "$found^{commit}")" = "$(git -C "$dir" rev-parse HEAD)" ]; then
+                if [ "$found_commit" = "$(release_git "$dir" rev-parse HEAD)" ]; then
                     printf 'ok     clone        %s is spark already: at %s\n' "$show" "$found"
                 else
-                    git -C "$dir" checkout -q --detach "$found" || refuse "git checkout --detach $found failed in $show"
+                    checkout_release "$dir" || refuse "git checkout --detach $found failed in $show"
                     printf 'ok     clone        %s is spark already: moved to %s\n' "$show" "$found"
                 fi
             fi
         fi
-    elif [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+    elif [ -L "$dir" ] || { [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; }; then
         refuse "$show exists and is not spark -- move it or set SPARK_HOME"
     else
-        git clone -q "$url" "$dir" || refuse "git clone failed -- is $url reachable?"
+        # Verify and check out in a private sibling, not at the destination.
+        # On failure, remove only our stage; the destination may not be ours.
+        case $dir in */*) parent=${dir%/*}; parent=${parent:-/} ;; *) parent=. ;; esac
+        case $parent in /*) ;; *) parent=./$parent ;; esac
+        mkdir -p -- "$parent" || refuse "cannot create the parent of $show"
+        parent=$(CDPATH= cd "$parent" && pwd -P) || refuse "cannot open the parent of $show"
+        stage=$(mktemp -d "$parent/.spark-get.XXXXXXXX") || refuse "cannot stage the clone beside $show"
+        trap 'rm -rf -- "$stage"' EXIT
+        trap 'exit 1' HUP INT TERM
+        checkout=$stage/clone
+        mkdir -m 700 -- "$checkout" || refuse "cannot stage the clone beside $show"
+        git clone -q --no-checkout -- "$url" "$checkout" || refuse "git clone failed -- is $url reachable?"
         if [ -n "$ref" ]; then
-            git -C "$dir" checkout -q "$ref" || refuse "git checkout $ref failed in $show"
-            printf 'ok     clone        %s at %s\n' "$show" "$ref"
-        elif [ -n "$(git -C "$dir" tag -l 'v[0-9]*')" ]; then
+            notice "SPARK_REF=$ref -- the developer checkout is not verified"
+            git -C "$checkout" checkout -q "$ref" || refuse "git checkout $ref failed in $show"
+            found=$ref
+        else
             # the key this file carries, never the clone's own file: the
             # clone came from the network a moment ago. SPARK_SIGNERS is a
             # test seam (tests/get_test.sh): a file read in place of it
-            keys=$(mktemp)
-            trap 'rm -f "$keys"' EXIT
+            keys=$stage/allowed-signers
             if [ -n "${SPARK_SIGNERS:-}" ]; then
                 notice "SPARK_SIGNERS=$SPARK_SIGNERS -- a test seam: the release key comes from that file"
                 cat "$SPARK_SIGNERS" > "$keys"
             else
                 printf '%s\n' "$SIGNERS" > "$keys"
             fi
-            pick "$dir" "$keys"
-            rm -f "$keys"
+            pick "$checkout" "$keys"
             [ -z "$skipped" ] || printf '!      clone        skipped %s\n' "$skipped"
-            # the clone this line made goes with the refusal: a second
-            # run must not find it and run main as if it were a release
-            [ -n "$found" ] || { rm -rf "$dir"; refuse "no tag signed by a known key: refused -- nothing installed"; }
-            git -C "$dir" checkout -q --detach "$found" || refuse "git checkout --detach $found failed in $show"
-            printf 'ok     clone        %s at %s\n' "$show" "$found"
-        else
-            printf 'ok     clone        %s\n' "$show"
+            [ -n "$found" ] || refuse "no tag signed by a known key: refused -- nothing installed"
+            checkout_release "$checkout" || refuse "git checkout --detach $found failed in $show"
         fi
+        # Unlike mv, rename never nests into a directory or replaces a
+        # populated destination, even if it appeared while checking the tag.
+        python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$checkout" "$dir" 2>/dev/null \
+            || refuse "cannot install at $show -- move it or set SPARK_HOME"
+        rm -rf -- "$stage"
+        trap - EXIT HUP INT TERM
+        printf 'ok     clone        %s at %s\n' "$show" "$found"
     fi
     if [ "$clone_only" = 1 ]; then
         printf 'next: %s/bin/spark setup\n' "$show"
