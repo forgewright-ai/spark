@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.117
+
+- The Forge page loads again. Its login, chat and task controls respond.
+
 ## v1.116
 
 - MCP danger checks handle repeated environment assignments without

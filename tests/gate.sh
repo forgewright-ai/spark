@@ -10,9 +10,10 @@
 # 80 columns, ASCII docs, shellcheck, docs_test, patch_test.
 # full: lint is fast's checks over the tree, the whole-tree privacy gate
 # and the tree's own tests, in seconds, the job every other CI job waits
-# for; smoke, serve and rest are the suites for this OS. A tool that is missing on this machine prints a NOTICE
-# and is skipped; it never silently passes. The privacy gate has no skip
-# path. SPARK_GATE_PYTHON names the python (ci.yml: Apple's on macOS).
+# for; smoke, serve and rest are the suites for this OS. Optional tools
+# print a NOTICE when missing. The privacy gate and full gate's Forge
+# JavaScript parse have no skip path. SPARK_GATE_PYTHON names the python
+# (ci.yml: Apple's on macOS).
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 mode=${1:-}
@@ -178,6 +179,25 @@ syntax() {
     "$PY" -W error -m py_compile bin/spark lib/spark/*.py tests/*.py || bad "py_compile (-W error)"
 }
 
+# Forge serves classic scripts. Parse the full assets as scripts, without
+# evaluating them or applying Node's module/CommonJS rules.
+forge_js() {
+    if ! command -v node >/dev/null 2>&1; then
+        if [ "$mode" = full ] || [ -n "${CI:-}" ]; then
+            bad "node not found; install Node.js to check Forge JavaScript"
+        else
+            notice "node not found; Forge JavaScript not checked (required by the full gate)"
+        fi
+        return 0
+    fi
+    find lib/spark/forge -type f -name '*.js' -exec node -e '
+        const fs = require("fs"), vm = require("vm");
+        for (const file of process.argv.slice(1)) {
+            new vm.Script(fs.readFileSync(file, "utf8"), { filename: file });
+        }
+    ' {} + || bad "Forge JavaScript syntax"
+}
+
 # --- the printed cheatsheet must fit 80 columns ---------------------------
 columns() {
     if [ -f docs/CHEATSHEET.txt ]; then
@@ -228,7 +248,7 @@ lint() {
     fi
 }
 
-static() { staged; syntax; columns; ascii; lint; }
+static() { staged; syntax; forge_js; columns; ascii; lint; }
 
 group_smoke() {
     # smoke.py's body in its four parts, suites of their own for the runner
