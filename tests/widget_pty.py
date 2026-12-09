@@ -1777,21 +1777,45 @@ def session_main(shell, widget):
         env, state, asked = prepare(shell, widget, tmp)
         log, elog, envlog, vlog = (env[k] for k in ("STUB_LOG", "EXPLAIN_LOG", "STUB_ENV", "STUB_VOICE"))
         prompt = PROMPT
+        # The typed source line is echoed by the PTY before it runs. Split
+        # the sentinel in that line so only actual shell output can match.
         if shell == "bash":
             sh = Shell(["bash", "--norc", "--noprofile", "-i"], env, os.path.join(tmp, "work"))
-            sh.send("PS1='\\n%s'; source %s; echo SOURCED\n" % (prompt, widget))
+            sh.send("PS1='\\n%s'; source %s; echo SOUR'CED'\n" % (prompt, widget))
         else:
             sh = Shell(["zsh", "-f", "-i"], env, os.path.join(tmp, "work"))
-            sh.send("PROMPT=$'\\n%s'; source %s; echo SOURCED\n" % (prompt, widget))
-        ok(sh.expect("SOURCED"), "widget sourced")
-        sh.expect(prompt)
+            sh.send("PROMPT=$'\\n%s'; source %s; echo SOUR'CED'\n" % (prompt, widget))
+        banner = "SOURCED\r\n"
+        sourced = sh.expect(banner)
+        ok(sourced, "widget sourced", sh.buf[-300:].decode("utf-8", "replace"))
+        if sourced:
+            sh.pos = sh.buf.index(banner.encode(), sh.pos) + len(banner)
+        ready = sourced and sh.expect(prompt)
+        ok(ready, "fresh prompt after sourcing the widget", sh.buf[-300:].decode("utf-8", "replace"))
 
-        markers = os.listdir(os.path.join(state, "spark", "widgets"))
-        ok(len(markers) == 1 and open(os.path.join(state, "spark", "widgets", markers[0])).read().startswith(shell + " "),
-           "liveness marker written: %s" % markers)
-        fields = open(os.path.join(state, "spark", "widgets", markers[0])).read().split()
-        ok(len(fields) >= 4 and fields[3] == "hook",
-           "the marker's fourth field says the exit-code hook is armed: %s" % fields)
+        widgets = os.path.join(state, "spark", "widgets")
+        pid = str(sh.pid)
+        markers, marker = [], ""
+        deadline = time.monotonic() + 8
+        while ready and time.monotonic() < deadline:
+            try:
+                markers = os.listdir(widgets)
+                with open(os.path.join(widgets, pid), encoding="utf-8") as f:
+                    marker = f.read(128)
+            except FileNotFoundError:
+                pass
+            if marker.endswith("\n"):
+                break
+            time.sleep(0.05)
+        live = markers == [pid] and marker.startswith(shell + " ") and marker.endswith("\n")
+        ok(live, "liveness marker written by this shell: %s" % markers,
+           "expected pid %s, marker %r" % (pid, marker))
+        fields = marker.split()
+        armed = len(fields) >= 4 and fields[1] == pid and fields[3] == "hook"
+        ok(armed, "the marker's fourth field says the exit-code hook is armed: %s" % fields)
+        if not (ready and live and armed):
+            sh.close()
+            return 1
 
         # 1. a question: the command lands in the line, the hint shows, nothing runs
         since = sh.mark()
