@@ -31,14 +31,14 @@ sys.path.insert(0, str(ROOT / "lib"))
 from spark.wire import gbnf  # noqa: E402  spark holds a JSON reply with a grammar
 MODEL = "QWEN3_5_2B"
 SAMPLES = 3
+WORD_SCHEMA = {"type": "object", "properties": {"word": {"type": "string"}},
+               "required": ["word"], "additionalProperties": False}
 CASES = (
-    {"messages": [{"role": "user", "content": "Reply with one short word."}]},
+    ("Reply with one short word.", None),
     # The JSON case holds the reply as spark does, with a grammar: llama-server
     # binds a response_format only after the template's thought channel, and
     # spark never sends one (docs/REFERENCE.md, the prompt line's contract).
-    {"messages": [{"role": "user", "content": 'Reply with a JSON object containing a word.'}],
-     "grammar": gbnf({"type": "object", "properties": {"word": {"type": "string"}},
-                      "required": ["word"]})},
+    ("Reply with a JSON object containing a word.", WORD_SCHEMA),
 )
 SETTINGS = {"model": "spark-validation", "temperature": 0, "seed": 1,
             "max_tokens": 64, "stream": False}
@@ -117,12 +117,36 @@ def request(base, key, route, payload=None):
     return json.loads(data)
 
 
-def compatible(reply, structured):
+def prompt(text, schema):
+    body = {"messages": [{"role": "user", "content": text}]}
+    if schema is not None:
+        body["grammar"] = gbnf(schema)
+    return body
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate response property")
+    return obj
+
+
+def compatible(reply, schema):
+    """Check wire shape, not the meaning of a returned string."""
     try:
         content = reply["choices"][0]["message"]["content"]
-        return (isinstance(content, str) and bool(content.strip())
-                and (not structured or isinstance(json.loads(content), dict)))
-    except (KeyError, IndexError, TypeError, ValueError):
+        if not isinstance(content, str) or not content.strip():
+            return False
+        if schema is None:
+            return True
+        obj = json.loads(content, object_pairs_hook=unique_object)
+        # This harness uses only closed objects with required string fields.
+        # GBNF likewise emits each declared property once, and no others.
+        return (schema["type"] == "object" and schema["additionalProperties"] is False
+                and isinstance(obj, dict) and obj.keys() == set(schema["required"])
+                and all(schema["properties"][key] == {"type": "string"}
+                        and isinstance(value, str) for key, value in obj.items()))
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
         return False
 
 
@@ -141,13 +165,14 @@ def host():
 
 
 def run(archive, model):
+    requests = [(prompt(text, schema), schema) for text, schema in CASES]
     report = {"schema": 1, "kind": "compatibility", "status": "blocked",
               "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "quality": {"status": "not_run", "held_out_samples": 0},
-              "requested": len(CASES) * SAMPLES, "executed": 0, "passed": 0,
+              "requested": len(requests) * SAMPLES, "executed": 0, "passed": 0,
               "samples_per_case": SAMPLES, "results": [], "settings": SETTINGS,
-              "prompt_sha256": [hashlib.sha256(json.dumps(c, sort_keys=True).encode()).hexdigest()
-                                for c in CASES],
+              "prompt_sha256": [hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+                                for body, _ in requests],
               "artifact_verified": {"engine": False, "model": False},
               "untested": ["held-out quality", "spark command integration",
                            "GPU backends", "other models", "other platforms"]}
@@ -214,11 +239,11 @@ def run(archive, model):
                     time.sleep(0.2)
                 report["status"] = "failed"
                 stage = "compatibility requests"
-                for index, case in enumerate(CASES):
+                for index, (body, schema) in enumerate(requests):
                     for sample in range(SAMPLES):
                         report["executed"] += 1
-                        reply = request(base, key_value, "/v1/chat/completions", dict(SETTINGS, **case))
-                        good = compatible(reply, "grammar" in case)
+                        reply = request(base, key_value, "/v1/chat/completions", dict(SETTINGS, **body))
+                        good = compatible(reply, schema)
                         report["passed"] += int(good)
                         report["results"].append({"case": index, "sample": sample, "passed": good})
                 report["status"] = "passed" if report["passed"] == report["requested"] else "failed"
@@ -264,10 +289,17 @@ def selftest():
             else:
                 raise AssertionError("archive path accepted")
         reply = lambda s: {"choices": [{"message": {"content": s}}]}
-        assert compatible(reply("word"), False)
-        assert compatible(reply('{"word":"fixture"}'), True)
-        for bad in ({}, reply(""), reply("not json"), reply("[]")):
-            assert not compatible(bad, True)
+        assert compatible(reply(" word "), None)
+        assert not compatible(reply(" \t\n"), None)
+        for good in ('{"word":"fixture"}', ' \n{ "word": "" }\t', '{"word":"  "}'):
+            assert compatible(reply(good), WORD_SCHEMA), good
+        for bad in ({}, reply(None), reply({}), reply(""), reply(" \t\n"),
+                    reply("not json"), reply("[]"), reply("{}"),
+                    reply('{"wrong":"fixture"}'), reply('{"word":null}'),
+                    reply('{"word":1}'), reply('{"word":true}'),
+                    reply('{"word":[]}'), reply('{"word":"fixture","extra":0}'),
+                    reply('{"word":0,"word":"fixture"}')):
+            assert not compatible(bad, WORD_SCHEMA), bad
         assert NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.com") is None
         # Loss of a supported host must never produce a compatibility pass.
         with patch.object(platform, "machine", return_value="unsupported"):
@@ -299,9 +331,12 @@ def selftest():
             assert report["status"] == "failed" and report["executed"] == 2
             assert report["passed"] == 1 and report["not_completed"] == 5
             assert "private fixture detail" not in json.dumps(report)
-            wire.side_effect = [{"status": "ok"}] + [reply("word")] * 6
+            bad_json = [reply("{}"), reply('{"wrong":"fixture"}'), reply('{"word":false}')]
+            wire.side_effect = [{"status": "ok"}] + [reply("word")] * 3 + bad_json
             report = run(archive, model)
             assert report["status"] == "failed" and report["passed"] == 3
+            assert report["executed"] == 6 and report["not_completed"] == 0
+            assert [r["passed"] for r in report["results"]] == [True] * 3 + [False] * 3
             proc.wait.side_effect = subprocess.TimeoutExpired("fixture", 10)
             wire.side_effect = [{"status": "ok"}] + [reply('{"word":"fixture"}')] * 6
             assert run(archive, model)["status"] == "failed"
