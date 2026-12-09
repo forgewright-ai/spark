@@ -1428,7 +1428,7 @@ def speed_of(cfg, row):
         best = 0.0
         for t in stats.turns(30):
             b = str(t.get("backend") or "").rstrip("/")
-            local = not b or b in here or b.startswith(("http://127.", "http://localhost"))
+            local = not b or b == "local" or b in here or b.startswith(("http://127.", "http://localhost"))
             if local and t.get("model") == stem and isinstance(t.get("tg_tps"), (int, float)):
                 best = max(best, float(t["tg_tps"]))
         if best > 0:

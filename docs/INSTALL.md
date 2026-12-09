@@ -630,7 +630,8 @@ person's phone. The same card removes a user: click remove twice. A
 user who lost their phone rotates their token under settings and scans
 the new QR. Under machine, `https` turns the page's https on and
 `update` moves spark to the newest release. Both restart the page, so
-log in again. Only the admin can read machine-wide activity.
+log in again. Only the admin can read machine-wide activity, including
+the recorded byte counts for acknowledged model requests.
 
 ### HTTPS for the page
 
@@ -974,7 +975,8 @@ Do not expose it just to share the page.
 
 `spark ver --sbom` lists what spark depends on. `spark ver --credits`
 names what spark uses, with the notice. `spark stats --sends` shows
-what spark sent over the network, by destination and day.
+acknowledged model request body bytes from recorded turns, by
+destination and day. Other network traffic is not counted.
 
 ## How it fits together
 

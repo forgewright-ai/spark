@@ -258,8 +258,9 @@ it on a new install. What each command sends:
   like a secret is not sent.
 - `awaken`: the temperament you chose, once.
 
-`spark stats --sends` counts what left this machine, by destination
-and day. Only the admin sees those numbers on the page, under activity.
+`spark stats --sends` reports acknowledged model request body bytes from
+recorded turns, by destination and day. It is not a network traffic
+meter. On the page, only the admin sees these numbers, under activity.
 
 `read`, `do`, `recall` and `edit ? --source` replace secrets with
 `[held]`. They

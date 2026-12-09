@@ -1476,6 +1476,187 @@ ok() { printf '%s %s\n' "$1" "$2"; }
                      repr((init_out, init_err, write_out, write_err)))
 
 
+def activity_accounting_cases(t):
+    """Acknowledged sends, calendar windows and bounded reads, without any network."""
+    from contextlib import contextmanager
+    from datetime import date
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from urllib.error import HTTPError, URLError
+    import io
+    from spark import bench, bounded, engine, session, stats, wire
+
+    cfg = SimpleNamespace(history=7, loopback_url=lambda: "http://localhost:8877")
+    a, b = "https://alpha.example:7443/unused?not-in-log", "https://beta.example:7443/private"
+    resolve = lambda fresh: (b if fresh else a, "fixture", False)
+    with tempfile.TemporaryDirectory(prefix="spark-activity-") as tmp:
+        turns = Path(tmp) / ".local/state/spark/turns"
+        turns.mkdir(parents=True)
+        today = date.today().isoformat()
+        dayfile = turns / (today + ".jsonl")
+        env = {"HOME": tmp, "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
+        p = subprocess.run([sys.executable, SPARK, "check", "sends", "--porcelain"], env=env,
+                           text=True, capture_output=True, timeout=15)
+        t.ok(p.returncode == 0 and "\tok\tsends\tno acknowledged model request bodies recorded today\t" in p.stdout,
+             "activity: empty CLI check reports missing receipts, not an absence of traffic", p.stdout + p.stderr)
+        with patch.object(session, "TURNS_DIR", str(turns)), patch.object(session, "state_dir"), \
+                patch.object(session.Session, "answered_model", return_value="fixture"), \
+                patch.object(wire, "request_headers", return_value={"Authorization": "not-in-log"}):
+            s = session.Session(cfg, "line", "sh", brain=resolve)
+            # An HTTP refusal is acknowledged. A connect failure is not; the
+            # fresh resolution selects another host before its successful body.
+            outcomes = [HTTPError(a, 503, "fixture", {}, io.BytesIO()), URLError("fixture"), io.BytesIO()]
+            with patch("urllib.request.urlopen", side_effect=outcomes) as transport:
+                try:
+                    wire._send(cfg, s.url, b"one", 1, sent=s.note_sent)
+                except wire.BrainError as error:
+                    t.ok(error.kind == "loading", "activity: an HTTP refusal is distinguished from a connect failure")
+                with s._retry_fresh(lambda: wire._send(cfg, s.url, b"four", 1, sent=s.note_sent)):
+                    pass
+            s.note_sent({"out_bytes": 5, "dest": "beta.example:7443", "content": "not-in-log"})
+            s.record(kind="answer", prompt="not-in-log", headers={"Authorization": "not-in-log"})
+            row = session.last_turn()
+            t.ok(transport.call_count == 3 and row.get("out_bytes") == 12 and row.get("send_requests") == 3
+                 and row.get("dest") == "multiple" and row.get("sends_by_origin") == {
+                     "https://alpha.example:7443": ["alpha.example:7443", 3, 1],
+                     "https://beta.example:7443": ["beta.example:7443", 9, 2]},
+                 "activity: only acknowledged bodies are charged to the actual origin, once per request", repr(row))
+            t.ok("not-in-log" not in dayfile.read_text() and "/private" not in dayfile.read_text()
+                 and "unused" not in dayfile.read_text(), "activity: no request content, user data or URL suffix is logged")
+            p = subprocess.run([sys.executable, SPARK, "stats", "--sends", "--porcelain"], env=env,
+                               text=True, capture_output=True, timeout=15)
+            t.ok(p.returncode == 0 and p.stdout.splitlines() == [today + "\tbeta.example:7443\t9\t1",
+                                                                 today + "\talpha.example:7443\t3\t1"],
+                 "activity: real stats command counts one turn per touched destination", p.stdout + p.stderr)
+            # Two different schemes are distinct origins, even when the legacy
+            # host:port label is the same; the displayed turn is still counted once.
+            s.url = "http://beta.example:7443"
+            s.note_sent(wire._sent(s.url, b"12"))
+            s.url = b
+            s.note_sent(wire._sent(s.url, b"12345"))
+            s.record(kind="answer")
+            row = session.last_turn()
+            legacy = {"ts": today, "out_bytes": 6, "dest": "beta.example:7443"}
+            t.ok(len(row["sends_by_origin"]) == 2 and stats.sends([row, legacy]) ==
+                 [(today, "beta.example:7443", 13, 2)], "activity: compatible aggregation without double-counting turns")
+            s.note_sent({"out_bytes": 2, "dest": "other.example"})
+            s.record(kind="answer")
+            t.ok(session.last_turn().get("dest") == "?", "activity: mismatched evidence never names the wrong host")
+            s.url = "http://[::1]:8877"
+            s.timings = {"out_bytes": 2, "dest": "local"}
+            s.record(kind="answer")
+            row = session.last_turn()
+            t.ok(row.get("dest") == row.get("backend") == "local" and row["out_bytes"] == 2
+                 and "[::1]" not in dayfile.read_text() and "8877" not in dayfile.read_text(),
+                 "activity: single-ask fallback remains readable and never records the loopback address")
+            s.record(kind="answer")
+            t.ok("out_bytes" not in session.last_turn(), "activity: recording again never reuses earlier timings")
+            # Wire completion and error labels are still available in memory;
+            # only the JSONL boundary replaces provider-defined labels.
+            finish = "completed_by_vendor"
+            for label in ("stop", "length", finish):
+                frame = {"choices": [{"delta": {}, "finish_reason": label}]}
+                body = b"data: " + json.dumps(frame).encode() + b"\n\ndata: [DONE]\n\n"
+                _, s.timings, _ = wire._read_reply(io.BytesIO(body), s.url, 1, None, False)
+                s.record(kind="answer")
+                kept = "other" if label == finish else label
+                t.ok(s.timings.get("finish") == label and session.last_turn().get("finish") == kept,
+                     "activity: SSE finish %s keeps its in-memory label and records a fixed label" % label)
+            reply = {"choices": [{"message": {"content": "fixture reply"}, "finish_reason": finish}]}
+            _, s.timings, _ = wire._read_reply(io.BytesIO(json.dumps(reply).encode()), s.url, 1, None, False)
+            s.record(kind="answer")
+            t.ok(s.timings.get("finish") == finish and session.last_turn().get("finish") == "other",
+                 "activity: JSON completion uses the same finish label boundary")
+            for label in ("tool_calls", "content_filter", "function_call"):
+                s.record(kind="answer", finish=label)
+                t.ok(session.last_turn().get("finish") == label, "activity: fixed completion label " + label)
+            for kind in ("auth", "bad", "cut", "down", "loading", "timeout"):
+                s.record(kind="answer", failed=kind)
+                t.ok(session.last_turn().get("failed") == kind, "activity: fixed local failure kind " + kind)
+            failed = "server_maintenance"
+            payload = io.BytesIO(json.dumps({"error": {"kind": failed, "hint": "fixture hint"}}).encode())
+            error = HTTPError(s.url, 500, "fixture", {}, payload)
+            with patch("urllib.request.urlopen", side_effect=error):
+                try:
+                    wire._send(cfg, s.url, b"{}", 1, sent=s.note_sent)
+                except wire.BrainError as err:
+                    s.record(kind="answer", failed=err.kind)
+                    row = session.last_turn()
+                    t.ok(err.kind == failed and row.get("failed") == "other"
+                         and row.get("out_bytes") == 2 and row.get("send_requests") == 1,
+                         "activity: provider error kind is not copied to disk and its acknowledgement still counts")
+                else:
+                    t.ok(False, "activity: an HTTP error must still be raised")
+            s.record(kind="answer", finish={"vendor": "fixture"}, failed=None)
+            row = session.last_turn()
+            t.ok(row.get("finish") == row.get("failed") == "other",
+                 "activity: malformed labels are represented by a fixed value")
+            t.ok(all(label not in dayfile.read_text() for label in (finish, failed)),
+                 "activity: unrecognized provider labels never reach JSONL")
+            t.ok(session._destination("https://you@example.com/private") == ("?", "?"),
+                 "activity: a credential-bearing origin is not recorded")
+            before = dayfile.read_bytes()
+            cfg.history = 0
+            s.note_sent({"out_bytes": 9})
+            s.record(kind="answer")
+            t.ok(dayfile.read_bytes() == before and s.sent_bytes == 0, "activity: history off keeps no receipts")
+            cfg.history = 7
+            # A large busy day ends in a partial JSON record. Count the actual
+            # reads made by the production suffix iterator, not just output rows.
+            dayfile.write_bytes((b'{"n":1}\n' * 30000) + b'{"n":2}\n{"torn"')
+            sizes = []
+            regular = bounded.regular
+
+            @contextmanager
+            def spy(path, **kw):
+                with regular(path, **kw) as f:
+                    def counted(n):
+                        data = f.read(n)
+                        sizes.append(len(data))
+                        return data
+                    yield SimpleNamespace(read=counted, seek=f.seek, fileno=f.fileno)
+
+            with patch.object(bounded, "regular", side_effect=spy):
+                newest = session.last_turn()
+            t.ok(newest == {"n": 2} and 0 < sum(sizes) <= bounded.BLOCK,
+                 "activity: last turn skips the partial suffix in one bounded block", str(sizes))
+            session.record(cfg, kind="next")
+            t.ok([r.get("kind", r.get("n")) for r in session.recent_turns(2)] == ["next", 2],
+                 "activity: a new append after a torn line remains a separate readable record")
+            p = subprocess.run([sys.executable, SPARK, "last"], env=env, text=True, capture_output=True, timeout=15)
+            t.ok(p.returncode == 0 and "next" in p.stdout, "activity: CLI last reads the recovered record", p.stdout)
+            with patch.object(bounded, "HISTORY_BYTES", 100):
+                dayfile.write_bytes(b"x" * 150)
+                (turns / "2000-01-01.jsonl").write_text('{"n":1}\n')
+                t.ok(session.last_turn() is None, "activity: an oversized tail cannot spend a second file budget")
+
+        calendar = Path(tmp) / "calendar"
+        calendar.mkdir()
+        for day in ("2026-12-27", "2026-12-28", "2027-01-02", "2027-01-03", "2027-01-04"):
+            (calendar / (day + ".jsonl")).write_text(json.dumps({"ts": day}) + "\n")
+
+        # An older writer sampled the timestamp just before midnight and
+        # the filename just after: use the recorded day, not merely its file.
+        (calendar / "2027-01-03.jsonl").write_text('{"ts":"2027-01-02 23:59:59"}\n{"ts":"2027-01-03"}\n')
+
+        class NewYear(date):
+            @classmethod
+            def today(cls):
+                return cls(2027, 1, 3)
+
+        with patch.object(stats, "TURNS_DIR", str(calendar)), patch.object(stats, "date", NewYear):
+            t.ok([r["ts"] for r in stats.turns(1)] == ["2027-01-03"] and
+                 [r["ts"] for r in stats.turns(7)] == ["2026-12-28", "2027-01-02", "2027-01-02 23:59:59",
+                                                       "2027-01-03"],
+                 "activity: local today and seven calendar dates exclude yesterday/future and day eight")
+        samples = [{"backend": k, "model": "fixture", "tg_tps": v} for k, v in (
+            ("local", 11), ("http://localhost:7777", 10), ("https://beta.example:7443", 55))]
+        with patch.object(bench, "baseline_stem", return_value=None), patch.object(stats, "turns", return_value=samples):
+            t.ok(engine.speed_of(cfg, ("fixture", "fixture.gguf", "", 1)) == (11, "measured"),
+                 "activity: masked and historical loopback records still qualify for local model speed")
+
+
 def read_timing_cases(t):
     """A fake clock separates setup, discarded chunks and kept output."""
     import io
@@ -1698,10 +1879,10 @@ def knowledge_cases(t):
     means = {f: desc for forms, desc in mrows for f in forms}
     t.ok("is spark ok" in means.get("spark check", "") and "last answer" in means.get("spark last", "")
          and "depends on" in means.get("spark ver --sbom", "") and "your own again" in means.get("spark client off", "")
-         and "phone" in means.get("spark serve --login", "") and "sent" in means.get("spark stats --sends", "")
+         and "phone" in means.get("spark serve --login", "") and "recorded bytes" in means.get("spark stats --sends", "")
          and "prompt line" in means.get("spark off", "") and "remembers a fact" in means.get("spark memory add WORDS", "")
          and "headless" in means.get("spark serve boot on", "") and "every boot" in means.get("spark serve boot on", "")
-         and "left this machine" in means.get("spark stats --sends", "") and "admin token" in means.get("spark serve --login --new", "")
+         and "acknowledged model requests" in means.get("spark stats --sends", "") and "admin token" in means.get("spark serve --login --new", "")
          and means.get("spark user", "").startswith("page logins (not system users)") and "full report" in means.get("spark status", ""),
          "knowledge: shell_map says what the line lacked -- check is `is spark ok`, last the last answer, ver --sbom, "
          "client off, serve --login for a phone, stats --sends, off for the prompt line, memory add, serve boot, "
@@ -10835,6 +11016,7 @@ def main():
             f.write("Call yourself Fixture.\n")
         os.chmod(home + "/.config/spark/soul", 0o600)
         spark("memory", "add", "the", "box", "is", "called", "forge")
+        activity_accounting_cases(t)
         read_timing_cases(t)
 
         # spark read: the reader's protocol (contract 11)
@@ -13865,7 +14047,7 @@ def main():
              and _rows.get("spark last") == "the last answer again"
              and _rows.get("spark history") == "past threads (conversations)"
              and _rows.get("spark stats [--week]") == "how fast the model answers"
-             and _rows.get("spark stats --sends") == "what left this machine, sent over the network",
+             and _rows.get("spark stats --sends") == "recorded bytes for acknowledged model requests",
              "spark help: status, ver --sbom, stats --sends and keys NAME KEY have rows of their own; check, last, "
              "off, memory and uninstall say what they are for", out)
         t.ok(not re.search(r"\bspark (?:forge|ember|headless|share|brain)\b|\bbrain,", out),

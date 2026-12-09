@@ -102,7 +102,7 @@ USAGE_TAIL = """less often used (each has -h)
  spark history                past threads (conversations)
  spark clear --history        forget past threads
  spark stats [--week]         how fast the model answers
- spark stats --sends          what left this machine, sent over the network
+ spark stats --sends          recorded bytes for acknowledged model requests
  spark bench [--line|tune]    measure this machine's speed
 
 docs/
