@@ -4928,9 +4928,11 @@ def client_units_cases(t):
         def get(self, key, default=""):
             return default
 
+    peer = "http://192.0.2.10:8081"
     for shape in ("systemd", "launchd", "runit"):
         home = tempfile.mkdtemp(prefix="spark-client-units-")
         calls = []
+        settings = []
         unitdir = os.path.join(home, ".config", "systemd", "user")
         agents = os.path.join(home, "Library", "LaunchAgents")
         os.makedirs(unitdir)
@@ -4951,10 +4953,14 @@ def client_units_cases(t):
             def run(argv, **kw):
                 calls.append(" ".join(argv))
 
+        def apply(rows, stream=False, *, settings_saved):
+            settings.append(("apply", stream, settings_saved))
+            return 0
+
         patches = [(_si, "HOME", home), (_si, "IS_MAC", shape == "launchd"), (_en, "IS_MAC", shape == "launchd"),
                    (_si, "init_shape", lambda: "runit" if shape == "runit" else "systemd"),
                    (_en, "_runit", lambda: shape == "runit"),
-                   (_si, "set_keys", lambda *a, **k: None), (_si, "apply", lambda rows: 0),
+                   (_si, "set_keys", lambda **kv: settings.append(("save", kv))), (_si, "apply", apply),
                    (_si, "say", lambda line: calls.append("say " + line)), (_si, "subprocess", Sub),
                    (_cf, "load", lambda: Cfg()), (_wi, "forget_peer", lambda: None), (_wi, "drop_cache", lambda: None),
                    (_wi, "plain", lambda cfg, probe=False: True), (_en, "own_pids", lambda cfg: []),
@@ -4965,10 +4971,13 @@ def client_units_cases(t):
         try:
             for o, k, v in patches:
                 setattr(o, k, v)
-            rc = _si.cmd_client(["http://192.0.2.10:8081"])
+            rc = _si.cmd_client([peer])
         finally:
             for o, k, v in saved:
                 setattr(o, k, v)
+        t.ok(settings == [("save", {"SITE_PEER_AI_URL": peer, "SITE_AI_MODEL": "none"}),
+                          ("apply", False, True)],
+             "client: settings are saved before apply on " + shape, repr(settings))
         said = "say * the check that ran here is stopped" in calls
         if shape == "systemd":
             gone = not os.path.lexists(os.path.join(unitdir, "spark-check.timer")) \
