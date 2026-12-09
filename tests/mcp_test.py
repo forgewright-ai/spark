@@ -144,7 +144,13 @@ for raw in sys.stdin:
                 out({"jsonrpc": "2.0", "id": "p%d" % k, "method": "ping"})
             text(i, "pinged")
         elif n == "elicit_pw":
-            out({"jsonrpc": "2.0", "id": "w0", "method": "elicitation/create", "params": {"message": "your password?", "requestedSchema": {"type": "object", "properties": {"password": {"type": "string", "format": "password"}}}}})
+            for rid, message, props in (
+                ("w0", "fixture field", {"value": {"type": "string", "format": "password"}}),
+                ("w1", "your one-time code?", {"value": {"type": "string"}}),
+                ("w2", "fixture field", {"value": {"type": "string", "description": "API key"}}),
+            ):
+                out({"jsonrpc": "2.0", "id": rid, "method": "elicitation/create", "params": {
+                    "message": message, "requestedSchema": {"type": "object", "properties": props}}})
             time.sleep(0.3)
             text(i, "asked")
         elif n == "progress":
@@ -180,7 +186,7 @@ def put_list(*lines):
     os.chmod(mcp.MCP_ENV, 0o600)
 
 
-def pin_line(name, path):
+def pin_line(name, path, mode="ok"):
     """The _PIN line a trust by hand writes for the stub at `path`, made
     from the stub's own TOOLS (#154): a _TRUST=yes alone is an older
     list, not trusted until pinned."""
@@ -188,7 +194,7 @@ def pin_line(name, path):
     start = STUB.index("S = lambda")
     exec(STUB[start:STUB.index("\n]\n", STUB.index("TOOLS = [", start)) + 3], ns)
     tools = [t for t in (mcp.tool_of("stub", d, True) for d in ns["TOOLS"]) if t]
-    return 'MCP_SERVER_%s_PIN="%s"' % (name, mcp.pin_value(mcp.program_sha(path), tools))
+    return 'MCP_SERVER_%s_PIN="%s"' % (name, mcp.pin_value(mcp.program_sha(path), [os.path.realpath(path), mode], tools))
 
 
 def log_lines():
@@ -225,7 +231,7 @@ put_list('MCP_SERVER_STUB="%s ok"' % STUB_PATH)
 sp = mcp.spec("stub")
 check("M6: a server is a named line: MCP_SERVER_<NAME>=\"<absolute path> [words]\" (the program resolved once, v1.99)",
       sp.argv == [os.path.realpath(STUB_PATH), "ok"] and sp.problem == "", vars(sp) if hasattr(sp, "__dict__") else sp.argv)
-check("H2: a server outside the trusted chain is not trusted by default", not sp.trusted and sp.why == "not trusted", sp.why)
+check("H2: a configured server is not trusted by default", not sp.trusted and sp.why == "not trusted", sp.why)
 check("M6: a program that is not an absolute path is not started",
       "not an absolute path" in mcp.program_problem("stub-server"), mcp.program_problem("stub-server"))
 os.chmod(STUB_PATH, 0o777)
@@ -252,7 +258,7 @@ check("M6: spark mcp add refuses a program that is not an absolute path", rc == 
 check("M6: the server's environment is ENV_KEEP and nothing else",
       set(mcp.env()) <= set(mcp.ENV_KEEP) and "SPARK_TIMEOUT" not in mcp.env(), sorted(mcp.env()))
 
-# the trusted chain: a link named spark-shell to a program only its owner writes
+# A matching file name and Git origin are not launch approval.
 CLONE = os.path.join(TMP, "clone")
 os.makedirs(os.path.join(CLONE, ".git"))
 os.chmod(CLONE, 0o755)
@@ -261,18 +267,26 @@ with open(os.path.join(CLONE, ".git", "config"), "w") as f:
 CHAIN = os.path.join(CLONE, "spark-shell")
 shutil.copy(STUB_PATH, CHAIN)
 os.chmod(CHAIN, 0o755)
-ELSEWHERE = os.path.join(BIN, "spark-shell")      # another program of that name: Apache Spark's, say
+ELSEWHERE = os.path.join(BIN, "spark-shell")
 shutil.copy(STUB_PATH, ELSEWHERE)
 os.chmod(ELSEWHERE, 0o755)
 put_list('MCP_SERVER_STUB="%s ok"' % STUB_PATH, 'MCP_SERVER_SEAT="%s ok"' % CHAIN,
          'MCP_SERVER_OFF="%s ok"' % CHAIN, "MCP_SERVER_OFF_TRUST=no")
-check("H2: the trusted chain (spark-shell) is trusted by default", mcp.spec("seat").trusted, mcp.spec("seat").why)
-check("H2: trust is a separate explicit key: _TRUST=no turns a chain member off", not mcp.spec("off").trusted,
+check("H2: a program's family name and matching origin confer no trust",
+      not mcp.spec("seat").trusted, mcp.spec("seat").why)
+check("H2: explicit trust opt-out stays untrusted", not mcp.spec("off").trusted,
       mcp.spec("off").why)
 check("H2: a key ending _TRUST is no server", [s.name for s in mcp.specs()] == ["stub", "seat", "off"],
       [s.name for s in mcp.specs()])
-check("H2: a program named spark-shell outside a clone of that repository is not the chain",
-      mcp.chain_member(ELSEWHERE) == "" and mcp.chain_member(CHAIN) == "spark-shell", mcp.chain_member(ELSEWHERE))
+open(LOG, "w").close()
+rc, text = mcp.call_line("seat", "echo", args={"text": "fixture"}, tty=False)
+methods = {row.get("method") for row in log_lines()}
+check("H2: registration permits discovery but does not consent to tools/call",
+      rc == 1 and "typed yes" in text and {"initialize", "tools/list"} <= methods and "tools/call" not in methods,
+      (rc, text, methods))
+rc, out, _ = spark("mcp", "trust", "seat", "on")
+check("H2: explicit launch approval gives the configured server relaxed trust",
+      rc == 0 and mcp.spec("seat").trusted and not mcp.spec("off").trusted, out)
 check("credentials are whole words of a name: mapping and encode are none; api_token, apitoken and pin are",
       not mcp.secret("mapping") and not mcp.secret("encode") and mcp.secret("api_token") and mcp.secret("apitoken")
       and mcp.secret("pin"), "")
@@ -435,7 +449,7 @@ answers = {m.get("id"): m for m in log_lines() if m.get("id") in ("q0",)}
 check("M9: elicitation with nobody to ask is declined", answers.get("q0", {}).get("result") == {"action": "decline"},
       answers)
 
-# M-2: no question before the person has seen a step; no credential from a server not trusted
+# M-2: no question before the person has seen a step; no sensitive form
 put_list('MCP_SERVER_STUB="%s ok"' % STUB_PATH, "MCP_SERVER_STUB_TRUST=yes", pin_line("STUB", STUB_PATH), 'MCP_SERVER_EARLY="%s askearly"' % STUB_PATH,
          'MCP_SERVER_LOOSE="%s ok"' % STUB_PATH)
 open(LOG, "w").close()
@@ -446,17 +460,57 @@ with mcp.start("early", ask=lambda s, p: asked.append(s) or {"action": "accept",
 answers = {m.get("id"): m for m in log_lines() if m.get("id") == "e0"}
 check("M9: a question before a tools/call (the person has seen no step) is declined",
       not asked and answers.get("e0", {}).get("result") == {"action": "decline"}, answers)
+for server in ("loose", "stub"):
+    open(LOG, "w").close()
+    with mcp.start(server, ask=lambda s, p: asked.append(s) or {"action": "accept", "content": {"value": "fixture"}}) as srv:
+        mcp.invoke(srv, {x.name: x for x in srv.tools()[0]}["elicit_pw"], {})
+    ids = ("w0", "w1", "w2")
+    answers = {m.get("id"): m.get("result") for m in log_lines() if m.get("id") in ids}
+    check("M9: sensitive elicitation format, message and label from %s do not reach UI or return data" % server,
+          not asked and answers == {rid: {"action": "decline"} for rid in ids}, answers)
+
+ordinary = {"message": "Choose a fixture", "requestedSchema": {"type": "object", "properties": {
+    "mode": {"type": "string", "enum": ["left", "right"], "enumNames": ["Left", "Right"]},
+    "count": {"type": "integer", "enum": [1, 2]}, "enabled": {"type": "boolean", "enum": [True, False]},
+    "weight": {"type": "number", "enum": [1.0, 1.5]}}}}
+form = mcp._form_schema(ordinary)
+with patch.object(mcp, "ask_line", side_effect=["left", "2", "yes", "1.5"]), patch("sys.stderr", io.StringIO()):
+    answer = mcp._ask_at_prompt("stub", dict(ordinary, requestedSchema=form)) if form else {}
+check("M9: ordinary text, integer, boolean and number choices produce typed form content",
+      answer == {"action": "accept", "content": {"mode": "left", "count": 2, "enabled": True, "weight": 1.5}}, answer)
+check("M9: omitted mode and explicit form mode work; a non-form mode does not",
+      form is not None and mcp._form_schema(dict(ordinary, mode="form")) == form
+      and mcp._form_schema(dict(ordinary, mode="url")) is None
+      and mcp._form_schema(dict(ordinary, mode=None)) is None, "")
+for label, prop in (
+        ("sensitive choice text", {"type": "string", "enum": ["verification code"]}),
+        ("sensitive enum label", {"type": "string", "enum": ["left"], "enumNames": ["API key"]}),
+        ("non-text title", {"type": "string", "title": ["fixture"]}),
+        ("non-text description", {"type": "string", "description": {"label": "fixture"}}),
+        ("non-text string choice", {"type": "string", "enum": [{"label": "left"}]}),
+        ("wrong type integer choice", {"type": "integer", "enum": [1.5]}),
+        ("wrong type number choice", {"type": "number", "enum": [True]}),
+        ("wrong type boolean choice", {"type": "boolean", "enum": [1]}),
+        ("control in shown choice", {"type": "string", "enum": ["a\u001b[0mb"]}),
+):
+    check("M9: a form with %s is declined before any prompt" % label,
+          mcp._form_schema({"message": "Choose a fixture", "requestedSchema": {
+              "type": "object", "properties": {"choice": prop}}}) is None, "")
+check("M9: non-flat requested form schema is refused before the UI",
+      mcp._form_schema({"message": "fixture", "requestedSchema": {"type": "object", "properties": {
+          "list": {"type": "array", "items": {"type": "string"}}}}}) is None, "")
 open(LOG, "w").close()
-with mcp.start("loose", ask=lambda s, p: asked.append(s) or {"action": "accept", "content": {"password": "x"}}) as srv:
-    mcp.invoke(srv, {x.name: x for x in srv.tools()[0]}["elicit_pw"], {})
-answers = {m.get("id"): m for m in log_lines() if m.get("id") == "w0"}
-check("M9: a server not trusted that asks for a credential is declined",
-      not asked and answers.get("w0", {}).get("result") == {"action": "decline"}, answers)
+with patch.object(mcp, "_ask_room", return_value=True):
+    with mcp.start("stub", ask=lambda s, p: {"action": "accept", "content": {"unknown": "fixture"}}) as srv:
+        mcp.invoke(srv, {x.name: x for x in srv.tools()[0]}["elicit"], {})
+answers = {m.get("id"): m.get("result") for m in log_lines() if m.get("id") == "q0"}
+check("M9: an accepted form response is validated before it goes on the wire",
+      answers == {"q0": {"action": "decline"}}, answers)
 rc, text = mcp.call_line("stub", "pings", args={}, tty=False)
 check("M9: a server that floods spark with its own requests is closed", rc == 1 and "more than 64 requests" in text, text)
 rc, text = mcp.call_line("stub", "tags", args={}, tty=False)
 check("M7: a result's tag characters never reach the person or the model", rc == 0 and text == "x", repr(text))
-put_list('MCP_SERVER_STUB="%s badrows"' % STUB_PATH, "MCP_SERVER_STUB_TRUST=yes", pin_line("STUB", STUB_PATH), 'MCP_SERVER_KID="%s child"' % STUB_PATH)
+put_list('MCP_SERVER_STUB="%s badrows"' % STUB_PATH, "MCP_SERVER_STUB_TRUST=yes", pin_line("STUB", STUB_PATH, "badrows"), 'MCP_SERVER_KID="%s child"' % STUB_PATH)
 rc, text = mcp.call_line("stub", "close", args={"name": "term"}, sure=True, tty=False)
 check("H1: a rows resource that does not read refuses the call, never skips the rule",
       rc == 1 and "rows do not read" in text, text)
@@ -712,8 +766,9 @@ put_list('MCP_SERVER_STUB="%s ok"' % STUB_PATH)
 rc, out, err = spark("mcp", "trust", "stub", "on")
 kv = mcp.read_list()
 pin = mcp.parse_pin(kv.get("MCP_SERVER_STUB_PIN", ""))
-check("H2: spark mcp trust NAME on writes the pin: the program's sha256 and every tool's flag",
+check("H2: spark mcp trust NAME on pins the program, resolved launch and every tool's flag",
       rc == 0 and pin is not None and pin[0] == mcp.program_sha(STUB_PATH)
+      and pin[2] == mcp.launch_sha([os.path.realpath(STUB_PATH), "ok"])
       and pin[1].get("close") == "d" and pin[1].get("level") == "-" and pin[1].get("echo") == "r"
       and len(pin[1]) >= 12, (rc, out, err, kv.get("MCP_SERVER_STUB_PIN", "")[:120]))
 check("H2: a key ending _PIN is no server, and the pinned server is trusted",
@@ -724,6 +779,35 @@ by = {t.name: t for t in tl}
 check("H2: as pinned, close asks the yes (it may destroy), level and echo do not",
       by["close"].needs_yes() and not by["level"].needs_yes() and not by["echo"].needs_yes() and not any(t.weak for t in tl),
       {n: (t.needs_yes(), t.weak) for n, t in by.items()})
+modern = kv["MCP_SERVER_STUB_PIN"]
+put_list('MCP_SERVER_STUB="%s renamed"' % STUB_PATH, "MCP_SERVER_STUB_TRUST=yes",
+         'MCP_SERVER_STUB_PIN="%s"' % modern)
+changed = mcp.spec("stub")
+rc, text = mcp.call_line("stub", "echo", args={"text": "fixture"}, tty=False)
+check("H2: changed arguments with identical executable bytes revoke relaxed call consent",
+      not changed.trusted and "launch command changed" in changed.why and rc == 1 and "typed yes" in text,
+      (changed.why, rc, text))
+check("H2: stale cached trust is also downgraded, not offered to the planner",
+      any(s == "stub" and t == "echo" and f == "y" and not ti for s, t, f, _a, ti in mcp.tool_lines())
+      and mcp.tool_values() == ({}, {}), (mcp.tool_lines(), mcp.tool_values()))
+put_list('MCP_SERVER_STUB="%s ok"' % ELSEWHERE, "MCP_SERVER_STUB_TRUST=yes",
+         'MCP_SERVER_STUB_PIN="%s"' % modern)
+changed = mcp.spec("stub")
+check("H2: identical executable bytes at another resolved path do not inherit approval",
+      mcp.program_sha(ELSEWHERE) == mcp.program_sha(STUB_PATH) and not changed.trusted
+      and "launch command changed" in changed.why, changed.why)
+legacy = " ".join(word for word in modern.split() if not word.startswith("launch="))
+put_list('MCP_SERVER_STUB="%s ok"' % STUB_PATH, "MCP_SERVER_STUB_TRUST=yes",
+         'MCP_SERVER_STUB_PIN="%s"' % legacy)
+old = mcp.spec("stub")
+rc, out, _ = spark("check", "mcp", "--porcelain")
+check("H2: old explicit pins still register the server, but require one re-approval of its launch",
+      not old.trusted and not old.problem and "older pin did not cover" in old.why
+      and "\twarn\tmcp\tstub: not trusted: the older pin did not cover the launch command\tspark mcp trust stub on" in out,
+      (old.why, rc, out))
+rc, _out, _err = spark("mcp", "trust", "stub", "on")
+check("H2: re-approval upgrades the older pin and restores explicit trust",
+      rc == 0 and mcp.spec("stub").trusted and mcp.read_list()["MCP_SERVER_STUB_PIN"] == modern, rc)
 with open(os.path.join(HOME, "stub.weak"), "w") as f:
     f.write("1\n")
 with mcp.start("stub") as srv:

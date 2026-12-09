@@ -954,9 +954,10 @@ and may change freely.
      `MCP_SERVER_<NAME>="<absolute path> [words]"`, `NAME` matching
      `[A-Z][A-Z0-9_]{0,31}`, and `MCP_SERVER_<NAME>_TRUST`, `yes` or
      `no`. `MCP_SERVER_<NAME>_PIN` is what `spark mcp trust NAME on`
-     saw: the program's sha256, then `tool=flag` for each tool, the
-     flag `r` (reads), `d` (may destroy) or `-` (`mcp.pin_value`). A
-     key that ends `_TRUST` or `_PIN` is no server.
+     saw: the program's sha256, `launch=<sha256>` of its resolved path
+     and argument vector, and `tool=flag` for each tool. The flag is
+     `r` (reads), `d` (may destroy) or `-` (`mcp.pin_value`). A key that
+     ends `_TRUST` or `_PIN` is no server.
    Precedence: non-empty environment, then `spark.env`, then `site.env`,
    then default. Empty values do not hide a lower-precedence value.
    `tests/config/cases.json`, run by `tests/smoke.py`, holds the shared
@@ -2645,22 +2646,21 @@ and may change freely.
     prompt line (`mcp.purpose`): `mcp.PURPOSE_WORDS` (10) words at most,
     its parentheses out, in `mcp.PURPOSE`'s shape. The planner takes
     up to 160 characters, as described below. Trust. A
-    tool's annotations are believed only from a trusted server. That is
-    `mcp.TRUSTED_CHAIN`, spark's own programs, a named line each. A
-    program counts when its name, the link resolved, is one of them. It
-    must live in a clone of that very forgewright-ai repository
-    (`mcp.chain_member`, by the clone's origin). Another program of that
-    name is not the chain. Or it is a server whose
-    `MCP_SERVER_<NAME>_TRUST` is `yes` (`spark mcp trust NAME on|off`),
-    and `no` turns a chain member off. A trust by hand is pinned: `on`
-    lists the tools and writes `MCP_SERVER_<NAME>_PIN`, the program's
-    sha256 and each tool's flag then. A program whose sha256 differs, or
-    a `yes` with no pin (a list from before v1.109), reads as not
-    trusted. The `mcp` row says so, with the remedy: `spark mcp trust
-    NAME on` again. A tool whose flag asks less than the pin's did, or
-    one the pin never saw, takes the typed `yes` (`mcp.weakened`,
-    `Tool.weak`); `spark mcp NAME` marks it. `off` drops the pin. The
-    chain's trust is not pinned: its provenance is the clone's origin.
+    tool's annotations are believed only from an explicitly pinned
+    server. Registration permits starting its program for discovery;
+    it does not approve a tool call. Neither a family name nor a Git
+    origin grants trust. `spark mcp trust NAME on` lists its tools and
+    pins the program bytes, its resolved path and arguments, and each
+    tool's flag. This records the approved launch, not provenance,
+    sandboxing, or the integrity of scripts or dependencies the program
+    loads. A changed executable or launch, or a `yes` with no current
+    pin, leaves the server discoverable but not trusted. This includes
+    older pins that covered the program alone. Review the launch and
+    use `spark mcp trust NAME on` to approve it again; the `mcp` check
+    names this remedy. A tool whose flag asks less than the pin's did,
+    or one the pin never saw, takes the typed `yes` (`mcp.weakened`,
+    `Tool.weak`); `spark mcp NAME` marks it. `off` drops the pin without
+    removing the server.
     The spec's defaults hold: no
     readOnlyHint is false, and no destructiveHint is true. From a
     trusted server a tool that may destroy takes the typed `yes`. From
@@ -2699,11 +2699,17 @@ and may change freely.
     credential (`mcp.CREDENTIAL_WORDS`, or `format: password`) is never
     a word on the line: `spark mcp call` refuses `password=...`, and a
     row's `ask` names the credential spark asks for through getpass.
-    Elicitation is answered at the prompt, and only while a tools/call
-    is in flight. The server's name and its message go on stderr, then
-    each field, a credential through getpass and never echoed. The march
-    stops first. A server that is not trusted never gets a credential
-    asked. A server asks `ELICIT_PER_CALL` (3) questions a call and
+    Form elicitation is answered at the prompt only during a tools/call.
+    MCP 2025-06-18 forbids asking for sensitive information through
+    elicitation. A form with recognized credential or sensitive-data
+    indicators is declined before it is shown, even from a pinned
+    server. This does not change explicit tool arguments, which are
+    checked and asked for before the call. An ordinary, flat form has
+    at most `ELICIT_FIELDS_MAX` (8) fields. Other elicitation modes
+    are declined. Text shown to the person and typed enum choices
+    are checked before the march stops and the form is shown. Responses
+    are validated before they are sent. A server asks
+    `ELICIT_PER_CALL` (3) questions a call and
     `ELICIT_PER_MINUTE` (6) a minute over every spark process
     (`mcp-asked` in the state dir), and the rest are declined. With
     nobody to ask, every one is declined. Every tools/call sent is one
