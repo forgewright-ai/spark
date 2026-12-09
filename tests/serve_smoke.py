@@ -33,7 +33,7 @@ class ShutdownTests(unittest.TestCase):
     """Process ownership and shutdown, with no service manager or model."""
 
     def test_live_args_belong_to_this_engine(self):
-        cfg = SimpleNamespace(port=41723, client=False, token_file="/fixture/key")
+        cfg = SimpleNamespace(port=41723, client=False, local_token_file="/fixture/key")
         lines = {
             410: "/other/llama-server --port 41724 --api-key-file /fixture/key --cache-ram 2048",
             411: "/other/llama-server --port 41723 --api-key-file /other/key --cache-ram 2048",

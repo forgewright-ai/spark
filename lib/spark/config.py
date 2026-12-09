@@ -24,7 +24,7 @@ SITE_KEYS = ("SITE_NAME", "SITE_USER", "SITE_SET_HOSTNAME",
              "SITE_HEADLESS", "SITE_SHARE")
 SPARK_KEYS = ("SPARK_PORT", "SPARK_BASE_URL", "SPARK_PREFER_URL", "SPARK_SERVE_HOST", "SPARK_ENGINE_DIR",
               "SPARK_MODELS_DIR", "SPARK_MODEL", "SPARK_NGL", "SPARK_CTX", "SPARK_FLASH_ATTN", "SPARK_KV",
-              "SPARK_THREADS", "SPARK_EXTRA_ARGS", "SPARK_MEM_NEEDED_GB", "SPARK_API_KEY_FILE",
+              "SPARK_THREADS", "SPARK_EXTRA_ARGS", "SPARK_MEM_NEEDED_GB", "SPARK_API_KEY_FILE", "SPARK_API_KEY_ORIGIN",
               "SPARK_TIMEOUT", "SPARK_MAX_TOKENS", "SPARK_REVEAL", "SPARK_LOOK", "SPARK_HEIGHT",
               "SPARK_VOICE", "SPARK_VOICE_RATE", "SPARK_VOICE_DEVICE", "SPARK_HISTORY", "SPARK_MEMORY", "SPARK_KNOWLEDGE", "SPARK_PERSONA_EXTRA", "SPARK_SERVICE",
               "SPARK_FORGE", "SPARK_FORGE_HOST", "SPARK_FORGE_PORT", "SPARK_FORGE_TOKEN_FILE",
@@ -274,6 +274,24 @@ class Config:
         if os.path.exists(TOKEN_FILE) or not os.access(SHARE_TOKEN, os.R_OK):
             return TOKEN_FILE
         return SHARE_TOKEN
+
+    def engine_key_binding(self):
+        """Read a file and its authorized origin from the SAME source. An
+        environment origin alone must never retarget a key saved on disk."""
+        if os.environ.get("SPARK_API_KEY_FILE"):
+            return self.get("SPARK_API_KEY_FILE"), os.environ.get("SPARK_API_KEY_ORIGIN", "")
+        for source in (self.spark_file, self.site_file):
+            if source.get("SPARK_API_KEY_FILE"):
+                return source["SPARK_API_KEY_FILE"], source.get("SPARK_API_KEY_ORIGIN", "")
+        return self.token_file, ""
+
+    @property
+    def local_token_file(self):
+        """A peer's key and another OS user's shared copy are never ours
+        to mint or configure on the local server. Mirrors bootstrap's token row."""
+        from . import SHARE_TOKEN
+        path, bound = self.engine_key_binding()
+        return TOKEN_FILE if bound or self.client or path == SHARE_TOKEN else path
 
     @property
     def timeout(self):

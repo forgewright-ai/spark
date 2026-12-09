@@ -52,6 +52,10 @@ _spark_complete() {
         COMPREPLY=($(compgen -W "$words" -- "$cur"))
         return 0
     fi
+    if [ "$COMP_CWORD" -eq 4 ] && [ "${COMP_WORDS[1]} ${COMP_WORDS[2]}" = "user login" ]; then
+        COMPREPLY=($(compgen -W "--peer" -- "$cur"))
+        return 0
+    fi
     [ "$COMP_CWORD" -eq 2 ] || return 0
     case ${COMP_WORDS[1]} in
         model)   words="list verify budget rm add auto none status --chat $(_spark_model_names)" ;;

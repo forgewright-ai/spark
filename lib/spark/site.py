@@ -48,8 +48,8 @@ def set_keys(_file=None, _quiet=False, **kv):
         if not _quiet:
             say("ok     %-12s %s=%s" % ("site" if path == SITE_ENV else "spark.env", key, val))
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    with os.fdopen(vault.open_private(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    # Path and credential origin in spark.env must become visible together.
+    vault.write_private(path, ("\n".join(lines) + "\n").encode("utf-8"), durable=True)
 
 
 def apply(rows, stream=False):
@@ -419,7 +419,7 @@ def cmd_client(args):
         else:
             peer = "down" if fh == "down" else "engine " + st
         say("  %s %-12s %s" % (glyph("ok") if "ok" in peer else "!", "peer", peer))
-        me = users.account()[0]
+        me = users.account()[0] if wire.account_token(cfg, cfg.peer_ai_url) else ""
         say("  %s %-12s %s" % (glyph("ok") if me else "!", "account",
                                "this machine is %s" % me if me else "no login -- " + _login_hint(cfg.peer_ai_url)))
         return 0
@@ -431,7 +431,7 @@ def cmd_client(args):
         # brain's order, wire.candidates) until `spark client URL`
         from . import engine
         own = engine.own_pids(cfg)
-        joiner = cfg.token_file == SHARE_TOKEN
+        joiner = cfg.token_file == SHARE_TOKEN and wire.shared_engine(cfg, cfg.peer_ai_url)
         if not joiner and ([p for p in engine.server_pids(cfg.port) if p not in own]
                            or (not own and wire.health(cfg.loopback_url()) in ("ok", "loading"))):
             # a server spark did not start holds the port (one started
@@ -455,6 +455,8 @@ def cmd_client(args):
         # spark.env names was the other server's)
         if cfg.get("SPARK_API_KEY_FILE", "") == SHARE_TOKEN or cfg.spark_file.get("SPARK_API_KEY_FILE"):
             gone["SPARK_API_KEY_FILE"] = ""
+        if cfg.spark_file.get("SPARK_API_KEY_ORIGIN"):
+            gone["SPARK_API_KEY_ORIGIN"] = ""
         prefer = cfg.get("SPARK_PREFER_URL", "")
         if prefer and urlsplit(prefer).hostname == urlsplit(cfg.peer_ai_url or "").hostname:
             gone["SPARK_PREFER_URL"] = ""
@@ -493,7 +495,8 @@ def cmd_client(args):
         say(CLIENT_USAGE.rstrip())
         return 2
     url = args[0].rstrip("/")
-    if not CLIENT_URL.match(url):
+    origin = wire.origin_url(url)
+    if not CLIENT_URL.fullmatch(url) or not origin or urlsplit(url).query or urlsplit(url).fragment:
         say("%s client -- URL is http://host:port or https://host:port (spark serve --login there shows it)" % MARK)
         return 2
     if ca_file is not None or pin is not None:
@@ -519,23 +522,26 @@ def cmd_client(args):
     # spark's own engine as this machine ran it, read before the keys
     # change (a machine that served under a key file of its own)
     ran = engine.own_pids(cfg)
+    if key_file:
+        set_keys(_file=SPARK_ENV, SPARK_API_KEY_FILE=key_file, SPARK_API_KEY_ORIGIN=origin)
+    elif wire.shared_engine(cfg, url) and os.access(SHARE_TOKEN, os.R_OK) and not (
+            cfg.spark_file.get("SPARK_API_KEY_FILE") and wire.same_origin(url, cfg.peer_ai_url)):
+        # a shared engine on this box: use its group-readable token rather
+        # than mint one of our own (which the engine would not accept)
+        set_keys(_file=SPARK_ENV, SPARK_API_KEY_FILE=SHARE_TOKEN, SPARK_API_KEY_ORIGIN="")
+        say("* using this machine's shared model")
+    elif cfg.spark_file.get("SPARK_API_KEY_FILE") and not wire.same_origin(url, cfg.peer_ai_url):
+        set_keys(_file=SPARK_ENV, SPARK_API_KEY_FILE="", SPARK_API_KEY_ORIGIN="")
     set_keys(SITE_PEER_AI_URL=url, SITE_AI_MODEL="none")
     wire.forget_peer()
     wire.drop_cache()
-    if key_file:
-        set_keys(_file=SPARK_ENV, SPARK_API_KEY_FILE=key_file)
-    if not key_file and not cfg.get("SPARK_API_KEY_FILE", "") and os.access(SHARE_TOKEN, os.R_OK):
-        # a shared engine on this box: use its group-readable token rather
-        # than mint one of our own (which the engine would not accept)
-        set_keys(_file=SPARK_ENV, SPARK_API_KEY_FILE=SHARE_TOKEN)
-        say("* using this machine's shared model")
     cfg = config.load()
     its = wire.plain(cfg, probe=True)       # the user's own llama-server answers there
     rc = apply(["configs", "rc", "engine", "model", "services", "token"])
     if rc == 0:
         if its:
             say("* using your engine at %s -- spark never starts or stops it" % url)
-        elif not users.account()[0]:
+        elif not wire.account_token(cfg, url):
             say("* then log in: " + _login_hint(url))
         # a machine that served: each unit would bring its server back at
         # boot -- stop and disable both here, remove their links, and say

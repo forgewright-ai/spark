@@ -76,10 +76,10 @@ def peer_models(cfg):
     user's own llama-server: the login token is not its to see (with no
     record of what the peer is, one probe says)."""
     from . import wire
-    if wire.plain(cfg, probe=True):
+    if wire.peer_kind(cfg) != "spark":
         return None
     try:
-        req = Request(cfg.peer_ai_url.rstrip("/") + "/api/models", headers=wire._headers(cfg, forge=True))
+        req = Request(cfg.peer_ai_url.rstrip("/") + "/api/models", headers=wire.request_headers(cfg, cfg.peer_ai_url, forge=True))
         with urlopen(req, timeout=wire.HEALTH_TIMEOUT) as r:
             d = json.load(r)
         return d if isinstance(d, dict) and isinstance(d.get("models"), list) else None

@@ -48,6 +48,8 @@ _spark() {
               soul memory bar look height off
               on user explain edit ask read drill watch reveal help uninstall
               awaken voice keys mcp steps)
+    elif (( CURRENT == 5 )) && [[ "${words[2]} ${words[3]}" == "user login" ]]; then
+        comp=(--peer)
     elif (( CURRENT == 3 )); then
         case ${words[2]} in
             model)   comp=(list verify budget rm add auto none status --chat ${(f)"$(_spark_model_names)"}) ;;

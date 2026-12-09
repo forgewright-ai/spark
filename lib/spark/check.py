@@ -626,7 +626,7 @@ def row_completion(ctx):
 @row("CAPABILITY")
 def row_serve(ctx):
     from . import SERVE_URL_FILE, engine, lan_ip, wire
-    tok = ctx.cfg.token_file
+    tok = ctx.cfg.local_token_file
     if os.path.exists(tok) and os.stat(tok).st_mode & 0o077:
         return warn("its token is not private", "chmod 600 %s" % ctx.short(tok))
     st = engine.service_state(ctx.cfg)
@@ -774,7 +774,7 @@ def row_peer(ctx):
             # a client of a FORGE keeps its threads under the login the
             # FORGE minted (a client never mints): say whether it holds
             from . import users
-            me = users.account()[0]
+            me = users.account()[0] if wire.account_token(ctx.cfg, ctx.cfg.peer_ai_url) else ""
             if not me:
                 parts.append("no login")
                 worst, remedy = WARN, "spark user add NAME on %s, then spark user login NAME" % host
@@ -803,11 +803,11 @@ def _peer_status(cfg, path):
     login (0 when it does not answer): 200 accepted, 401 rejected."""
     import urllib.error
     import urllib.request
-    from . import users
-    token = users.account()[1]
+    from . import wire
+    token = wire.account_token(cfg, cfg.peer_ai_url)
+    headers = {"Authorization": "Bearer " + token} if token else {}
     try:
-        req = urllib.request.Request(cfg.peer_ai_url.rstrip("/") + path,
-                                     headers={"Authorization": "Bearer " + token})
+        req = urllib.request.Request(cfg.peer_ai_url.rstrip("/") + path, headers=headers)
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status
     except urllib.error.HTTPError as e:
@@ -2547,7 +2547,8 @@ def make_fixture(root, good, stub_url="", real_spark=False):
         vault.write_sealed(os.path.join(udir, "ledger"), fdk, "ledger", "fixture",
                            json.dumps({"kind": "edit", "name": "a.md", "ts": "2000-01-01 00:00:00",
                                        "note": "a declined note"}).encode() + b"\n")
-        vault.write_private(os.path.join(state, "account"), b"name=fixture\ntoken=fixture-token\n")
+        vault.write_private(os.path.join(state, "account"),
+                            ("name=fixture\ntoken=fixture-token\norigin=%s\n" % stub_url).encode())
         import base64 as _b64
         vault.write_private(os.path.join(state, "account-key"), _b64.b64encode(fdk) + b"\n")
     else:

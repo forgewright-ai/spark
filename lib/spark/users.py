@@ -44,6 +44,7 @@ USAGE = """%s user -- the users of this machine
   spark user remove NAME      delete a user and all they kept (asks;
                               SPARK_YES=1 for a script)
   spark user login [NAME]     log in with a token
+       NAME --peer            bind an existing login to the selected peer
   spark user logout           log out (your data stays)
   spark user token --new      a new token; other logins end
   spark user claim            move older chats into your account
@@ -186,9 +187,9 @@ def rotate(name, token):
 
 
 # ------------------------------------------------------------ the login
-def account():
-    """(name, token) of this machine's login, or ('', '')."""
-    name = token = ""
+def login_record():
+    """Read the identity and its bound Forge together; old records lack an origin."""
+    name = token = origin = ""
     try:
         with open(ACCOUNT_FILE, encoding="utf-8") as f:
             for line in f:
@@ -197,9 +198,16 @@ def account():
                     name = v
                 elif k == "token":
                     token = v
+                elif k == "origin":
+                    origin = v
     except OSError:
         pass
-    return (name, token) if name and token else ("", "")
+    return (name, token, origin) if name and token else ("", "", "")
+
+
+def account():
+    """(name, token) for the local store, independent of outgoing trust."""
+    return login_record()[:2]
 
 
 def cache_key(name, token, dk):
@@ -250,18 +258,22 @@ def local_key(identity):
     return dk
 
 
-def write_login(name, token, dk=None):
-    """This machine's login, and its cached data key when `dk` is given.
-    Each file is replaced atomically. The cache binds its key to this
-    name and token, so interleaved writers or a crash leave a matching
-    cache or a miss. Readers recover a miss with the captured token."""
-    state_dir()
+def drop_cached_key():
     try:
         os.remove(ACCOUNT_KEY_FILE)
     except FileNotFoundError:
         pass
     vault.sync_dir(os.path.dirname(ACCOUNT_KEY_FILE))
-    vault.write_private(ACCOUNT_FILE, ("name=%s\ntoken=%s\n" % (name, token)).encode(), durable=True)
+
+
+def write_login(name, token, dk=None, origin="local"):
+    """This machine's login, and its cached data key when `dk` is given.
+    Each file is replaced atomically. The cache binds its key to this
+    name and token, so interleaved writers or a crash leave a matching
+    cache or a miss. Readers recover a miss with the captured token."""
+    state_dir()
+    drop_cached_key()
+    vault.write_private(ACCOUNT_FILE, ("name=%s\ntoken=%s\norigin=%s\n" % (name, token, origin)).encode(), durable=True)
     if dk is not None:
         cache_key(name, token, dk)
 
@@ -526,16 +538,21 @@ def _box_user(url, token):
     return me.get("user", "") if isinstance(me, dict) else ""
 
 
-def _relock(name, token):
+def _accepted(peer, name, token):
+    """Identify the Forge before offering a typed token to its account route."""
+    from . import wire
+    if isinstance(wire.forge_health(peer), dict) and _box_user(peer, token) == name:
+        return True
+    say("! %s did not accept that token as %s -- nothing changed" % (peer, name))
+    return False
+
+
+def _relock(peer, name, token):
     """A client whose box was reinstalled: the box minted NAME a new
     token, and this machine's sealed store is still locked by the old
     one. The current login opens it, so the data key is wrapped under
     the new token and the threads stay. A client only: on the machine
     that serves, a token is minted there, never pasted in."""
-    from . import config
-    cfg = config.load()
-    if not cfg.client or cfg.forge == "on":         # a page server here mints its own
-        return False
     cur, old = account()
     if cur != name:
         return False
@@ -543,9 +560,7 @@ def _relock(name, token):
         dk = unlock(name, old)                       # the cipher proves the key; a cached one could be stale
     except vault.SealError:
         return False
-    if _box_user(cfg.peer_ai_url, token) != name:
-        say("! %s did not accept that token as %s -- nothing changed"
-            % (cfg.peer_ai_url, name))
+    if not _accepted(peer, name, token):
         return False
     rewrap(name, dk, token)
     say("ok     store        %s's sealed threads now open with the new token" % name)
@@ -553,30 +568,54 @@ def _relock(name, token):
 
 
 def cmd_login(args):
-    name = args[0] if args else ""
+    explicit = "--peer" in args
+    names = [a for a in args if a != "--peer"]
+    if len(names) > 1 or (explicit and (not names or args.count("--peer") != 1)):
+        say("spark user -- spark user login NAME [--peer]")
+        return 2
+    name = names[0] if names else ""
     if name and not valid_name(name):
         say("spark user -- a name is a-z, 0-9 and -, starting with a letter, at most 32 characters")
         return 2
+    from . import config, wire
+    cfg = config.load()
+    # Capture the destination before asking. Do not read it again after
+    # the person has chosen which token to supply for that destination.
+    peer = cfg.peer_ai_url.rstrip("/") if cfg.client else ""
+    origin_url = wire.origin_url(peer)
+    if (cfg.client and (not origin_url or "?" in peer or "#" in peer)) or (explicit and not peer):
+        say("spark user -- set a valid peer with spark client URL first")
+        return 2
+    if peer:
+        say("peer     %s" % origin_url)
     token = _ask_token()
     if not token:
         say("spark user -- no token given")
         return 2
     local = list_users()
     if not local:
-        # a client machine: the sealed store lives on the box; the FORGE
-        # verifies the token on first use
+        # With no local store, a named, verified login belongs to this peer.
         if not name:
             say("spark user -- say who you are: spark user login NAME")
             return 2
-        write_login(name, token)
+        if peer and not _accepted(peer, name, token):
+            return 1
+        write_login(name, token, origin=origin_url or "local")
         say("ok     account      this machine is %s" % name)
         return 0
     found = find_by_token(token)
     if name and found and name != found:
         say("! that token belongs to %s, not %s" % (found, name))
         return 1
-    if not found and name and exists(name) and _relock(name, token):
-        found = name
+    owner, saved, origin = login_record()
+    if (found, token) != (owner, saved):
+        origin = ""
+    if found and explicit:
+        if not _accepted(peer, found, token):
+            return 1
+        origin = origin_url
+    elif not found and peer and name and exists(name) and _relock(peer, name, token):
+        found, origin = name, origin_url
     name = name or found
     if not name or not exists(name):
         say("! no user here has that token -- this machine is %s's (spark user remove %s frees it)"
@@ -587,7 +626,9 @@ def cmd_login(args):
     except vault.SealError:
         say("! the token does not open %s's data" % name)
         return 1
-    write_login(name, token, dk)
+    write_login(name, token, dk, origin=origin or "local")
+    if peer and not wire.same_origin(origin, peer):
+        say("* local login only; spark user login %s --peer selects %s" % (name, origin_url))
     say("ok     account      this machine is %s" % name)
     return 0
 

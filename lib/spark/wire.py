@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import BRAIN_CACHE, EMBER_TOKEN_FILE, IS_MAC, SERVE_URL_FILE, SHARE_TOKEN, STATE_DIR, debug, forge_url, run, state_dir
+from . import BRAIN_CACHE, EMBER_TOKEN_FILE, IS_MAC, SERVE_URL_FILE, SHARE_TOKEN, SHARE_URL, STATE_DIR, TOKEN_FILE, debug, forge_url, run, state_dir
 from . import vault
 from . import text as textmod
 from . import tls
@@ -80,43 +80,96 @@ urllib.request.install_opener(urllib.request.build_opener(_OriginRedirect(), tls
 
 
 # ------------------------------------------------------------------ token
-def api_key(cfg):
-    """SPARK_API_KEY from the environment (tests, one-offs), else the 0600
-    token file. Empty when there is none."""
-    key = os.environ.get("SPARK_API_KEY", "")
-    if key:
-        return key
+def origin_url(url):
+    """A canonical, non-secret binding: never persist a URL path or query."""
     try:
-        with open(cfg.token_file, encoding="utf-8") as f:
+        scheme, host, port = _origin(url)
+    except ValueError:
+        return ""
+    return "%s://%s:%d" % (scheme, "[" + host + "]" if ":" in host else host, port)
+
+
+def same_origin(url, bound):
+    """Only the configured HTTP origin; never resolve DNS or infer a LAN."""
+    try:
+        return _origin(url) == _origin(bound)
+    except ValueError:
+        return False
+
+
+def _read_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
             return f.read().strip()
     except OSError:
         return ""
 
 
-def forge_token(cfg):
-    """The token a FORGE client sends: SPARK_FORGE_TOKEN from the
-    environment, else this machine's own login (spark user login -- the
-    personal token, so threads land in your store over there), else the
-    0600 forge-token file (admin, on the box itself). Empty when there
-    is none."""
-    key = os.environ.get("SPARK_FORGE_TOKEN", "")
-    if key:
-        return key
+def shared_engine(cfg, url):
+    """The engine published by an owner on this box, not an arbitrary peer."""
+    return same_origin(url, _read_file(SHARE_URL) or cfg.loopback_url())
+
+
+def _local_forge(cfg, url):
+    return (same_origin(url, forge_url())
+            or same_origin(url, "%s://127.0.0.1:%d" % (cfg.forge_scheme, cfg.forge_port)))
+
+
+def _env_target():
+    # An environment bearer and destination can be supplied together for a
+    # one-off. A saved or newly selected peer alone never claims that key.
+    return (os.environ.get("SPARK_BASE_URL") or os.environ.get("SPARK_PREFER_URL")
+            or os.environ.get("SITE_PEER_AI_URL") or "")
+
+
+def api_key(cfg, url):
+    """Select a raw-engine key by origin. The fallback is the LOCAL engine's
+    file, never a configured peer's key. Changing the candidate is not trust."""
+    local = same_origin(url, serve_url()) or same_origin(url, cfg.loopback_url())
+    target = _env_target()
+    value = os.environ.get("SPARK_API_KEY")
+    if value and (same_origin(url, target) if target else local):
+        return value
+    path, bound = cfg.engine_key_binding()
+    if path == SHARE_TOKEN:
+        return _read_file(path) if shared_engine(cfg, url) else ""
+    if bound and path != TOKEN_FILE and same_origin(url, bound) and (cfg.client or not local):
+        return _read_file(path)
+    return _read_file(cfg.local_token_file) if local else ""
+
+
+def account_token(cfg, url):
+    """Only the matching personal login (never the administrator's token).
+    Legacy logins retain local use, but remote use needs an explicit login."""
     from . import users
-    tok = users.account()[1]
-    if tok:
-        return tok
-    try:
-        with open(cfg.forge_token_file, encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError:
+    name, token, origin = users.login_record()
+    if not token:
         return ""
+    if not origin:
+        # Never guess where an old peer login came from. A machine serving
+        # its own Forge can verify its own legacy login without using HTTP.
+        if cfg.peer_ai_url or not _local_forge(cfg, url) or users.verifier(name) != vault.token_hash(token):
+            return ""
+        return token
+    if origin == "local":
+        return token if _local_forge(cfg, url) else ""
+    return token if same_origin(url, origin) else ""
+
+
+def forge_token(cfg, url):
+    """A peer needs its own login or explicit override. The local admin file
+    is only for this machine's Forge, never for a discovered Forge."""
+    target = _env_target()
+    value = os.environ.get("SPARK_FORGE_TOKEN")
+    if value and (same_origin(url, target) if target else _local_forge(cfg, url)):
+        return value
+    return account_token(cfg, url) or (_read_file(cfg.forge_token_file) if _local_forge(cfg, url) else "")
 
 
 def ensure_token(cfg):
     """Create the api-token file if missing (O_EXCL, 0600); repair its mode
     if loose. Returns the token. Never prints it."""
-    return ensure_token_file(cfg.token_file)
+    return ensure_token_file(cfg.local_token_file)
 
 
 def ensure_token_file(path):
@@ -141,22 +194,19 @@ def ensure_token_file(path):
     return tok
 
 
-def _headers(cfg, extra=None, forge=False):
-    """The request headers: the api-token for a llama-server, the
-    forge-token for a FORGE."""
+def request_headers(cfg, url, forge=False):
+    """Pick a credential using both the request's origin and server kind."""
     h = {"Content-Type": "application/json"}
-    key = forge_token(cfg) if forge else api_key(cfg)
+    key = forge_token(cfg, url) if forge else api_key(cfg, url)
     if key:
         h["Authorization"] = "Bearer " + key
-    if extra:
-        h.update(extra)
     return h
 
 
 def _auth_hint(cfg, url, forge):
     if forge:
         return "token refused by %s -- spark user login NAME" % url
-    if plain(cfg):
+    if plain(cfg) or (cfg.client and same_origin(url, cfg.peer_ai_url)):
         return "the engine refused the key -- spark client URL --key-file FILE"
     return "token refused by %s -- copy %s from the machine that serves" % (url, cfg.token_file)
 
@@ -180,25 +230,16 @@ def health(url, timeout=HEALTH_TIMEOUT):
 def forge_health(url, timeout=HEALTH_TIMEOUT, cfg=None):
     """GET /api/health: the FORGE's answer (a dict with "forge": true), or
     "down" when nothing listens there, or None for anything that is not a
-    FORGE (a llama-server says 404, or 503 while loading). With cfg the
-    api-token rides along: a llama-server under --api-key answers 401 to
-    any unknown path BEFORE routing and logs "unauthorized" for it, so a
-    keyless probe of a plain server was a warning in its journal every
-    time an upstream was resolved; a FORGE ignores the header here."""
-    headers = _headers(cfg) if cfg is not None else {}
+    FORGE (a llama-server says 404, 401 or 503). This discovery route is
+    public. A response may identify a server kind, never authorize a key."""
     try:
-        with urllib.request.urlopen(urllib.request.Request(url + "/api/health", headers=headers), timeout=timeout) as r:
+        with urllib.request.urlopen(urllib.request.Request(url + "/api/health"), timeout=timeout) as r:
             d = json.load(r)
         return _plain_tree(d) if isinstance(d, dict) and d.get("forge") is True else None
     except urllib.error.HTTPError:
         return None
     except (urllib.error.URLError, OSError, ValueError):
         return "down"
-
-
-def request_headers(cfg):
-    """The headers a plain llama-server request takes (the api-token)."""
-    return _headers(cfg)
 
 
 # ------------------------------------------------------------------ gates
@@ -270,7 +311,7 @@ def models(cfg, url, timeout=HEALTH_TIMEOUT, forge=False):
     FORGE (forge=True: the forge-token goes on) proxies its upstream's.
     BrainError(auth) when the token is refused; [] when nothing answers."""
     try:
-        req = urllib.request.Request(url + "/v1/models", headers=_headers(cfg, forge=forge))
+        req = urllib.request.Request(url + "/v1/models", headers=request_headers(cfg, url, forge=forge))
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = _plain_tree(json.load(r))
         out = []
@@ -416,7 +457,7 @@ def props_ctx(cfg, url, timeout=HEALTH_TIMEOUT):
     """n_ctx of a llama-server (GET /props, default_generation_settings),
     0 when it does not say."""
     try:
-        with urllib.request.urlopen(urllib.request.Request(url + "/props", headers=_headers(cfg)), timeout=timeout) as r:
+        with urllib.request.urlopen(urllib.request.Request(url + "/props", headers=request_headers(cfg, url)), timeout=timeout) as r:
             n = json.load(r)["default_generation_settings"]["n_ctx"]
         return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
     except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
@@ -428,7 +469,7 @@ def props_slots(cfg, url, timeout=HEALTH_TIMEOUT):
     and default_generation_settings.n_ctx; (0, 0) when it does not say.
     With a unified cache the slots share one pool of that size (#157)."""
     try:
-        with urllib.request.urlopen(urllib.request.Request(url + "/props", headers=_headers(cfg)), timeout=timeout) as r:
+        with urllib.request.urlopen(urllib.request.Request(url + "/props", headers=request_headers(cfg, url)), timeout=timeout) as r:
             d = json.load(r)
         slots, n = d.get("total_slots"), d["default_generation_settings"]["n_ctx"]
         ok = all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in (slots, n))
@@ -495,7 +536,7 @@ def plain(cfg, probe=False):
     """True on a client of the user's own llama-server: the peer is a
     plain engine, and it is not this machine's shared engine (that one
     is a spark machine's, joined with its group token)."""
-    if not cfg.client or cfg.token_file == SHARE_TOKEN:
+    if not cfg.client or (cfg.token_file == SHARE_TOKEN and shared_engine(cfg, cfg.peer_ai_url)):
         return False
     return peer_kind(cfg, probe) == "engine"
 
@@ -648,7 +689,7 @@ def _send(cfg, url, data, timeout, forge=False, sent=None):
     `sent`, when given, is called with _sent(url, data) once the server
     answered -- with a reply or with an HTTP refusal: the request left
     this machine either way. A server nothing reached is not a send."""
-    req = urllib.request.Request(url + "/v1/chat/completions", data=data, headers=_headers(cfg, forge=forge))
+    req = urllib.request.Request(url + "/v1/chat/completions", data=data, headers=request_headers(cfg, url, forge=forge))
     try:
         r = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:

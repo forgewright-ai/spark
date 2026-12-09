@@ -44,6 +44,9 @@ esac
 # ------------------------------------------------------------ pinned bits
 # Everything not packaged is pinned by version and sha256. An empty sha
 # means "not pinned yet": the block skips with a notice, never guesses.
+# Preserve credential source precedence for the decisions facts reads.
+key_file_env=${SPARK_API_KEY_FILE:-}
+key_origin_env=${SPARK_API_KEY_ORIGIN:-}
 site_load
 # Every decision is python's: lib/spark/facts.py answers from the same
 # code the verbs use (distro, the build, WSL, memory, the engine home
@@ -52,7 +55,8 @@ site_load
 # package installs, downloads, file placement. python3 >= 3.9 is a
 # prerequisite of the public path (get refuses without it; spark setup
 # is python itself), so asking python is not a new requirement.
-facts=$(SPARK_OS=$OS SPARK_ARCH=$ARCH python3 "$REPO/lib/spark/facts.py") || {
+facts=$(SPARK_API_KEY_FILE="$key_file_env" SPARK_API_KEY_ORIGIN="$key_origin_env" \
+    SPARK_OS=$OS SPARK_ARCH=$ARCH python3 "$REPO/lib/spark/facts.py") || {
     echo "! spark needs python3 3.9 or newer" >&2; exit 1; }
 eval "$facts"
 ENGINE_DIR="$SPARK_DATA_DIR/engine/$ENGINE_PIN_NAME"
@@ -474,7 +478,7 @@ done
 
 # =============================================================== 5. token
 section token
-tok=${SPARK_API_KEY_FILE:-$SPARK_STATE_DIR/api-token}
+tok=$LOCAL_TOKEN_FILE
 if [ -s "$tok" ]; then
     ok token "$tok"
 elif [ "$client" = 1 ]; then

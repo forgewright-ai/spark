@@ -369,7 +369,7 @@ def server_cmd(cfg, host):
     if files["ember"]:
         d, ini = write_router(cfg)
         return ([engine_bin(cfg), "--models-dir", d, "--models-preset", ini, "--models-max", "2"] + common
-                + ["--api-key-file", cfg.token_file, "--no-webui", "--no-slots"] + cfg.extra_args)
+                + ["--api-key-file", cfg.local_token_file, "--no-webui", "--no-slots"] + cfg.extra_args)
     write_router(cfg)                      # keeps the dir honest: drops a stale ember link
     m = files["spark"]
     # one model in both roles answers the prompt line: no thinking, as the
@@ -378,7 +378,7 @@ def server_cmd(cfg, host):
     # switch off; SPARK_EXTRA_ARGS comes last and may say otherwise
     return ([engine_bin(cfg), "-m", m, "--alias", "spark," + model_stem(m)] + common
             + ["-c", cfg.ctx, "--reasoning", "off", "--reasoning-budget", "0",
-               "--api-key-file", cfg.token_file, "--no-webui", "--no-slots"]
+               "--api-key-file", cfg.local_token_file, "--no-webui", "--no-slots"]
             + tuning_args(cfg) + cfg.extra_args)
 
 
@@ -433,7 +433,7 @@ def warm(cfg, url):
             continue
         body = json.dumps({"model": role, "messages": [{"role": "user", "content": "hi"}],
                            "max_tokens": 1, "stream": False}).encode()
-        req = urllib.request.Request(url + "/v1/chat/completions", data=body, headers=wire.request_headers(cfg))
+        req = urllib.request.Request(url + "/v1/chat/completions", data=body, headers=wire.request_headers(cfg, url))
         t0 = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=WARM_TIMEOUT) as r:
@@ -733,7 +733,7 @@ def own_pids(cfg):
     spark never signals it."""
     rc, out = run(["ps", "-axww", "-o", "pid=,command="])
     mine = pidfile_pid()
-    files = {TOKEN_FILE} if cfg.client else {TOKEN_FILE, cfg.token_file}
+    files = {TOKEN_FILE} if cfg.client else {TOKEN_FILE, cfg.local_token_file}
     marks = [" --api-key-file %s " % f for f in files if f]
     lines = {}
     for line in out.splitlines():

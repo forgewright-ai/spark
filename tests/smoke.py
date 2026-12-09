@@ -168,6 +168,8 @@ class Stub(BaseHTTPRequestHandler):
             if STATE.get("models_data"):
                 data = STATE["models_data"]      # a router's own listing, set by a test
             return self._send(200, {"data": data[:1] if STATE.get("single_model") else data})
+        if self.path == "/api/health" and STATE.get("login_forge"):
+            return self._send(200, {"forge": True})
         if self.path == "/api/me":
             # a reinstalled box's page server: one user, one token
             if self.headers.get("Authorization") != "Bearer the-new-boxs-token":
@@ -2494,6 +2496,173 @@ def line_folder_cases(t, spark, home):
         shutil.rmtree(hd, ignore_errors=True)
 
 
+def credential_cases(t):
+    """Drive selection and requests through the production resolver. Replace
+    only transport and local file locations; no external server or key."""
+    import contextlib
+    import io
+    import urllib.error
+    from unittest.mock import patch
+    from spark import check, config, forge, model, users, wire
+
+    peer, other = "https://engine.example.invalid", "https://other.example.invalid"
+    local, page = "http://127.0.0.1:8080", "http://127.0.0.1:8081"
+    seen, kinds = [], {}
+    def receive(req, timeout):
+        url = req.full_url
+        path = req.selector
+        base = url[:-len(path)].replace(".invalid:443", ".invalid")
+        seen.append((base, path, req.get_header("Authorization")))
+        kind = kinds.get(base)
+        if not kind:
+            raise urllib.error.URLError("fixture unavailable")
+        if path == "/api/health" and kind != "forge":
+            raise urllib.error.HTTPError(url, 404, "", {}, None)
+        d = {"/api/me": {"user": "reader"}, "/api/health": {"forge": True}, "/v1/models": {"data": [{"id": "fixture"}]},
+             "/props": {}, "/api/models": {"models": []}}.get(path, {})
+        r = io.BytesIO(json.dumps(d).encode())
+        r.status = 200
+        return r
+
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SPARK_", "SITE_"))}
+        stack.enter_context(patch.dict(os.environ, env, clear=True))
+        def path(name):
+            return os.path.join(tmp, name)
+        for mod, key, basename in ((wire, "TOKEN_FILE", "local"), (config, "TOKEN_FILE", "local"),
+                                   (wire, "SHARE_TOKEN", "shared"), (wire, "SHARE_URL", "shared-url"),
+                                   (wire, "BRAIN_CACHE", "cache"), (wire, "PEER_FILE", "peer"),
+                                   (users, "ACCOUNT_FILE", "login"), (users, "ACCOUNT_KEY_FILE", "key")):
+            stack.enter_context(patch.object(mod, key, path(basename)))
+        stack.enter_context(patch.object(wire, "serve_url", return_value=local))
+        stack.enter_context(patch.object(wire, "forge_url", return_value=page))
+        stack.enter_context(patch("urllib.request.urlopen", side_effect=receive))
+        stack.enter_context(patch.object(model, "urlopen", side_effect=receive))
+        def write(name, value):
+            with open(path(name), "w", encoding="utf-8") as f:
+                f.write(value)
+        for name in ("local", "admin", "remote", "shared"):
+            write(name, "fixture-" + name)
+        cfg = config.load()
+        cfg.spark_file = cfg._file
+        cfg._file.update(SPARK_API_KEY_FILE=path("remote"), SPARK_API_KEY_ORIGIN=peer, SITE_AI_MODEL="none",
+                         SITE_PEER_AI_URL=peer, SPARK_FORGE_TOKEN_FILE=path("admin"))
+        stack.enter_context(patch.object(config, "load", return_value=cfg))
+        def ask():
+            brain = wire.resolve_brain(cfg, fresh=True)
+            wire._post(cfg, brain.url, {}, 2, forge=brain.forge).close()
+            return seen[-1]
+        kinds[peer] = "engine"
+        t.ok(ask() == (peer, "/v1/chat/completions", "Bearer fixture-remote")
+             and all(not token for _, path_, token in seen if path_ in ("/api/health", "/health")),
+             "credentials: public discovery; the selected raw engine alone receives its bound key")
+        kinds.clear()
+        kinds[local] = "engine"
+        t.ok(ask() == (local, "/v1/chat/completions", "Bearer fixture-local"),
+             "credentials: preference unavailable, fallback uses the local engine key")
+        kinds[peer] = "forge"
+        t.ok(ask() == (peer, "/v1/chat/completions", None),
+             "credentials: a Forge answer cannot claim the raw engine key or local admin file")
+        kinds.pop(peer)
+        kinds[page] = "forge"
+        t.ok(ask() == (page, "/v1/chat/completions", "Bearer fixture-admin"),
+             "credentials: local Forge can still use its own administrator")
+        kinds[peer] = "forge"
+        write("login", "name=reader\ntoken=fixture-personal\n")
+        t.ok(ask()[-1] is None and users.account()[0] == "reader",
+             "credentials: legacy unbound login stays available to the store, not the remote Forge")
+        with patch.object(users, "_ask_token", return_value="fixture-personal"), patch.object(users, "list_users", return_value=[]):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = users.cmd_login(["reader"])
+        t.ok(rc == 0 and ask()[-1] == "Bearer fixture-personal", "credentials: explicit peer login enables that Forge")
+        cfg._file["SITE_PEER_AI_URL"] = other
+        kinds[other] = "forge"
+        seen.clear()
+        ok = ask()[-1] is None
+        check._peer_status(cfg, "/api/me")
+        forge.peer_head(cfg)
+        model.peer_models(cfg)
+        t.ok(ok and seen[-1][:2] == (other, "/api/models") and all(v is None for _, _, v in seen),
+             "credentials: switching Forge leaves login, model list, peer status and threads uncredentialed")
+        kinds[other] = "engine"
+        t.ok(ask()[-1] is None, "credentials: switching raw peers never transfers the saved key")
+        del cfg._file["SPARK_API_KEY_ORIGIN"]
+        cfg._file["SITE_PEER_AI_URL"] = peer
+        kinds[peer] = "engine"
+        t.ok(ask()[-1] is None, "credentials: old remote key files require rebinding")
+        cfg.site_file["SPARK_API_KEY_ORIGIN"] = peer
+        with patch.dict(os.environ, SPARK_API_KEY_ORIGIN=peer):
+            t.ok(ask()[-1] is None, "credentials: origins from other config levels cannot claim a file")
+        os.environ.update(SPARK_BASE_URL=other, SPARK_API_KEY="fixture-env")
+        t.ok(ask()[-1] == "Bearer fixture-env" and not wire.api_key(cfg, peer),
+             "credentials: explicit environment URL and key work together, not on a fallback")
+        cfg._file["SPARK_API_KEY_FILE"] = path("shared")
+        del os.environ["SPARK_API_KEY"], os.environ["SPARK_BASE_URL"]
+        write("shared-url", local)
+        t.ok(wire.api_key(cfg, local) == "fixture-shared" and not wire.api_key(cfg, other)
+             and not wire.api_key(cfg, "http://127.0.0.1:8082"),
+             "credentials: the shared engine key is not valid for other hosts or ports")
+        # A locally verified identity never becomes a network credential
+        # just because the chosen client changes. Exercise real login and
+        # rewrap using synthetic account material under the temporary home.
+        stack.enter_context(patch.object(users, "USERS_DIR", path("users")))
+        cfg._file.update(SITE_PEER_AI_URL=peer, SPARK_FORGE="on")
+        kinds[peer] = kinds[other] = "forge"
+        dk = vault.new_key()
+        users.make_dirs("reader")
+        users.write_key("reader", dk, "fixture-login")
+        users.write_login("reader", "fixture-login", dk)
+        def login(value, args, switch=False):
+            cfg._file["SITE_PEER_AI_URL"] = peer
+            seen.clear()
+            with contextlib.redirect_stdout(io.StringIO()) as shown:
+                def input_token():
+                    if peer not in shown.getvalue():
+                        raise AssertionError("destination not shown before token entry")
+                    if switch:
+                        cfg._file["SITE_PEER_AI_URL"] = other
+                    return value
+                with patch.object(users, "_ask_token", side_effect=input_token):
+                    return users.cmd_login(args)
+        t.ok(login("fixture-login", ["reader"]) == 0 and not seen and users.login_record()[-1] == "local",
+             "credentials: local unlock on a client neither sends nor rebinds its token")
+        with patch.object(users, "_box_user", return_value="another-user"):
+            rc = login("fixture-login", ["reader", "--peer"])
+        t.ok(rc == 1 and users.login_record()[-1] == "local",
+             "credentials: explicit binding refused for a different peer identity; old login unchanged")
+        rc = login("fixture-login", ["reader", "--peer"], switch=True)
+        t.ok(rc == 0 and seen == [(peer, "/api/health", None), (peer, "/api/me", "Bearer fixture-login")]
+             and wire.same_origin(users.login_record()[-1], peer),
+             "credentials: explicit peer login verifies and binds only the origin shown at token entry")
+        rc = login("fixture-renewed", ["reader"], switch=True)
+        t.ok(rc == 0 and seen == [(peer, "/api/health", None), (peer, "/api/me", "Bearer fixture-renewed")]
+             and users.login_record() == ("reader", "fixture-renewed", wire.origin_url(peer)),
+             "credentials: a relock uses the same captured peer for verification and storage")
+        # A remote binding can coexist with a local fallback on machines
+        # that still serve. Inspect production argv; do not start an engine.
+        from spark import engine
+        cfg._file.update(SITE_AI_MODEL="auto", SPARK_API_KEY_FILE=path("remote"), SPARK_API_KEY_ORIGIN=peer)
+        with patch.object(engine, "write_router", return_value=("router", "presets")), \
+                patch.object(engine, "host_cache_budget", return_value="0"), \
+                patch.object(engine, "roles", return_value={"spark": "fixture.gguf", "ember": "small.gguf"}):
+            argv = engine.server_cmd(cfg, "127.0.0.1")
+        rc = wire.ensure_token(cfg)
+        t.ok(rc == "fixture-local" and wire.api_key(cfg, local) == rc and wire.api_key(cfg, peer) == "fixture-remote"
+             and argv[argv.index("--api-key-file") + 1] == path("local") and path("remote") not in argv,
+             "credentials: local provisioning, launch argv and fallback agree; the remote key stays remote")
+        wire.forget_peer()
+
+
+def wire_fixture(url, home, timeout=5):
+    """A fixture has an explicit local engine, just like the real config."""
+    from spark import config
+    cfg = config.load()
+    cfg.spark_file = cfg._file
+    cfg._file.update(SPARK_PORT=url.rsplit(":", 1)[1], SPARK_TIMEOUT=str(timeout),
+                     SPARK_API_KEY_FILE=os.path.join(home, "no-token"))
+    return cfg
+
+
 def redirect_cases(t):
     """v1.90.1 (#29): a bearer follows a redirect only on the origin it
     was sent to. The handler sits on the opener every urlopen uses, and
@@ -2501,7 +2670,6 @@ def redirect_cases(t):
     synthetic token; nothing real."""
     import urllib.error
     import urllib.request
-    from types import SimpleNamespace
     from spark import wire
 
     handler = wire._OriginRedirect()
@@ -2573,7 +2741,7 @@ def redirect_cases(t):
     base = "http://127.0.0.1:%d" % source.server_port
     other = "http://127.0.0.1:%d" % dest.server_port
     token = "synthetic-redirect-token"
-    cfg = SimpleNamespace(token_file=os.path.join(_ISOLATED, "no-such-token"))
+    cfg = wire_fixture(base, _ISOLATED)
     saved = os.environ.get("SPARK_API_KEY")
     os.environ["SPARK_API_KEY"] = token
 
@@ -2664,7 +2832,6 @@ def json_ask_wire_cases(t, home):
     arrives; an engine's refusal is one plain line; SPARK_RECORD keeps
     each reply read, and nothing of the request."""
     from spark import wire as _wire
-    import types as _types
     seen = []
 
     class Slow(BaseHTTPRequestHandler):
@@ -2721,7 +2888,7 @@ def json_ask_wire_cases(t, home):
     srv = HTTPServer(("127.0.0.1", 0), Slow)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     slow = "http://127.0.0.1:%d" % srv.server_address[1]
-    cfg = _types.SimpleNamespace(token_file=os.path.join(home, "no-token"), timeout=1.0)
+    cfg = wire_fixture(slow, home, timeout=1.0)
     msgs = lambda u: [{"role": "system", "content": "x"}, {"role": "user", "content": u}]
     rec = os.path.join(home, "record.jsonl")
     saved = os.environ.get("SPARK_RECORD")
@@ -2853,8 +3020,7 @@ def engine_wire_cases(t, spark, home, url):
         saved = os.environ.get("SPARK_API_KEY")
         os.environ["SPARK_API_KEY"] = TOKEN
         try:
-            import types as _types
-            cfg = _types.SimpleNamespace(token_file=os.path.join(home, "no-token"), timeout=5)
+            cfg = wire_fixture(url, home)
             _wire.chat_json(cfg, url, [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}],
                             TOY_SCHEMA)
             said = "no error"
@@ -2878,8 +3044,7 @@ def engine_wire_cases(t, spark, home, url):
     saved = os.environ.get("SPARK_API_KEY")
     os.environ["SPARK_API_KEY"] = TOKEN
     try:
-        import types as _types
-        cfg = _types.SimpleNamespace(token_file=os.path.join(home, "no-token"), timeout=5)
+        cfg = wire_fixture(url, home)
         _wire.chat_json(cfg, url, [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}],
                         TOY_SCHEMA, max_tokens=600)
         said = "no error"
@@ -3090,8 +3255,7 @@ def empty_answer_cases(t, spark, home, url, env):
 
     # wire.chat_stream itself: the marks on the error, the extra fields,
     # every request reported -- and no schema, no stop
-    import types as _types
-    cfg = _types.SimpleNamespace(token_file=os.path.join(home, "no-token"), timeout=5)
+    cfg = wire_fixture(url, home)
     msgs = [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}]
     saved = os.environ.get("SPARK_API_KEY")
     os.environ["SPARK_API_KEY"] = TOKEN
@@ -3618,12 +3782,23 @@ def own_engine_cases(t):
         rc3, out3, err3 = spark("chat", "count")
         hits = seen(klog)
         t.ok(re.search(r"engine +ok, my-own-7b-q4", out) and "your engine 127.0.0.1:%d ok" % kport in out2
-             and rc3 == 0 and "kept." in out3 and sum("GET /api/health Bearer their-engine-key" == h for h in hits) >= 2
-             and all(h.endswith("Bearer their-engine-key") for h in hits if " /health " not in h),
-             "own engine: with the key file every request but the open /health carries the key, the two bare probes too",
+             and rc3 == 0 and "kept." in out3 and sum(h == "GET /api/health -" for h in hits) >= 2
+             and all(h.endswith("Bearer their-engine-key") for h in hits if h.split()[1] not in ("/health", "/api/health")),
+             "own engine: with the bound key file engine calls carry the key, neither public health probe does",
              out + out2 + out3 + err3 + "\n".join(h for h in hits if "Bearer" not in h)[:300])
         rc, out, _ = spark(exe=os.path.join(tmp, "ctx.py"))
         t.ok(out.split()[0] == "4096", "own engine: /props is read with the key", out)
+
+        # Switching away without --key-file drops the old binding BEFORE
+        # discovery and never carries the old key into the next server.
+        open(log, "w").close()
+        rc, out, err = spark("client", url)
+        rc2, out2, err2 = spark("client")
+        t.ok(rc == rc2 == 0 and "SPARK_API_KEY_FILE=\n" in open(spark_env).read()
+             and "SPARK_API_KEY_ORIGIN=\n" in open(spark_env).read() and seen(log)
+             and all("their-engine-key" not in h for h in seen(log)),
+             "own engine: changing ports without a key forgets the old binding before probing", out + err + out2 + err2)
+        spark("client", kurl, "--key-file", keyfile)
 
         # the servers gone, spark client off goes back; the key file's
         # line goes too, with no peer record left to say whose it was
@@ -3870,6 +4045,25 @@ def own_engine_cases(t):
         rows = [ln for ln in p.stdout.splitlines() if re.match(r"^\w+\s+token\b", ln)]
         t.ok(len(rows) == 1 and rows[0].startswith("skip") and "a client needs no key of its own" in rows[0],
              "bootstrap: a client's token row mints nothing", "\n".join(rows) + p.stderr[-200:])
+
+        # The shell exports its merged config while the Python selector
+        # keeps source provenance. Both must mint at the same local path.
+        conf = benv["XDG_CONFIG_HOME"] + "/spark"
+        os.makedirs(conf, exist_ok=True)
+        absent = tmp + "/unused-engine-key"
+        for bound in (False, True):
+            with open(conf + "/spark.env", "w") as f:
+                f.write("SPARK_API_KEY_FILE=" + absent + "\n")
+                if bound:
+                    f.write("SPARK_API_KEY_ORIGIN=" + url2 + "\n")
+            be = dict(benv, SITE_AI_MODEL="auto", SPARK_API_KEY_ORIGIN=url2)
+            p = subprocess.run(["sh", os.path.join(REPO, "bootstrap.sh"), "--dry-run"],
+                               capture_output=True, text=True, env=be, timeout=60)
+            want = be["XDG_STATE_HOME"] + "/spark/api-token" if bound else absent
+            row = next((ln for ln in p.stdout.splitlines() if re.match(r"would\s+token\s", ln)), "")
+            t.ok(p.returncode == 0 and row.endswith("create " + want) and not os.path.exists(want),
+                 "bootstrap: local key source agrees with a %s (dry run)" %
+                 ("remote-bound file" if bound else "custom local file and unrelated origin override"), row + p.stderr[-200:])
     finally:
         for p in procs:
             if p.poll() is None:
@@ -3997,7 +4191,7 @@ def ps_width_cases(t):
     class Cfg:
         port = 8080
         client = False
-        token_file = "/x/state/api-token"
+        local_token_file = "/x/state/api-token"
 
     keep = {k: os.environ.get(k) for k in ("COLUMNS", "PATH")}
     os.environ.update(COLUMNS="40", PATH=tmp + os.pathsep + os.environ["PATH"])
@@ -4035,7 +4229,7 @@ def client_units_cases(t):
     check timer. Every service manager is a stub, recorded."""
     from spark import config as _cf, engine as _en, forgeserve as _fs, site as _si, wire as _wi
 
-    class Cfg:
+    class Cfg(_cf.Config):
         port = 8080
         token_file = ""
 
@@ -8353,6 +8547,7 @@ def main():
         line_knowledge_cases(t, spark, home)
         line_machine_cases(t, spark, home)
         line_folder_cases(t, spark, home)
+        credential_cases(t)
         redirect_cases(t)
         engine_wire_cases(t, spark, home, url)
         empty_answer_cases(t, spark, home, url, env)
@@ -13210,6 +13405,7 @@ def main():
         t.ok(rc == 1 and "sealed threads now open" not in out,
              "the machine that serves refuses a pasted token it never minted", out)
         _cl7 = dict(_xdg7, SITE_AI_MODEL="none", SITE_PEER_AI_URL=url)
+        STATE["login_forge"] = True
         rc, out, _ = spark("user", "login", "ana", stdin="a-typo\n", extra=_cl7)
         t.ok(rc == 1 and "did not accept that token as ana -- nothing changed" in out,
              "a client re-locks nothing the box does not accept", out)
@@ -13222,6 +13418,7 @@ def main():
         rc, out, _ = spark("user", "login", "ana", stdin="the-new-boxs-token\n", extra=_cl7)
         t.ok(rc == 0 and "sealed threads now open" not in out and "this machine is ana" in out,
              "the new token opens the store as its own", out)
+        STATE.pop("login_forge", None)
         rc, out, _ = spark("setup", "--yes", "--no-serve", "--model", "nosuch", extra=off)
         t.ok(rc == 2 and "no model named nosuch" in out and "auto none gemma4" in out,
              "setup --model nosuch exits 2 naming the table", out)
