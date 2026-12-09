@@ -7,9 +7,10 @@
 # tag on origin, a fresh clone is verified with the key get embeds (not
 # the clone's own file; SPARK_SIGNERS is the seam), an unsigned tag, an
 # old signed release under a new name and a tag behind the clone are each
-# skipped in one line naming why (never a freeze), a fresh clone no tag
-# passes is refused and removed, the refusals (a foreign directory, no git, an old
-# python3), the pipe form, and the hand-off to `spark setup` in its non-interactive mode
+# skipped in one line naming why (never a freeze), a fresh clone without
+# a signed release is refused before publication, the refusals (a foreign
+# directory, no git, an old python3), the pipe form, and the hand-off to
+# `spark setup` in its non-interactive mode
 # (SPARK_NO_APPLY=1: site.env is written, nothing is applied).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -83,6 +84,96 @@ printf '%s\n' "$out" | grep -qx '!      clone        skipped v1.0 (not signed by
 [ ! -e "$T/embedded" ] && ok "the embedded key: the refused clone is gone" || bad "embedded key: the refused clone stayed"
 printf '%s\n' "$out" | grep -q 'a test seam' && bad "the seam spoke without being set: $out" || ok "no seam set: no seam line"
 
+# 0b. A usable default branch but no release tag. Neither the default
+# setup path nor a retry with --clone-only may use it. The fixture's
+# setup does nothing except record that get ran it.
+git init -q "$T/tagless"
+mkdir "$T/tagless/bin"
+printf '#!/bin/sh\necho called > "$HOME/tagless-setup"\n' > "$T/tagless/bin/spark"
+chmod +x "$T/tagless/bin/spark"
+git -C "$T/tagless" add bin/spark
+git -C "$T/tagless" commit -qm "get_test: a branch without a release"
+tagless_url="file://$T/tagless"
+for mode in setup clone-only; do
+    set --
+    [ "$mode" != clone-only ] || set -- --clone-only
+    rc=0; out=$(SPARK_URL="$tagless_url" SPARK_HOME="$T/no-release" sh "$REPO/get" "$@" 2>&1 < /dev/null) || rc=$?; note "$out"
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q 'no tag signed by a known key: refused -- nothing installed' \
+        && ok "no release ($mode): refused" || bad "no release ($mode): rc $rc: $out"
+    [ ! -e "$T/no-release" ] && [ ! -e "$HOME/tagless-setup" ] \
+        && ok "no release ($mode): no clone or setup" || bad "no release ($mode): left a clone or ran setup"
+done
+branch=$(git -C "$T/tagless" symbolic-ref --short HEAD)
+rc=0; out=$(SPARK_URL="$tagless_url" SPARK_HOME="$T/developer" SPARK_REF="$branch" sh "$REPO/get" 2>&1 < /dev/null) || rc=$?; note "$out"
+[ "$rc" -eq 0 ] && [ "$(cat "$HOME/tagless-setup" 2>/dev/null)" = called ] \
+    && ok "explicit SPARK_REF can run setup without a release" || bad "explicit SPARK_REF: rc $rc: $out"
+printf '%s\n' "$out" | grep -qF 'the developer checkout is not verified' \
+    && ok "explicit SPARK_REF says it is unverified" || bad "explicit SPARK_REF: no developer notice"
+rc=0; out=$(SPARK_URL="$tagless_url" SPARK_HOME="$T/bad-ref" SPARK_REF=missing-ref sh "$REPO/get" --clone-only 2>&1) || rc=$?; note "$out"
+[ "$rc" -eq 1 ] && [ ! -e "$T/bad-ref" ] \
+    && ok "a failed developer checkout leaves no clone" || bad "bad developer ref: rc $rc: $out"
+
+# A refusal must not remove a caller's pre-existing, empty directory.
+rm -f -- "$HOME/tagless-setup"
+mkdir "$T/empty"
+empty=$(ls -di "$T/empty")
+rc=0; out=$(SPARK_URL="$tagless_url" SPARK_HOME="$T/empty/" sh "$REPO/get" 2>&1 < /dev/null) || rc=$?; note "$out"
+[ "$rc" -eq 1 ] && [ -d "$T/empty" ] && [ "$(ls -di "$T/empty")" = "$empty" ] \
+    && [ -z "$(ls -A "$T/empty")" ] && [ ! -e "$HOME/tagless-setup" ] \
+    && ok "tagless refusal preserves an existing empty destination and does not run setup" || bad "empty destination: rc $rc: $out"
+
+# Exercise the default signed hand-off with harmless setup. It observes
+# the checkout only via its published path, and fails once on purpose.
+git clone -q "$tagless_url" "$T/verified"
+cp "$SPARK_SIGNERS" "$T/verified/allowed-signers"
+cat > "$T/verified/bin/spark" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$1" = setup ]
+[ "$0" = "$SPARK_HOME/bin/spark" ]
+[ "$(git -C "$SPARK_HOME" rev-parse HEAD)" = "$EXPECTED_COMMIT" ]
+echo called >> "$HOME/verified-setup"
+[ -f "$HOME/allow-verified-setup" ] || exit 23
+EOF
+git -C "$T/verified" add allowed-signers bin/spark
+git -C "$T/verified" commit -qm "get_test: retryable setup"
+vc=$(git -C "$T/verified" rev-parse HEAD)
+git -C "$T/verified" -c gpg.format=ssh -c user.signingkey="$T/key" tag -s -m v1.0 v1.0
+verified_url="file://$T/verified"
+mkdir "$T/verified-home"
+rc=0; out=$(EXPECTED_COMMIT="$vc" SPARK_URL="$verified_url" SPARK_HOME="$T/verified-home" sh "$REPO/get" 2>&1 < /dev/null) || rc=$?; note "$out"
+[ "$rc" -eq 23 ] && [ "$(git -C "$T/verified-home" rev-parse HEAD)" = "$vc" ] \
+    && [ "$(cat "$HOME/verified-setup")" = called ] \
+    && ok "signed checkout is published over an empty destination before setup, and survives setup failure" \
+    || bad "failed setup after publication: rc $rc: $out"
+touch "$HOME/allow-verified-setup"
+rc=0; out=$(EXPECTED_COMMIT="$vc" SPARK_URL="$verified_url" SPARK_HOME="$T/verified-home" sh "$REPO/get" 2>&1 < /dev/null) || rc=$?; note "$out"
+[ "$rc" -eq 0 ] && [ "$(grep -c '^called$' "$HOME/verified-setup")" -eq 2 ] \
+    && ok "retry reuses the verified checkout and completes setup" || bad "setup retry: rc $rc: $out"
+
+# Model someone populating the destination after the initial check. The
+# staged release is not nested under their directory or allowed to run.
+# A fixture-local checkout hook works even when get prepends Homebrew
+# to PATH on macOS. --no-checkout keeps the hook dormant until the
+# staged release checkout; the refusal proves the late directory existed.
+mkdir -p "$T/late-template/hooks"
+cat > "$T/late-template/hooks/post-checkout" <<'EOF'
+#!/bin/sh
+set -eu
+mkdir "$SPARK_HOME"
+echo keep > "$SPARK_HOME/file"
+EOF
+chmod +x "$T/late-template/hooks/post-checkout"
+rc=0; out=$(GIT_TEMPLATE_DIR="$T/late-template" EXPECTED_COMMIT="$vc" \
+    SPARK_URL="$verified_url" SPARK_HOME="$T/late" sh "$REPO/get" 2>&1 < /dev/null) || rc=$?; note "$out"
+[ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q 'cannot install at' \
+    && [ "$(ls -A "$T/late")" = file ] && [ "$(cat "$T/late/file")" = keep ] \
+    && [ "$(grep -c '^called$' "$HOME/verified-setup")" -eq 2 ] \
+    && ok "publication refuses a destination populated after the initial check and never runs setup there" \
+    || bad "late destination: rc $rc: $out"
+set -- "$T"/.spark-get.*
+[ ! -e "$1" ] && ok "no private stage is left after success or refusal" || bad "private stages remain: $*"
+
 # 1. --clone-only, no ref: a full clone at ~/.spark, detached at the newest tag
 out=$(sh "$REPO/get" --clone-only 2>&1) || bad "get --clone-only failed: $out"; note "$out"
 printf '%s\n' "$out" | head -1 | grep -q '^spark get -- installs spark in ~/.spark (no sudo)$' \
@@ -121,6 +212,8 @@ newc=$(git -C "$T/origin.git" commit-tree "$otree" -p "$tip" -m "get_test: one m
 git -C "$T/origin.git" update-ref refs/heads/main "$newc"
 out=$(SPARK_HOME="$T/main-clone" sh "$REPO/get" --clone-only 2>&1) && ok "second run exits 0" || bad "second run: $out"; note "$out"
 printf '%s\n' "$out" | grep -q 'is spark already: pulled' && ok "second run pulls" || bad "second run did not pull: $out"
+printf '%s\n' "$out" | grep -qF 'the existing branch checkout is not release-verified' \
+    && ok "existing branch stays explicitly unverified" || bad "existing branch: no developer notice"
 [ "$(git -C "$T/main-clone" rev-parse HEAD)" = "$newc" ] && ok "second run landed on the new commit" || bad "second run: HEAD is $(git -C "$T/main-clone" rev-parse HEAD)"
 
 # 4. a detached clone (from step 1) moves to a newer tag pushed to origin
@@ -198,6 +291,12 @@ printf '%s\n' "$out" | grep -q 'exists and is not spark -- move it or set SPARK_
 out=$(SPARK_HOME="$T/piped" sh -s -- --clone-only < "$REPO/get" 2>&1) && ok "pipe form exits 0" || bad "pipe form: $out"; note "$out"
 [ -x "$T/piped/bin/spark" ] && ok "pipe form cloned to SPARK_HOME" || bad "pipe form: no clone"
 
+rc=0; out=$(cd "$T" && SPARK_HOME="new parent/relative/" sh "$REPO/get" --clone-only 2>&1) || rc=$?; note "$out"
+[ "$rc" -eq 0 ] && [ -x "$T/new parent/relative/bin/spark" ] || bad "relative clone: rc $rc: $out"
+rc=0; out=$(cd "$T" && SPARK_HOME="new parent/relative/" sh "$REPO/get" --clone-only 2>&1) || rc=$?; note "$out"
+[ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'is spark already: at ' \
+    && ok "a relative destination under a new parent works on install and retry" || bad "relative retry: rc $rc: $out"
+
 # 7. no git on PATH: a PATH of only the other tools get needs
 mkdir "$T/nogit"
 for t in sh uname ls python3 apt-get pacman xbps-install dnf zypper xcode-select; do
@@ -219,7 +318,7 @@ printf '%s\n' "$out" | grep -q 'missing: git' && ok "no git: the refusal names g
 #     transactional-update on PATH) refuses in one line, nothing cloned
 tools() {   # tools DIR -- what get runs after the probe, and a uname that says Linux x86_64
     mkdir -p "$1"
-    for t in sh ls python3 git git-upload-pack ssh-keygen head rm find cut sed tr mktemp cat; do p=$(command -v "$t" 2>/dev/null || true); [ -z "$p" ] || ln -s "$p" "$1/$t"; done
+    for t in sh ls python3 git git-upload-pack ssh-keygen head rm find cut sed tr mktemp cat mkdir; do p=$(command -v "$t" 2>/dev/null || true); [ -z "$p" ] || ln -s "$p" "$1/$t"; done
     printf '#!/bin/sh\ncase ${1:-} in -s) echo Linux ;; -m) echo x86_64 ;; *) exec /usr/bin/uname "$@" ;; esac\n' > "$1/uname"; chmod +x "$1/uname"
 }
 tools "$T/nopm"
