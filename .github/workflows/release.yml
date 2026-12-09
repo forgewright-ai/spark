@@ -8,9 +8,8 @@
 # and `spark ver` (which derives the version from the tag itself, via git
 # describe -- lib/spark/version.py) saying the same thing. The release
 # carries `get` as an asset, so releases/latest/download/get is the
-# one-liner, and sbom.cdx.json beside it: `spark ver --sbom`, the
-# CycloneDX bill of what this tree pins, read from the tree at the tag
-# so the bill and the code cannot disagree. Nothing is rerun here: the
+# one-liner, with a reproducible declared SBOM and an asset manifest
+# derived from the signed tree. No test is rerun here: the
 # gate refuses a tag without exact-commit CI, real isolation on Linux
 # and macOS, and CodeQL for Python and JavaScript. CI can run on the try
 # branch; the other proofs must already have passed on main.
@@ -67,6 +66,7 @@ jobs:
           name=$(git cat-file tag "$GITHUB_REF_NAME" | sed -n '/^$/q; s/^tag //p')
           [ "$name" = "$GITHUB_REF_NAME" ] \
             || { echo "release: the tag object $GITHUB_REF_NAME points to is named '$name'"; exit 1; }
+          cp "$keys" "$RUNNER_TEMP/release-signers"
           # the chain behind it: every release back verifies against the
           # file of the release before it, to the first that carried one.
           # A tag pushed unsigned, or signed by a key only its own tree
@@ -102,10 +102,10 @@ jobs:
             "spark $v · MIT"|"spark $v | MIT") ;;
             *) echo "release: tag $GITHUB_REF_NAME but spark ver says: $line"; exit 1 ;;
           esac
-      - name: the SBOM
-        # what the release pins, as CycloneDX: spark ver --sbom reads the
-        # tree itself (engine.env, models.env), nothing is typed twice
-        run: python3 bin/spark ver --sbom > sbom.cdx.json
+      - name: build reproducible assets from the signed tree
+        run: |
+          python3 .github/release-assets.py build "$GITHUB_REF_NAME" "$RUNNER_TEMP/spark-release" \
+            --allowed-signers "$RUNNER_TEMP/release-signers"
       - name: the notes are the CHANGELOG section
         run: |
           v=${GITHUB_REF_NAME#v}
@@ -115,6 +115,7 @@ jobs:
       - name: create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        # `get` rides along as an asset (releases/latest/download/get is the
-        # one-liner), and the SBOM beside it
-        run: gh release create "$GITHUB_REF_NAME" --title "spark $GITHUB_REF_NAME" --notes-file notes.md --verify-tag get sbom.cdx.json
+        run: |
+          assets="$RUNNER_TEMP/spark-release"
+          gh release create "$GITHUB_REF_NAME" --title "spark $GITHUB_REF_NAME" --notes-file notes.md --verify-tag \
+            "$assets/get" "$assets/sbom.cdx.json" "$assets/release-manifest.json"
