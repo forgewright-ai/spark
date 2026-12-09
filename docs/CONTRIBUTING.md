@@ -104,10 +104,11 @@ The record names the time, the host, the engine revision and hashes,
 the model's content hash, the prompt hashes and the settings. It counts
 the samples requested, executed and passed, and holds no answer, path,
 credential or server log. Compatibility means the pinned engine loads
-the weights and answers nonempty text and, held by spark's own grammar,
-a JSON object. It judges no words; GPU backends, other models and other
-platforms stay untested. Held-out quality remains the separate
-`line_audition.py` run, and the record says `not_run` for it.
+the weights and returns nonempty text in the first case. The second
+case requires a JSON object with exactly one property, `word`, as
+text. The check does not judge what the string says. Other models,
+GPU backends and platforms stay untested. Held-out quality remains
+the separate `line_audition.py` run. The record says `not_run` for it.
 
 Both run on GitHub's runners from `.github/workflows/validation.yml`.
 The isolation command runs on every push to main and to a try branch,
@@ -130,8 +131,15 @@ comparison; do not claim an accuracy gain from a fixture repair alone.
 
 The use-case audition keeps its two halves apart too. Its replay in the
 gate is a fixture: real replies, recorded once, judge spark's code with
-no model. Its live run is held-out quality, like the line audition's,
-and only it says how a model answers today.
+no model. Every indexed case with stable inputs must run and use a
+recorded reply, with at least 45 such cases. A missing recording or a
+runtime skip cannot count. Document-dependent cases are informational
+for coverage; a stale changelog is reported without blocking the gate.
+Live-only cases and eligible cases with no recording are reported
+separately. `python3 tests/use_cases.py replay --only ID` is useful for
+spot checks, but does not establish full coverage. The live run is
+held-out quality, like the line audition's, and only it says how a
+model answers today.
 
 ## Branch model
 

@@ -47,7 +47,7 @@ MODEL_USAGE = """%s model -- which model this machine serves
                                 licence is not open)
   spark model auto | none       the first tested model that fits, or none
   spark model budget [N]        the share of memory models may use (10-95)
-  spark model rm NAME           delete a downloaded model not in use
+  spark model rm NAME           remove an unselected model with engines stopped
   spark model add URL           add your own: --license "NAME URL", and
                                 --sha256 HEX unless it is on Hugging Face
   spark model verify            check every downloaded model is intact
@@ -463,10 +463,15 @@ def _model_add(args):
     return cmd_model([name])
 
 
-def _removal_engine_live(cfg):
-    """True/False/unknown. A deletion needs proof, not the port-scoped PID list
-    used for service control. This observer never signals or changes a server."""
-    from . import PID_FILE, TOKEN_FILE, run
+# Include tokenless workers and unfamiliar keys. Process visibility is
+# conservative here: another local llama-server may use this inventory.
+_ENGINE_CMD = re.compile(r"""(?:^|[/\s'"\[])llama-server(?=$|[\s'"\]])""")
+_FOREGROUND_CMD = re.compile(r"""(?:^|[/\s'"])spark\s+serve\b.*\s--foreground(?:$|\s)""")
+
+
+def _removal_engine_live():
+    """True/False/unknown, under the local start and removal lock."""
+    from . import PID_FILE, run
     try:
         with open(PID_FILE, encoding="ascii") as f:
             tracked = int(f.read(32).strip())
@@ -480,86 +485,70 @@ def _removal_engine_live(cfg):
     rc, out = run(["ps", "-axww", "-o", "pid=,ppid=,command="])
     if rc or not out.strip():
         return None
-    tokens = {TOKEN_FILE} if cfg.client else {TOKEN_FILE, cfg.token_file}
-    marks = [" --api-key-file %s " % f for f in tokens if f]
-    parents = {}
-    wrappers = set()
-    for line in out.splitlines():
-        fields = line.split(None, 2)
+    live = False
+    for row in out.splitlines():
+        fields = row.split(None, 2)
         if len(fields) != 3 or not all(f.isascii() and f.isdecimal() for f in fields[:2]):
             return None
-        pid, ppid, cmd = fields
+        pid, _parent, cmd = fields
+        engine = bool(_ENGINE_CMD.search(cmd) or _FOREGROUND_CMD.search(cmd))
+        live |= engine
         if pid == str(tracked):
-            # The PID may have been recycled, or ps may hide its command.
-            if "llama-server" not in cmd and "serve --foreground" not in cmd:
-                return None
+            if not engine:
+                return None             # recycled PID or command hidden
             tracked = None
-        elif not ("llama-server" in cmd and any(mark in " " + cmd + " " for mark in marks)):
-            continue
-        parents[pid] = ppid
-        args = cmd.split(None, 4)
-        prog = os.path.basename(args[0])
-        if ((prog == "sg" and args[1:4] == ["render", "-c", "exec"])
-                or (prog in ("sh", "bash", "dash") and args[1:3] == ["-c", "exec"])):
-            wrappers.add(pid)
     if tracked is not None:
-        # Even a successful process listing can omit a PID. ESRCH proves
-        # exit; permission failure or a still-live unseen PID proves nothing.
+        # Successful ps can still omit a tracked process. Only ESRCH
+        # proves it gone; signal zero never sends a signal.
         try:
-            os.kill(tracked, 0)  # existence probe only, no signal is sent
+            os.kill(tracked, 0)
         except ProcessLookupError:
             pass
         except OSError:
             return None
         else:
             return None
-    if len(parents) > 1:
-        # One record can describe one native engine and its actual wrapper
-        # ancestors, not two engines (even on the same port at different IPs).
-        native = parents.keys() - wrappers
-        if len(native) != 1:
-            return None
-        pid = next(iter(native))
-        chain = {pid}
-        while parents[pid] in wrappers and parents[pid] not in chain:
-            pid = parents[pid]
-            chain.add(pid)
-        if chain != parents.keys():
-            return None
-    return bool(parents)
+    return live
 
 
-def _running_weights():
-    """Check both launch records. A missing ember is valid only for a one-role launch."""
-    import configparser
+def _remove_stopped_weight(cfg, dfd, fname, name, rows):
     from . import engine
-    try:
-        presets = configparser.ConfigParser(interpolation=None)
-        with open(os.path.join(engine.ROUTER_DIR, "presets.ini"), encoding="utf-8") as f:
-            presets.read_file(f)
-        roles = set(presets.sections())
-        if roles not in ({"spark"}, set(engine.ROLES)):
-            return None
-        files = []
-        for role in engine.ROLES:
-            link = os.path.join(engine.ROUTER_DIR, role + ".gguf")
-            if role not in roles:
-                if os.path.lexists(link):
-                    return None
-                continue
-            path = presets[role]["model"]
-            actual = os.stat(link)
-            if not (os.path.islink(link) and stat.S_ISREG(actual.st_mode)
-                    and os.path.samestat(actual, os.stat(path))):
-                return None
-            files.append(actual)
-        return files
-    except (OSError, ValueError, KeyError, configparser.Error):
-        return None
+    target = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
+    if not stat.S_ISREG(target.st_mode):
+        say("spark model -- %s is not a regular model file" % fname)
+        return 2
+    # A disabled primary can suspend an explicitly selected ember. Keep
+    # named choices as well as effective automatic, override and fallback
+    # files, without making any additional model eligible to serve.
+    named = {cfg.model_choice, cfg.ember_model} - {"auto", "none"}
+    selected = {row[1] for row in rows if row[0] in named}
+    selected.update(row[1] for row in engine.chosen_rows(cfg).values() if row)
+    held = [os.path.join(cfg.models_dir, file) for file in selected]
+    held.append(engine.model_file(cfg))
+    for path in filter(None, held):
+        try:
+            active = os.stat(path)
+        except FileNotFoundError:
+            continue
+        if os.path.samestat(target, active):
+            say("spark model -- %s is selected: choose another first" % name)
+            return 1
+    live = _removal_engine_live()
+    if live is not False:
+        say("spark model -- stop local engines before removing weights" if live else
+            "spark model -- cannot verify engine state; check process visibility before removing weights")
+        return 1
+    current = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
+    if not os.path.samestat(target, current):
+        say("spark model -- %s changed; list the models again" % fname)
+        return 1
+    os.unlink(fname, dir_fd=dfd)
+    say("ok     removed      %s" % name)
+    return 0
 
 
 def _remove_weight(cfg, name, rows):
-    """Remove one direct regular GGUF. A catalog entry is data, not authority to name a path."""
+    """Remove one regular GGUF by directory-relative name, only stopped."""
     from . import engine
     fname = next((row[1] for row in rows if row[0] == name), name)
     if (os.path.basename(fname) != fname or not fname.endswith(".gguf")
@@ -567,50 +556,21 @@ def _remove_weight(cfg, name, rows):
         say("spark model -- choose a downloaded model name or a .gguf filename from spark model list")
         return 2
     try:
-        # Resolve the configured inventory once. Neither stat nor unlink follows a
-        # subdirectory; a final symlink does not count as a downloaded weight.
-        dfd = os.open(cfg.models_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            target = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
-            if not stat.S_ISREG(target.st_mode):
-                say("spark model -- %s is not a regular model file" % fname)
-                return 2
-            # Preserve the configured rows as well as the effective spark override
-            # or fallback. Match by inode: a link/alternate spelling may name it.
-            held = [os.path.join(cfg.models_dir, row[1]) for row in engine.chosen_rows(cfg).values() if row]
-            held.append(engine.model_file(cfg))
-            live = _removal_engine_live(cfg)
-            if live is None:
-                say("spark model -- cannot verify engine state; check spark status and process visibility before removing weights")
-                return 1
-            launched = _running_weights() if live else []
-            if launched is None:
-                say("spark model -- cannot verify the running model; stop the engine before removing weights")
-                return 1
-            for path in filter(None, held):
-                try:
-                    active = os.stat(path)
-                except FileNotFoundError:
-                    continue
-                launched.append(active)
-            if any(os.path.samestat(target, active) for active in launched):
-                say("spark model -- %s is in use: choose another first" % name)
-                return 1
-            current = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
-            if not os.path.samestat(target, current):
-                say("spark model -- %s changed; list the models again" % fname)
-                return 1
-            os.unlink(fname, dir_fd=dfd)
-        finally:
-            os.close(dfd)
+        with engine.launch_lock():
+            dfd = os.open(cfg.models_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                return _remove_stopped_weight(cfg, dfd, fname, name, rows)
+            finally:
+                os.close(dfd)
+    except engine.EngineError as e:
+        say("spark model -- %s" % e)
+        return 1
     except FileNotFoundError:
         say("spark model -- %s is not downloaded" % name)
         return 2
     except OSError as e:
         say("spark model -- could not remove %s: %s" % (fname, e.strerror))
         return 1
-    say("ok     removed      %s" % name)
-    return 0
 
 
 def cmd_model(args):

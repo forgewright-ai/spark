@@ -214,4 +214,97 @@ rc=0; out=$(land) || rc=$?
 rc=0; out=$(cd "$W" && SPARK_GH="$T/bin/absent" sh tests/land.sh 2>&1) || rc=$?
 [ "$rc" -eq 1 ] && [ "$out" = "! land: gh is not on PATH: it watches the run" ] && ok "land: no gh refused" || bad "land no gh: rc $rc: $out"
 
+# The release verifier uses the API's run and job records, not the top
+# check or a workflow name alone. Stub the API at its command boundary.
+if ! python3 - "$REPO/.github/release-proof.py" <<'PY'
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import runpy
+import subprocess
+import sys
+from unittest.mock import patch
+
+verify = runpy.run_path(sys.argv[1])["main"]
+repo, sha = "example/scratch", "a" * 40
+base = "repos/" + repo + "/actions/"
+end = "?head_sha=" + sha + "&event=push&branch=main&per_page=100"
+vr, cr = ("workflows/" + w + ".yml/runs" + end for w in ("validation", "codeql"))
+vj, cj = ("runs/%d/attempts/2/jobs?per_page=100" % i for i in (123, 456))
+success = {"status": "completed", "conclusion": "success"}
+
+
+def run(w, rid):
+    identity = {"full_name": repo}
+    return dict(success, id=rid, run_number=42, run_attempt=2, path=".github/workflows/" + w + ".yml",
+                event="push", head_branch="main", head_sha=sha, repository=identity, head_repository=identity)
+
+
+def job(name, rid, step):
+    return dict(success, name=name, run_id=rid, run_attempt=2, head_branch="main", head_sha=sha,
+                steps=[dict(success, name=step)])
+
+
+def check(label, alter, code, message):
+    real = "the real section alone, required"
+    analysis = "Run github/codeql-action/analyze@" + "b" * 40
+    pages = {vr: [run("validation", 123)], cr: [run("codeql", 456)],
+             vj: [job("isolation (ubuntu-latest, python3)", 123, real),
+                  job("isolation (macos-latest, /usr/bin/python3)", 123, real),
+                  dict(job("harness", 123, "the harness"), conclusion="skipped")],
+             cj: [job("analyze (python)", 456, analysis), job("analyze (javascript-typescript)", 456, analysis)]}
+    alter(pages)
+
+    def gh(argv, **kwargs):
+        assert argv[:6] == ["gh", "api", "--hostname", "github.com", "--method", "GET"], argv
+        assert argv[6].startswith(base), argv
+        endpoint = argv[6][len(base):]
+        rows = pages[endpoint]
+        if rows is None:
+            raise subprocess.TimeoutExpired(argv, 30)
+        key = "workflow_runs" if endpoint.startswith("workflows/") else "jobs"
+        doc = {"total_count": len(rows), key: rows} if isinstance(rows, list) else rows
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(doc))
+
+    with patch.object(subprocess, "run", side_effect=gh), redirect_stdout(io.StringIO()) as out, \
+            redirect_stderr(io.StringIO()) as err:
+        actual = verify([sha, repo])
+    log = out.getvalue() + err.getvalue()
+    assert actual == code and message in log, (label, actual, log)
+    print("  ok   release proof: " + label)
+
+
+check("successful main push with four actual proofs", lambda p: None, 0, "codeql.yml passed")
+check("main proof absent", lambda p: p[vr].clear(), 1, "validation.yml has no main push run")
+check("try branch proof refused", lambda p: p[vr][0].update(head_branch="try/a"), 1, "no main push run")
+check("scheduled harness cannot count", lambda p: p[vr][0].update(event="schedule"), 1, "no main push run")
+check("PR CodeQL cannot count", lambda p: p[cr][0].update(event="pull_request"), 1, "no main push run")
+check("wrong SHA refused", lambda p: p[vr][0].update(head_sha="b" * 40), 1, "no main push run")
+check("wrong workflow refused", lambda p: p[cr][0].update(path=".github/workflows/other.yml"), 1, "no main push run")
+check("wrong source repository refused", lambda p: p[vr][0].update(head_repository={"full_name": "fork/scratch"}),
+      1, "no main push run")
+check("wrong run repository refused", lambda p: p[vr][0].update(repository={"full_name": "fork/scratch"}),
+      1, "no main push run")
+check("latest pending run not hidden by an earlier success", lambda p: p[cr].append(
+      dict(run("codeql", 457), run_number=43, status="in_progress", conclusion=None)), 1, "has not passed")
+check("failed run refused", lambda p: p[cr][0].update(conclusion="failure"), 1, "has not passed")
+check("an absent macOS job is refused", lambda p: p[vj].pop(1), 1, "did not pass isolation (macos-latest")
+check("a skipped isolation job is refused", lambda p: p[vj][0].update(conclusion="skipped"), 1,
+      "did not pass isolation (ubuntu-latest")
+check("a green job with skipped real proof is refused", lambda p: p[vj][0]["steps"][0].update(conclusion="skipped"),
+      1, "did not pass isolation (ubuntu-latest")
+check("a green job without the actual CodeQL action is refused", lambda p: p[cj][1]["steps"][0].update(
+      name="Post Run github/codeql-action/analyze@" + "b" * 40), 1, "did not pass analyze (javascript-typescript)")
+check("job from an older attempt is refused", lambda p: p[vj][1].update(run_attempt=1), 1, "did not pass isolation")
+check("job from a different run is refused", lambda p: p[vj][1].update(run_id=454), 1, "did not pass isolation")
+check("job from a different ref is refused", lambda p: p[cj][0].update(head_branch="try/a"), 1, "did not pass analyze")
+check("jobs from a different SHA are refused", lambda p: p[cj][0].update(head_sha="b" * 40), 1, "did not pass analyze")
+check("incomplete API page refused", lambda p: p.update({cr: {"total_count": 1001, "workflow_runs": p[cr]}}),
+      1, "incomplete workflow_runs")
+check("API unavailable refuses release", lambda p: p.update({vr: None}), 1, "could not read workflow_runs")
+PY
+then
+    bad "release proof fixtures"
+fi
+
 [ "$fail" -eq 0 ] && echo "land_test: all ok" || { echo "land_test: FAILED"; exit 1; }

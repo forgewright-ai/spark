@@ -2461,7 +2461,11 @@ class _Build:
         def one_verb(verb):
             if self.late():
                 return
-            spark_out[verb] = spark_help(verb, scratch)
+            body = spark_help(verb, scratch)
+            # The top entry has no static slots to fall back to. An empty
+            # read is pending, just like a read the deadline did not start.
+            if verb is not None or body.strip():
+                spark_out[verb] = body
         try:
             spark_todo = [t for t in todo if t[2] == "spark"]
             verbs = []

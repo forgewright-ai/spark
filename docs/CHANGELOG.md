@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.117
+
+- A knowledge refresh whose `spark help` read timed out or returned
+  nothing keeps the top entry pending and reads it again next time,
+  instead of saving it blank (#189).
+- The use-case replay in the gate requires its 45 indexed stable cases
+  to run against the recorded replies, and names a missing, stale,
+  empty or unrecorded case instead of passing without it (#188).
+- A named model that is not downloaded no longer starts the engine on
+  another file: the launch is refused with the model's name. `auto` and
+  `none` keep their meaning, and one file named for both roles is
+  served once (#190).
+- The Forge page loads again. Its login, chat and task controls respond.
+
 ## v1.116
 
 - MCP danger checks handle repeated environment assignments without

@@ -1136,6 +1136,42 @@ def test_spark_cut():
         intake.spark_help, intake._Build.late = saved
 
 
+def test_spark_top_help_retry():
+    """A timed-out or blank top help read stays pending, not cached empty."""
+    saved = intake.bounded
+    try:
+        for rc, body in ((124, "partial output"), (0, " \n")):
+            store = os.path.join(T, "store-top-help-%d" % rc)
+            tops = []
+
+            def read(argv, cwd, env, seconds, cap):
+                if argv[2:] == ["help"]:
+                    tops.append(argv)
+                    if len(tops) == 1:
+                        return rc, body
+                    return 0, "spark -- your own AI\n"
+                assert len(argv) == 4 and argv[3] == "-h", argv
+                return 0, "spark %s -- staged help\n" % argv[2]
+
+            intake.bounded = read
+            with _Env(SPARK_KNOWLEDGE_DIR=store, SPARK_KNOWLEDGE_SOURCES="spark"):
+                intake.refresh()
+                db = intake.LocalStore()
+                check("top help rc %d: no blank entry, one retry pending, verb help kept" % rc,
+                      db.entry("spark") is None and db.entry("spark model") is not None
+                      and intake.waiting() == (0, True) and len(tops) == 1,
+                      (db.entry("spark"), intake.waiting(), len(tops)))
+                intake.refresh()
+                top = intake.LocalStore().entry("spark")
+                check("top help rc %d: next refresh fills top help and clears pending" % rc,
+                      top and top.what == "your own AI" and intake.waiting() == (0, False) and len(tops) == 2,
+                      (top, intake.waiting(), len(tops)))
+                intake.refresh()
+                check("top help rc %d: complete help is not reread" % rc, len(tops) == 2, len(tops))
+    finally:
+        intake.bounded = saved
+
+
 def test_app_dirs():
     """v1.81: the app dirs a build saw are remembered (meta's app_dirs),
     so a timer and a login shell with different XDG_DATA_DIRS stamp the
@@ -1513,7 +1549,7 @@ def main():
     fixture()
     for t in (test_words, test_parsers, test_commands, test_judged_commands, test_owners, test_build, test_fingerprint,
               test_help_contained, test_waiting,
-              test_spark_cut, test_app_dirs, test_lock,
+              test_spark_cut, test_spark_top_help_retry, test_app_dirs, test_lock,
               test_missing_store, test_spark_and_row, test_real_contained, test_includes, test_owners_clean,
               test_seam_banner, test_services):
         try:

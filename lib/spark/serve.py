@@ -276,13 +276,13 @@ def cmd_serve(args, by_hand=False, wait_unit=False, start_disabled=False):
         if rc is not None:
             return rc
     engine.write_serve_url(url)
-    if fg:
-        _spawn_warmer()
-        engine.exec_foreground(cfg, host)      # never returns
     try:
+        if fg:
+            _spawn_warmer()
+            engine.exec_foreground(cfg, host)      # never returns
         pid = engine.spawn(cfg, host)
     except engine.EngineError as e:
-        if e.code == 2:                 # the lock: another serve is starting
+        if e.code == 2:                 # the start and removal lock
             return _refuse(str(e))
         return _die(str(e), e.code)
 
