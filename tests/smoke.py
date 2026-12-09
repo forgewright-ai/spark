@@ -2918,7 +2918,10 @@ def engine_wire_cases(t, spark, home, url):
 
     def row(out, name):
         return next((ln for ln in out.splitlines() if re.search(r"\s%s\s" % re.escape(name), ln)), "")
-    env = {"SPARK_NO_APPLY": "1", "SPARK_MEM_TOTAL_GB": "64", "SITE_AI_MODEL": "qwen3-4b", "SITE_EMBER_MODEL": "qwen3-8b"}
+    # This alternate roster uses the same stub URL. Give it its own brain
+    # cache, so expiry in the main fixture cannot swap its model names.
+    env = {"SPARK_NO_APPLY": "1", "SPARK_MEM_TOTAL_GB": "64", "SITE_AI_MODEL": "qwen3-4b", "SITE_EMBER_MODEL": "qwen3-8b",
+           "XDG_STATE_HOME": os.path.join(home, ".local", "state", "router-models")}
     try:
         STATE["models_data"] = router("loaded")
         rc, out, _ = spark("model", "list", extra=env)
@@ -2926,12 +2929,19 @@ def engine_wire_cases(t, spark, home, url):
         STATE["models_data"] = router("unloaded")
         rc2, out2, _ = spark("model", "list", extra=env)
         one = (row(out2, "qwen3-4b"), row(out2, "qwen3-8b"))
+        # Exercise the cold-cache path regardless of preceding suite timing.
+        router_rc, router_brain, _ = spark("brain", "--porcelain", "--fresh", extra=env)
     finally:
         STATE.pop("models_data", None)
     t.ok(rc == 0 and all("serving" in r for r in both),
          "spark model: with the router holding both, the spark and the ember rows say serving", repr(both))
     t.ok(rc2 == 0 and "serving" in one[0] and "serving" not in one[1],
          "spark model: a model the router lists unloaded is not marked serving", repr(one))
+    main_rc, main_brain, _ = spark("brain", "--porcelain")
+    t.ok(router_rc == main_rc == 0 and router_brain.strip() == url + "\tQwen_Qwen3-4B-Instruct-2507-Q4_K_M\tmodel"
+         and main_brain.strip() == url + "\tstub-7b-q4\tmodel",
+         "router roster fixture: a fresh probe does not overwrite the main stub's model cache",
+         repr((router_brain, main_brain)))
     # the line's role seam: read in a bench turn alone
     spark("line", stdin="? files bigger than 1G this week", extra={"SPARK_LINE_ROLE": "ember"})
     plain_role = STATE.get("model")
