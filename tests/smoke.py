@@ -3347,6 +3347,95 @@ def model_name_cases(t):
          "config.model_name: bare spark and status, the chat's opening and /model, and do's notes use it")
 
 
+def model_selection_cases(t):
+    """The startup resolver must not substitute a file for an explicit choice."""
+    from pathlib import Path
+    from unittest.mock import patch
+    from spark import config, engine, wire
+
+    with tempfile.TemporaryDirectory(prefix="spark-model-selection-") as tmp:
+        root = Path(tmp)
+        conf = root / ".config/spark"
+        conf.mkdir(parents=True)
+        weights = root / "weights"
+        weights.mkdir()
+        launcher = root / "llama-server"
+        launcher.write_text("#!/bin/sh\nexit 99\n")  # startup resolution never runs it
+        launcher.chmod(0o700)
+        primary = weights / "named.gguf"
+        other = weights / "manual.gguf"
+        chat = weights / "named-chat.gguf"
+        other.write_bytes(b"scratch fixture")
+        (conf / "models.env").write_text("".join(
+            'MODEL_%s="%s https://example.invalid/model.gguf 1 %s 1"\nMODEL_%s_LICENSE="MIT"\n'
+            % (key, file, "0" * 64, key) for key, file in (
+                ("NAMED_LINE", primary.name), ("NAMED_CHAT", chat.name), ("SAME_FILE", primary.name))))
+        env = {"HOME": tmp, "PATH": os.defpath, "SPARK_MODELS_DIR": str(weights), "SPARK_ENGINE_DIR": tmp,
+               "SPARK_SERVE_HOST": "127.0.0.1", "SPARK_NO_REFRESH": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+        def refuse(label, text, **settings):
+            # Real command entry point, with an inert would-be engine and scratch HOME.
+            p = subprocess.run([sys.executable, SPARK, "serve", "--foreground"],
+                               env=dict(env, **settings), cwd=tmp, text=True, capture_output=True, timeout=15)
+            t.ok(p.returncode == 78 and text in p.stderr and other.name not in p.stdout + p.stderr,
+                 "model selection: " + label, f"{p.returncode}: {p.stdout}{p.stderr}")
+
+        refuse("missing named primary refuses launch", "selected model named-line is unavailable", SITE_AI_MODEL="named-line")
+        refuse("unknown primary refuses launch", "selected model unknown is unavailable", SITE_AI_MODEL="unknown")
+        refuse("missing SPARK_MODEL refuses launch", "model from SPARK_MODEL is unavailable",
+               SITE_AI_MODEL="auto", SPARK_MODEL="absent.gguf")
+        refuse("explicit remote stays a client", "client of http://127.0.0.1:9",
+               SITE_AI_MODEL="named-line", SPARK_BASE_URL="http://127.0.0.1:9")
+
+        with patch.object(config, "SITE_ENV", str(conf / "site.env")), \
+                patch.object(config, "SPARK_ENV", str(conf / "spark.env")), \
+                patch.object(config, "CONFIG_DIR", str(conf)), patch.object(engine, "speed_cap_gb", return_value=None), \
+                patch.object(engine, "service_state", return_value=""):
+            # Config looks up live environment values. Keep each scenario active
+            # through resolution, not merely while constructing Config.
+            def scenario(expected, hint="", **settings):
+                with patch.dict(os.environ, dict(env, **settings), clear=True):
+                    cfg = config.load()
+                    actual = engine.model_file(cfg)
+                    t.ok(actual == expected and (not hint or hint in wire.no_brain_hint(cfg)),
+                         "model selection: %s -> %s" % (settings, expected), actual)
+
+            scenario("", "selected model named-line is unavailable", SITE_AI_MODEL="named-line")
+            scenario("", "no answer from SPARK_BASE_URL", SITE_AI_MODEL="named-line", SPARK_BASE_URL="http://127.0.0.1:9")
+            scenario(str(other), SITE_AI_MODEL="auto")
+            scenario("", SITE_AI_MODEL="none")
+            scenario(str(other), SITE_AI_MODEL="named-line", SPARK_MODEL=other.name)
+            scenario(str(other), SITE_AI_MODEL="none", SPARK_MODEL=str(other))
+            primary.write_bytes(b"scratch fixture")
+            scenario(str(primary), SITE_AI_MODEL="named-line")
+
+            refuse("missing named chat model refuses launch", "selected chat model named-chat is unavailable",
+                   SITE_AI_MODEL="named-line", SITE_EMBER_MODEL="named-chat")
+            refuse("unknown chat model still refuses launch", "no chat model named unknown",
+                   SITE_AI_MODEL="named-line", SITE_EMBER_MODEL="unknown")
+            for choice in ("auto", "none"):
+                with patch.dict(os.environ, dict(env, SITE_AI_MODEL="named-line", SITE_EMBER_MODEL=choice), clear=True):
+                    cfg = config.load()
+                    t.ok(engine.resolve_for_spawn(cfg) == (str(launcher), str(primary))
+                         and engine.roles(cfg) == {"spark": str(primary), "ember": ""},
+                         "model selection: chat %s still permits a single model" % choice)
+            for choice in ("named-line", "same-file"):
+                with patch.dict(os.environ, dict(env, SITE_AI_MODEL="named-line", SITE_EMBER_MODEL=choice), clear=True):
+                    cfg = config.load()
+                    t.ok(engine.resolve_for_spawn(cfg) == (str(launcher), str(primary))
+                         and engine.roles(cfg) == {"spark": str(primary), "ember": ""},
+                         "model selection: naming the same catalog file for chat serves it once")
+            chat.write_bytes(b"scratch fixture")
+            with patch.dict(os.environ, dict(env, SITE_AI_MODEL="named-line", SITE_EMBER_MODEL="named-chat"), clear=True):
+                cfg = config.load()
+                t.ok(engine.resolve_for_spawn(cfg) == (str(launcher), str(primary))
+                     and engine.roles(cfg) == {"spark": str(primary), "ember": str(chat)},
+                     "model selection: existing named models keep their respective roles")
+                with patch.dict(os.environ, {"SPARK_MODEL": str(chat)}):
+                    t.ok(engine.roles(cfg) == {"spark": str(chat), "ember": ""},
+                         "model selection: an explicit override does not serve the same file twice")
+
+
 # a llama-server the user runs, as a process of its own: the command line
 # reads `python3 DIR/llama-server --port N`, so ps shows what spark looks
 # for. One model with no alias, /props with its context size, no
@@ -14593,6 +14682,7 @@ site.cmd_headless([])
         knowledge_cases(t)
         continuing_tag_cases(t)
         model_name_cases(t)
+        model_selection_cases(t)
         server_pids_cases(t)
         ps_width_cases(t)
         client_units_cases(t)
