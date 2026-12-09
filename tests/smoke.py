@@ -13446,10 +13446,17 @@ def main():
         for _args, _want in ((("forge", "-h"), "spark forge -- "), (("forge", "audit", "x"), "spark serve -- --audit takes a count"),
                              (("forge", "token"), "spark forge -- "), (("ember", "-h"), "spark model --chat -- "),
                              (("headless", "-h"), "spark serve boot -- "), (("share", "-h"), "spark serve share -- "),
-                             (("brain", "-h"), "spark status -- "), (("forge", "--print-client"), "SITE_PEER_AI_URL="),
-                             (("serve", "--print-client"), "SITE_PEER_AI_URL="), (("forge", "--print-url"), "http")):
+                             (("brain", "-h"), "spark status -- "), (("forge", "--print-url"), "http")):
             _rc, _txt, _ = spark(*_args, extra=off)
             t.ok(_txt.startswith(_want), "spark %s: the older spelling still answers" % " ".join(_args), _txt[:120])
+        _printed = []
+        for _verb in ("forge", "serve"):
+            _rc, _txt, _ = spark(_verb, "--print-client", extra=off)
+            _printed.append(_txt)
+            t.ok(_rc == 0 and "local only" in _txt and "spark serve https" in _txt
+                 and not any(marker in _txt for marker in ("SITE_PEER_AI_URL=", "http://", "spark client ")),
+                 "spark %s --print-client: local-only advice, no plaintext join instructions" % _verb, _txt[:160])
+        t.ok(_printed[0] == _printed[1], "forge and serve --print-client print the same pairing advice")
         # the aliases run what the new words run: forge bare is the serve
         # view, brain bare is the status, forge off is the page's half
         _here = dict(off, SPARK_BASE_URL="")          # this machine's own view, not a client's
