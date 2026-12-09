@@ -2,6 +2,9 @@
 
 ## v1.117
 
+- The use-case replay in the gate requires its 45 indexed stable cases
+  to run against the recorded replies, and names a missing, stale,
+  empty or unrecorded case instead of passing without it (#188).
 - The Forge page loads again. Its login, chat and task controls respond.
 
 ## v1.116
