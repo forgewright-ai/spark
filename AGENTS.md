@@ -53,6 +53,7 @@ runner, then the 3 groups of suites side by side on each OS:
 ```sh
 sh tests/gate.sh full lint
 # every fast check over the tree, and the privacy gate over the whole tree
+python3 tests/architecture_test.py
 python3 tests/docs_test.py
 python3 tests/advisories_test.py
 python3 tests/patch_test.py
