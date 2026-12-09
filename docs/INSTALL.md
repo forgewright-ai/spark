@@ -382,17 +382,18 @@ spark mcp call notes add_note text=milk
 - `spark mcp NAME` shows one server's tools and their arguments.
 - `spark mcp call NAME TOOL KEY=VALUE` runs one tool. A value is typed
   as the tool takes it: a number, `yes` or `no`, or text. A password is
-  asked for, never typed on the line.
+  prompted for only as a tool argument, never typed on the line or
+  requested through a server's follow-up form.
   Invalid text or a value outside the tool's limits is refused before
   the tool runs.
-- A tool that changes something asks you to type `yes`, unless its
-  server is trusted and the tool says it destroys nothing. spark's own
-  programs are trusted, and `spark mcp` says which server is. `spark
-  mcp trust NAME on` trusts another, `off` takes it back. A trust by
-  hand remembers the program and what each tool said of itself. After
-  an upgrade that changes the program, or a tool that now claims to
-  destroy less, `spark check` says so and the typed `yes` is back
-  until you run `spark mcp trust NAME on` again.
+- Adding a server lets spark start it to discover its tools. It does
+  not approve a tool call. Every tool asks for a typed `yes` unless
+  its server is trusted and the tool says it destroys nothing.
+  Review the program and arguments before running `spark mcp trust
+  NAME on`; `off` takes that approval back without removing the server.
+  After a change to the program or its arguments, or if an older pin
+  did not cover how it starts, review and trust it again. A new tool
+  or one that now claims to destroy less also asks for a typed `yes`.
 - The prompt line, `spark do` and `/do` in a chat know the tools
   `spark mcp` listed last. The prompt line knows every one, and from a
   trusted server the values each takes, read from the server's own
@@ -870,7 +871,7 @@ mcp add`, `rm` and `trust`:
 | key | what | default |
 |---|---|---|
 | `MCP_SERVER_<NAME>` | a server: its program's absolute path, then its words | none |
-| `MCP_SERVER_<NAME>_TRUST` | `yes` or `no`: believe what its tools say of themselves | `yes` for spark's own programs |
+| `MCP_SERVER_<NAME>_TRUST` | `yes` with a current launch pin: believe what its tools say of themselves; `no`: opt out | not trusted |
 
 Root. spark uses `sudo` for the package manager, the hostname, the
 `render` group, Void's one service, `spark serve boot on` and `spark

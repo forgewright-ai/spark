@@ -14,7 +14,7 @@
 # name refused; where the server's rows resource names that tool with its
 # arguments, the call names one of them exactly; and a person saw the
 # step. A tool's annotations are believed only from a trusted server
-# (TRUSTED_CHAIN, or MCP_SERVER_<NAME>_TRUST=yes): there a destructive
+# (explicitly pinned with spark mcp trust NAME on): there a destructive
 # tool takes the typed yes; from any other server every tool does. No
 # terminal to type it at: refused. Every tools/call sent is one sealed
 # audit record, `mcp/call`: names and a digest, never an argument or a
@@ -65,22 +65,12 @@ ENUM_WORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")   # a choice a brie
 # PURPOSE_WORDS words at most, in this shape or none
 PURPOSE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ,.'/_:+#%-]{0,99}$")
 TRUST_SUFFIX = "_TRUST"
-# the pin a trust by hand takes (spark mcp trust NAME on): the program's
-# sha256 and each tool's flag then -- r reads, d may destroy, - neither
-# -- so an upgrade that changes the program, or a tool whose flags
-# weaken, asks the typed yes again until the person trusts it again
+# The pin records the program's sha256, its resolved path and argument
+# vector (hashed), and each tool's flag -- r reads, d may destroy, -
+# neither. A change to the launch or weaker tool flags asks again.
 PIN_SUFFIX = "_PIN"
 FLAG_ORDER = {"r": 0, "-": 1, "d": 2}     # what a flag asks: weaker is lower
-
-# The programs trusted by default: the trusted chain. A server whose
-# program, its link resolved, carries one of these names, and whose file
-# and directory only its owner or root may write, is trusted unless its
-# _TRUST key says no. A named line each, so it can be argued with.
-TRUSTED_CHAIN = (
-    "spark",          # spark itself
-    "spark-shell",    # the seat: the desktop's providers, one server a part
-    "spark-acp",      # the task verb's client
-)
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # The environment a server gets, a named line each; nothing else is passed.
 ENV_KEEP = (
@@ -109,6 +99,17 @@ ENV_KEEP = (
 # words also count at either end of a part (`apitoken`, `passwordhash`).
 CREDENTIAL_WORDS = ("password", "passphrase", "psk", "token", "secret", "pin", "code")
 CREDENTIAL_ENDS = ("password", "passphrase", "token", "secret")
+# A form can name a sensitive field in its prompt or label, not just its
+# key. Decline recognized requests before they reach any answerer.
+FORM_SENSITIVE = re.compile(
+    r"\b(?:passwords?|passphrases?|pass ?codes?|pins?|pin ?codes?|psk|otp|totp|cvv|cvc|ssn|"
+    r"authenticator|(?:seed|recovery) phrase|social security|bank account|routing number|"
+    r"(?:credit|debit|payment) ?card|(?:api|private|signing) keys?|"
+    r"(?:your|api|access|refresh|auth|session|login|bearer) tokens?|"
+    r"secret(?: key)?s?|(?:one time|recovery|backup|security|verification|2fa|mfa) (?:codes?|keys?|answers?))\b",
+    re.I)
+FORM_TYPES = ("string", "number", "integer", "boolean")
+FORM_FORMATS = (None, "email", "uri", "date", "date-time")  # MCP 2025-06-18
 
 # What a server hands on that can redraw or reorder a screen goes, beyond
 # text.printable (escapes, C0, DEL, C1, the bidi controls): a named line
@@ -139,6 +140,7 @@ PAGES_MAX = 8               # tools/list pages read, at most
 ELICIT_PER_CALL = 3         # questions a server may ask in one call
 ELICIT_PER_MINUTE = 6       # and in a minute, over every call
 ELICIT_MESSAGE_MAX = 300    # characters of its question shown
+ELICIT_FIELDS_MAX = 8       # fields presented in one question
 STRING_MAX = mcp_schema.STRING_MAX       # default when the schema names no maximum
 ARRAY_MAX = mcp_schema.ARRAY_MAX
 BRIEF_MAX = 1500            # characters of tool lines a brief carries (do's; the line's is line_block, budgeted)
@@ -168,10 +170,10 @@ USAGE = """spark mcp -- the MCP servers spark may start, and their tools
 
   The list is ~/.config/spark/mcp.env, one line a server:
   MCP_SERVER_NAME="/absolute/path words". A server not on it is never
-  started. spark's own programs, the trusted chain, are trusted; any
-  other only with spark mcp trust NAME on (spark mcp says which). A
-  tool that changes things asks you to type yes, unless a trusted
-  server says it destroys nothing.
+  started. Listing a registered server starts its program; it does
+  not approve a tool call. Every tool takes a typed yes unless its
+  server is pinned by spark mcp trust NAME on and the tool says it
+  destroys nothing.
 """
 
 
@@ -204,7 +206,8 @@ def home_short(path):
 class Spec:
     """One server on the list: its name, its argv, whether it is trusted
     and why, what keeps it from starting ('' when nothing does), and the
-    pin a trust by hand took ((program sha256, {tool: flag}), else None)."""
+    pin a trust by hand took ((program sha256, {tool: flag}, argv
+    sha256), else None)."""
     __slots__ = ("name", "argv", "trusted", "why", "problem", "pin")
 
     def __init__(self, name, argv, trusted, why, problem, pin=None):
@@ -213,10 +216,11 @@ class Spec:
 
 def program_sha(path):
     """The sha256 of the program file, '' when it cannot be read."""
-    import hashlib
     h = hashlib.sha256()
     try:
-        with open(path, "rb") as f:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return ""
             for chunk in iter(lambda: f.read(65536), b""):
                 h.update(chunk)
     except OSError:
@@ -229,23 +233,33 @@ def tool_flag(t):
     return "r" if t.read_only else ("d" if t.destructive else "-")
 
 
-def pin_value(prog_sha, tools):
-    """The _PIN line's value: the program's sha256, then tool=flag each."""
-    return " ".join([prog_sha] + ["%s=%s" % (t.name, tool_flag(t)) for t in sorted(tools, key=lambda t: t.name)])
+def launch_sha(argv):
+    """Digest of the resolved launch path and the exact words after it."""
+    return hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def pin_value(prog_sha, argv, tools):
+    """The _PIN value: program and launch digests, then tool=flag each."""
+    return " ".join([prog_sha, "launch=" + launch_sha(argv)] +
+                    ["%s=%s" % (t.name, tool_flag(t)) for t in sorted(tools, key=lambda t: t.name)])
 
 
 def parse_pin(value):
-    """(sha256, {tool: flag}) from a _PIN value, None for another shape."""
+    """(program sha, {tool: flag}, launch sha); an old pin lacks the last."""
     words = (value or "").split()
-    if not words or not re.match(r"^[0-9a-f]{64}$", words[0]):
+    if not words or not SHA256.fullmatch(words[0]):
         return None
+    prog_sha = words.pop(0)
+    launch = ""
+    if words and words[0].startswith("launch=") and SHA256.fullmatch(words[0][7:]):
+        launch = words.pop(0)[7:]
     flags = {}
-    for w in words[1:]:
+    for w in words:
         name, _, flag = w.partition("=")
-        if not TOOL_NAME.match(name) or flag not in FLAG_ORDER:
+        if not TOOL_NAME.fullmatch(name) or flag not in FLAG_ORDER or name in flags:
             return None
         flags[name] = flag
-    return words[0], flags
+    return prog_sha, flags, launch
 
 
 def weakened(pin_flag, flag):
@@ -321,61 +335,6 @@ def program_problem(prog):
     return _owned_safe(real) or _ancestors_safe(real)
 
 
-CHAIN_ORIGIN = re.compile(r"^\s*url\s*=\s*(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-                          r"forgewright-ai/([a-z-]+?)(?:\.git)?/?\s*$", re.M)
-# the [remote "origin"] section of a git config: its lines up to the next
-# section. A fork's `upstream` naming the organization is not the clone's
-# origin, and no other remote makes a clone the chain
-_ORIGIN_SECTION = re.compile(r"^\s*\[remote \"origin\"\]\s*$(.*?)(?=^\s*\[|\Z)", re.M | re.S)
-
-
-def _origin(path):
-    """The forgewright-ai repository name the git clone holding `path`
-    was cloned from (its config's remote url), or ''."""
-    d = os.path.dirname(path)
-    while True:
-        dot = os.path.join(d, ".git")
-        cfg = ""
-        if os.path.isdir(dot):
-            cfg = os.path.join(dot, "config")
-        elif os.path.isfile(dot):
-            try:
-                with open(dot, encoding="utf-8") as f:
-                    gitdir = f.read(4096).strip().split("gitdir:", 1)[-1].strip()
-                gitdir = os.path.join(d, gitdir)
-                common = gitdir
-                if os.path.isfile(os.path.join(gitdir, "commondir")):
-                    with open(os.path.join(gitdir, "commondir"), encoding="utf-8") as f:
-                        common = os.path.join(gitdir, f.read(4096).strip())
-                cfg = os.path.join(common, "config")
-            except OSError:
-                return ""
-        if cfg:
-            try:
-                with open(cfg, encoding="utf-8") as f:
-                    sec = _ORIGIN_SECTION.search(f.read(65536))
-                m = CHAIN_ORIGIN.search(sec.group(1)) if sec else None
-            except OSError:
-                return ""
-            return m.group(1) if m else ""
-        up = os.path.dirname(d)
-        if up == d:
-            return ""
-        d = up
-
-
-def chain_member(prog):
-    """The trusted chain's name `prog` carries, its link resolved, when
-    it lives in a clone of that very forgewright-ai repository (another
-    project's program of the same name, or a file of that name anywhere
-    else, is not the chain), or ''."""
-    if not os.path.isabs(prog):
-        return ""
-    real = os.path.realpath(prog)
-    base = os.path.basename(real)
-    return base if base in TRUSTED_CHAIN and _origin(real) == base else ""
-
-
 def read_list(path=None):
     """{KEY: value} of the list, the file's order; {} when there is none.
     A line of another shape refuses the file (contract 3)."""
@@ -391,7 +350,7 @@ def read_list(path=None):
 def specs(path=None):
     """[Spec] for every MCP_SERVER_<NAME> line, in the file's order."""
     kv = read_list(path)
-    out = []
+    out, shas = [], {}
     for key, val in kv.items():
         m = KEY.match(key)
         if not m or key.endswith((TRUST_SUFFIX, PIN_SUFFIX)):
@@ -405,21 +364,26 @@ def specs(path=None):
             argv[0] = os.path.realpath(argv[0])
         problem = program_problem(argv[0]) if argv else "no program"
         trust = kv.get(key + TRUST_SUFFIX, "")
-        member = chain_member(argv[0]) if argv else ""
         pin = parse_pin(kv.get(key + PIN_SUFFIX, "")) if trust == "yes" else None
-        if trust == "yes" and pin is None:
-            trusted, why = False, "not trusted: trusted before its tools were pinned -- spark mcp trust %s on" % name
-        elif trust == "yes" and argv and program_sha(argv[0]) != pin[0]:
-            trusted, why, pin = False, "not trusted: the program changed since spark mcp trust -- spark mcp trust %s on" % name, None
+        trusted, why = False, "not trusted"
+        remedy = " -- spark mcp trust %s on" % name
+        if trust == "no":
+            why = "not trusted (spark mcp trust)"
         elif trust == "yes":
-            trusted, why = True, "trusted (spark mcp trust, pinned)"
-        elif trust == "no":
-            trusted, why = False, "not trusted (spark mcp trust)"
-        elif member and not problem:
-            trusted, why = True, "trusted (the trusted chain: %s)" % member
-        else:
-            trusted, why = False, "not trusted"
-        out.append(Spec(name, argv, trusted, why, problem, pin))
+            if pin is None:
+                why = "not trusted: trusted before its tools were pinned" + remedy
+            elif not pin[2]:
+                why = "not trusted: the older pin did not cover the launch command" + remedy
+            elif launch_sha(argv) != pin[2]:
+                why = "not trusted: the launch command changed since spark mcp trust" + remedy
+            else:
+                if not problem and argv[0] not in shas:
+                    shas[argv[0]] = program_sha(argv[0])
+                if problem or shas[argv[0]] != pin[0]:
+                    why = "not trusted: the program changed since spark mcp trust" + remedy
+                else:
+                    trusted, why = True, "trusted (spark mcp trust, pinned)"
+        out.append(Spec(name, argv, trusted, why, problem, pin if trusted else None))
     return out
 
 
@@ -494,6 +458,71 @@ def secret(name, prop=None):
     return any(w in CREDENTIAL_WORDS or w.startswith(CREDENTIAL_ENDS) or w.endswith(CREDENTIAL_ENDS) for w in parts)
 
 
+def _sensitive_text(value):
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    return bool(FORM_SENSITIVE.search(re.sub(r"[^A-Za-z0-9]+", " ", words)))
+
+
+def _form_text(value):
+    """Do not coerce metadata to text or show controls or sensitive prompts."""
+    return isinstance(value, str) and scrub(value, "\t\n") == value and not _sensitive_text(value)
+
+
+def _form_labels(obj):
+    return all(k not in obj or _form_text(obj[k]) for k in ("title", "description"))
+
+
+def _form_choice(kind, value):
+    """Only a choice of this field's primitive type, safe to display."""
+    if kind == "string":
+        return _form_text(value)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value.bit_length() <= 256
+    return kind == "number" and mcp_schema.finite(value)
+
+
+def _form_schema(params):
+    """A supported, non-sensitive 2025-06-18 form, or None before UI."""
+    if (not isinstance(params, dict) or params.get("mode", "form") != "form"
+            or not _form_text(params.get("message"))):
+        return None
+    schema = params.get("requestedSchema")
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        return None
+    props = schema.get("properties")
+    if not isinstance(props, dict) or len(props) > ELICIT_FIELDS_MAX:
+        return None
+    if (not _form_labels(schema) or schema.get("writeOnly") is True
+            or schema.get("format") is not None):
+        return None
+    fields = {}
+    for name, prop in props.items():
+        if not isinstance(name, str) or not ARG_WORD.fullmatch(name) or not isinstance(prop, dict):
+            return None
+        kind = prop.get("type")
+        if (kind not in FORM_TYPES or prop.get("format") not in FORM_FORMATS
+                or prop.get("writeOnly") is True or secret(name, prop)
+                or not _form_text(name) or not _form_labels(prop)):
+            return None
+        choices = prop.get("enum")
+        if "enum" in prop and (not isinstance(choices, list) or not choices
+                               or not all(_form_choice(kind, value) for value in choices)):
+            return None
+        if "enumNames" in prop:
+            # The wire can supply friendly labels. Our prompt lists the
+            # actual values, so do not pass this annotation to validation.
+            labels = prop["enumNames"]
+            if (not isinstance(labels, list) or not isinstance(choices, list) or len(labels) != len(choices)
+                    or not all(_form_text(label) for label in labels)):
+                return None
+            prop = {k: v for k, v in prop.items() if k != "enumNames"}
+        fields[name] = prop
+    form = dict(schema, properties=fields)
+    return None if mcp_schema.problem(form, root=True) else form
+
+
 def tool_of(server, d, trusted):
     """A Tool from one tools/list entry, or None when it is not offered:
     a name not TOOL_NAME, a title not TITLE, a schema that is no object."""
@@ -556,6 +585,12 @@ class Server:
         self.gone = ""
         self.caps = {}
         argv = list(sp.argv)                 # resolved once when the list was read: the program the checks read
+        problem = program_problem(argv[0])
+        if problem:
+            raise Refused("%s: %s" % (sp.name, problem))
+        if self.trusted and (os.path.realpath(argv[0]) != argv[0] or program_sha(argv[0]) != sp.pin[0]
+                             or launch_sha(argv) != sp.pin[2]):
+            raise Refused("%s: the launch changed since spark mcp trust -- spark mcp trust %s on" % (sp.name, sp.name))
         try:
             self.p = subprocess.Popen(argv, cwd=HOME, env=env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
@@ -683,22 +718,25 @@ class Server:
             self.send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not a method spark answers"}})
 
     def _elicit(self, params):
-        """A question from the server: declined outside a tools/call (the
-        person has not seen a step yet), past ELICIT_PER_CALL or
-        ELICIT_PER_MINUTE, with nobody to ask, or when a server that is
-        not trusted asks for a credential."""
+        """Decline sensitive or unsupported forms regardless of trust.
+        Only an in-flight, interactive call with room left may ask."""
         self.asked += 1
-        params = params if isinstance(params, dict) else {}
-        schema = params.get("requestedSchema") if isinstance(params.get("requestedSchema"), dict) else {}
-        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-        if (self.ask is None or not self.calling or self.asked > ELICIT_PER_CALL
-                or (not self.trusted and any(secret(k, p) for k, p in props.items()))
-                or not _ask_room()):
+        if self.ask is None or not self.calling or self.asked > ELICIT_PER_CALL:
+            return {"action": "decline"}
+        schema = _form_schema(params)
+        if schema is None or not _ask_room():
             return {"action": "decline"}
         try:
-            return self.ask(self.name, params)
+            answer = self.ask(self.name, {"message": params["message"], "requestedSchema": schema})
         except (EOFError, KeyboardInterrupt):
             return {"action": "cancel"}
+        if isinstance(answer, dict):
+            action = answer.get("action")
+            if action == "accept" and not validate(schema, answer.get("content")):
+                return {"action": "accept", "content": answer["content"]}
+            if action == "cancel":
+                return {"action": "cancel"}
+        return {"action": "decline"}
 
     def initialize(self):
         """The handshake: PROTOCOL asked, PROTOCOL answered, or closed --
@@ -1342,29 +1380,26 @@ def ask_line(prompt):
 
 
 def _ask_at_prompt(server, params):
-    """elicitation/create answered as a question at the prompt: the
-    server's name and its message, then each field; a credential through
-    getpass, never echoed. Enter on a required field cancels."""
-    schema = params.get("requestedSchema") if isinstance(params.get("requestedSchema"), dict) else {}
-    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    """Present an already accepted non-sensitive form. Enter on a
+    required field cancels."""
+    schema = params["requestedSchema"]
+    props = schema["properties"]
     req = set(required(schema))
     sys.stderr.write("  %s asks: %s\n" % (server, short(params.get("message") or "", ELICIT_MESSAGE_MAX)))
     sys.stderr.flush()
     content = {}
-    for k, p in list(props.items())[:8]:
-        if not ARG_WORD.match(str(k)) or not isinstance(p, dict):
-            return {"action": "decline"}
+    for k, p in props.items():
         label = short(p.get("title") or k, 40)
         if isinstance(p.get("enum"), list):
             label += " (%s)" % "|".join(short(e, 20) for e in p["enum"][:8])
         elif p.get("type") == "boolean":
             label += " (yes|no)"
-        raw = getpass.getpass("  %s: " % label) if secret(k, p) else ask_line("  %s: " % label)
+        raw = ask_line("  %s: " % label)
         if raw == "":
             if k in req:
                 return {"action": "cancel"}
             continue
-        v = _typed(p, raw.strip() if not secret(k, p) else raw)
+        v = _typed(p, raw.strip())
         if _value_ok(p, v):
             return {"action": "cancel"}
         content[k] = v
@@ -1406,7 +1441,8 @@ _LINE = re.compile(r"^([a-z][a-z0-9_]{0,31})\t([a-z][a-z0-9_]{0,63})\t(t?r?y?|-)
 def tool_lines(path=None, on_list=True):
     """[(server, tool, flags, args, title)] from TOOLS_FILE, read line by
     line, never sourced: a line of another shape is dropped (a stamp line
-    among them), and so is a server no longer on the list. on_list False
+    among them), and so is a server no longer on the list. A cached tool
+    loses trust if its server no longer has a current pin. on_list False
     keeps every server: the bench's file names no server of this machine."""
     try:
         with open(path or TOOLS_FILE, encoding="utf-8", errors="replace") as f:
@@ -1414,7 +1450,7 @@ def tool_lines(path=None, on_list=True):
     except OSError:
         return []
     try:
-        on = {s.name for s in specs() if not s.problem} if on_list else None
+        on = {s.name: s.trusted for s in specs() if not s.problem} if on_list else None
     except (SystemExit, Refused):
         return []
     out = []
@@ -1427,6 +1463,8 @@ def tool_lines(path=None, on_list=True):
             continue
         if args != "-" and not all(_ARG.match(a) for a in args.split(" ")):
             continue
+        if on is not None and not on[server]:
+            flags, title = "y", "-"
         out.append((server, tool, "" if flags == "-" else flags, "" if args == "-" else args, "" if title == "-" else title))
     return out
 
@@ -1452,8 +1490,8 @@ def tool_values(path=None, on_list=True):
     """({(server, tool): purpose}, {(server, tool, arg): [(value, label)]})
     from VALUES_FILE, read line by line, never sourced: a line of another
     shape, or whose text is not printable as it stands, is dropped, and
-    so is a server no longer on the list (on_list False keeps them, as
-    tool_lines does)."""
+    so are values from a server missing a current pin (on_list False
+    keeps them, as tool_lines does)."""
     purposes, values = {}, {}
     try:
         with open(path or VALUES_FILE, encoding="utf-8", errors="replace") as f:
@@ -1461,7 +1499,7 @@ def tool_values(path=None, on_list=True):
     except OSError:
         return purposes, values
     try:
-        on = {s.name for s in specs() if not s.problem} if on_list else None
+        on = {s.name for s in specs() if not s.problem and s.trusted} if on_list else None
     except (SystemExit, Refused):
         return {}, {}
     for line in raw:
@@ -1875,7 +1913,7 @@ def _list_one(sp, verbose):
         with Server(sp).initialize() as srv:
             tools, dropped = srv.tools()
             res = srv.resources() if verbose else []
-            vals = server_values(srv, tools) if sp.trusted else {}
+            vals = server_values(srv, tools) if srv.trusted else {}
     except Refused as e:
         return [head, "  ! %s" % e.hint], stamp_lines(sp), []
     lines = [head]
@@ -1950,7 +1988,7 @@ def _merge_values(server, lines, keep=False):
     lines = list(lines)
     if keep:
         have = {tuple(l.split("\t")[1:3]) for l in lines}
-        tools = {t for srv, t, _f, _a, _ti in tool_lines() if srv == server}
+        tools = {t for srv, t, flags, _a, _ti in tool_lines() if srv == server and "t" in flags}
         for l in mine:
             p = l.split("\t")
             if len(p) == 5 and p[1] in tools and (p[1], p[2]) not in have:
@@ -1993,8 +2031,8 @@ def cmd_add(words):
     if len(words) < 2:
         return _refuse("add takes a name and a program: spark mcp add NAME /absolute/path [WORDS]")
     name, argv = words[0], words[1:]
-    if not NAME.match(name) or name.endswith(TRUST_SUFFIX.lower()):
-        return _refuse("a name is a letter, then letters, digits or _ (32 at most), not ending in _trust")
+    if not NAME.match(name) or name.endswith((TRUST_SUFFIX.lower(), PIN_SUFFIX.lower())):
+        return _refuse("a name is a letter, then letters, digits or _ (32 at most), not ending in _trust or _pin")
     bad = [w for w in argv if not re.match(r"^[^\s;`$()|&<>\"']+$", w)]
     if bad:
         return _refuse("%s cannot ride in the list: no quotes, spaces or ;`$()|&<>" % short(bad[0], 40))
@@ -2020,7 +2058,7 @@ def cmd_rm(words):
         spec(words[0])
     except Refused as e:
         return _refuse(e.hint)
-    _write(**{_key(words[0]): None, _key(words[0]) + TRUST_SUFFIX: None})
+    _write(**{_key(words[0]): None, _key(words[0]) + TRUST_SUFFIX: None, _key(words[0]) + PIN_SUFFIX: None})
     _merge_tools(words[0], [])
     _merge_values(words[0], [])
     say("* %s is off the list" % words[0])
@@ -2040,18 +2078,18 @@ def cmd_trust(words):
     if words[1] == "off":
         _write(**{_key(sp.name) + TRUST_SUFFIX: "no", _key(sp.name) + PIN_SUFFIX: None})
     else:
-        # the pin: the program as it is and each tool's flag as listed
-        # now, written with the trust; a server that does not list stays
-        # unpinned, so not trusted, and the line says so
+        # Bind the approval to the command and program that listed these
+        # tools. Do not sign off on a file or command changed in the meantime.
+        before = program_sha(sp.argv[0]) if not sp.problem else ""
         try:
             with Server(sp).initialize() as srv:
                 tools, _dropped = srv.tools()
+            if not before or before != program_sha(sp.argv[0]) or spec(sp.name).argv != sp.argv:
+                raise Refused("its launch changed while the tools were being listed")
         except Refused as e:
-            _write(**{_key(sp.name) + TRUST_SUFFIX: "yes", _key(sp.name) + PIN_SUFFIX: None})
-            say("! %s: its tools could not be listed (%s), so nothing is pinned and it is not trusted yet -- "
-                "spark mcp trust %s on again when it starts" % (sp.name, e.hint, sp.name))
+            say("! %s: no new trust saved (%s) -- spark mcp trust %s on again when it starts" % (sp.name, e.hint, sp.name))
             return 1
-        _write(**{_key(sp.name) + TRUST_SUFFIX: "yes", _key(sp.name) + PIN_SUFFIX: pin_value(program_sha(sp.argv[0]), tools)})
+        _write(**{_key(sp.name) + TRUST_SUFFIX: "yes", _key(sp.name) + PIN_SUFFIX: pin_value(before, sp.argv, tools)})
     sp = spec(words[0])
     lines, tl, vl = _list_one(sp, False)
     _merge_tools(sp.name, tl)
