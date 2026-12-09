@@ -678,6 +678,95 @@ def free_pair():
             s.close()
 
 
+def thread_client_env(env, home):
+    """A second machine: no server config, inherited bearers or shared key."""
+    cenv = {k: v for k, v in env.items() if not k.startswith(("SPARK_", "XDG_", "SITE_"))}
+    cenv.update({"HOME": home, "XDG_CONFIG_HOME": home + "/.config", "XDG_STATE_HOME": home + "/.local/state",
+                 "XDG_DATA_HOME": home + "/.local/share", "SPARK_NO_APPLY": "1", "SPARK_NO_REFRESH": "1",
+                 "SPARK_SHARE_TOKEN": home + "/unused-token", "SPARK_SHARE_URL": home + "/unused-url",
+                 "SPARK_PORT": str(free_port())})
+    cenv.update(smoke.init_env(home))
+    return cenv
+
+
+def remote_thread_cases(ok, hreq, env, url, cafile, name, token):
+    """A CA-trusted Forge and a named login bound to its exact TLS origin."""
+    auth = {"Authorization": "Bearer " + token}
+    post = dict(auth, **{"X-Spark": "1", "Origin": url})
+
+    def newest():
+        st, _, raw = hreq("GET", "/api/threads?n=1", headers=auth)
+        rows = json.loads(raw).get("threads", []) if st == 200 else []
+        return rows[0]["id"] if rows else ""
+
+    def messages(tid):
+        st, _, raw = hreq("GET", "/api/threads/" + tid, headers=auth)
+        return json.loads(raw).get("messages", []) if st == 200 else []
+
+    with tempfile.TemporaryDirectory(prefix="spark-tls-threads-") as chome:
+        cenv = thread_client_env(env, chome)
+
+        def client(*args, words=""):
+            return subprocess.run([sys.executable, SPARK, *args], input=words, capture_output=True, text=True,
+                                  env=cenv, timeout=30)
+
+        def line(words):
+            return client("line", "--cwd", chome, "--shell", "zsh", words=words)
+
+        def local_turn():
+            return [r for r in (l.split(None, 3) for l in client("history").stdout.splitlines()
+                                if re.match(r"\s+\d{4}-\d\d-\d\d-", l))
+                    if len(r) == 4 and "own-line-turn" in r[3]]
+
+        joined = client("client", url, "--ca", cafile)
+        ok(joined.returncode == 0, "the thread client trusts the fixture CA", joined.stdout + joined.stderr)
+        if joined.returncode != 0:
+            return
+        login = client("user", "login", name, "--peer", words=token + "\n")
+        account = os.path.join(chome, ".local/state/spark/account")
+        try:
+            with open(account, encoding="utf-8") as f:
+                bound = "origin=" + url in f.read().splitlines()
+        except FileNotFoundError:
+            bound = False
+        ok(login.returncode == 0 and bound, "the thread client grants the token only to the TLS origin",
+           login.stdout + login.stderr)
+        if not bound or login.returncode != 0:
+            return
+        hreq("POST", "/api/chat", {"text": "count"}, headers=post, timeout=30)
+        ntid = newest()
+        before = messages(ntid)
+        ok(bool(ntid and before), "the TLS page has a named user's thread before the client continues it")
+        if not ntid or not before:
+            return
+
+        p3 = line("?? count")
+        ok(p3.returncode == 0 and p3.stdout.startswith("answer"), "a client's ?? answers through the peer",
+           p3.stdout[:80] + p3.stderr[:120])
+        ms4 = messages(ntid)
+        ok(len(ms4) == len(before) + 2 and ms4[-2]["text"] == "count" and ms4[-2].get("mode") == "line"
+           and ms4[-1]["role"] == "assistant", "the client's turn landed on the FORGE thread (user line + answer)",
+           (len(before), len(ms4), ms4[-2:]))
+        cudir = chome + "/.local/state/spark/users"
+        cthreads = [f for _, _, fs in os.walk(cudir) for f in fs if f.endswith(".sealed")]
+        ok(not cthreads, "no thread landed in the client's own store", cthreads)
+
+        # A local '?' starts a home thread until the page makes a newer one.
+        p4 = line("? own-line-turn here")
+        p5 = line("?? and count them")
+        ms5, own = messages(ntid), local_turn()
+        ok(p4.returncode == 0 and p5.returncode == 0 and len(ms5) == len(ms4) and own and own[0][1] == "2",
+           "a client's ?? goes on with its own newest ? turn while the FORGE's newest has not moved",
+           (p5.stdout[:80], len(ms4), len(ms5), own[:2]))
+        hreq("POST", "/api/chat", {"text": "count"}, headers=post, timeout=30)
+        ptid = newest()
+        p6 = line("?? after-the-page")
+        ms6, own = messages(ptid), local_turn()
+        ok(p6.returncode == 0 and ptid != ntid and any(m.get("text") == "after-the-page" for m in ms6)
+           and own and own[0][1] == "2", "once the page moved the FORGE's newest thread, a client's ?? goes on with the FORGE's",
+           (p6.stdout[:80], ptid, [m.get("text") for m in ms6][-3:], own[:2]))
+
+
 def tls_cases(ok, spark, env, home, state, exe):
     """v1.91, the page over TLS, by hand in this scratch home: the verb's
     refusals, a pair served (the listener, its headers and gates over
@@ -788,6 +877,12 @@ def tls_cases(ok, spark, env, home, state, exe):
             ok(st == 200 and "; Secure" in hd.get("Set-Cookie", ""), "login over TLS with its own origin: 200, a Secure cookie", (st, hd.get("Set-Cookie", "")[-40:]))
             st, _, _ = hreq("POST", "/api/login", {"token": admin}, {"X-Spark": "1", "Origin": "http://127.0.0.1:%d" % port})
             ok(st == 403, "an http Origin on the https page is refused", st)
+            st, _, raw = hreq("POST", "/api/users", {"name": "threadpeer"},
+                              {"X-Spark": "1", "Authorization": "Bearer " + admin})
+            tok = json.loads(raw).get("token") if st == 200 else ""
+            ok(bool(tok), "the TLS page mints the thread client's named token", st)
+            if tok:
+                remote_thread_cases(ok, hreq, env, url, root, "threadpeer", tok)
             os.environ["SPARK_CA_FILE"] = root
             tls.HANDLER.refresh()
             try:
@@ -2190,73 +2285,26 @@ def main():
                "prune reaches alice's store and drops her stale header-only file",
                (os.path.exists(oldp), os.path.exists(hdrp)))
 
-            # one identity, every door: `??` on a CLIENT continues the
-            # newest thread on the FORGE for the logged-in user, and the
-            # turn lands THERE -- the box's prompt, the client's prompt
-            # and the page share one thread
-            chome = tempfile.mkdtemp(prefix="spark-client-")
-            cenv = {k: v for k, v in env.items() if not k.startswith(("XDG_", "SITE_", "SPARK_BASE_URL"))}
-            cenv.update({"HOME": chome, "XDG_CONFIG_HOME": chome + "/.config",
-                         "XDG_STATE_HOME": chome + "/.local/state", "XDG_DATA_HOME": chome + "/.local/share",
-                         "SITE_AI_MODEL": "none", "SITE_PEER_AI_URL": url, "SPARK_NO_REFRESH": "1"})
-            os.makedirs(chome + "/.local/state/spark", mode=0o700)
-            with open(chome + "/.local/state/spark/account", "w") as f:
-                f.write("name=ualice\ntoken=%s\n" % utoken)
-            os.chmod(chome + "/.local/state/spark/account", 0o600)
-            st, _, raw = req(url, "GET", "/api/threads?n=1", headers=ubearer)
-            ntid = json.loads(raw)["threads"][0]["id"]
-            st, _, raw = req(url, "GET", "/api/threads/" + str(ntid), headers=ubearer)
-            n_msgs = len(json.loads(raw)["messages"])
-            p3 = subprocess.run([sys.executable, SPARK, "line", "--cwd", chome, "--shell", "zsh"],
-                                input="?? count", capture_output=True, text=True, env=cenv, timeout=30)
-            ok(p3.returncode == 0 and p3.stdout.startswith("answer"),
-               "a client's ?? answers through the peer", p3.stdout[:80] + p3.stderr[:120])
-            st, _, raw = req(url, "GET", "/api/threads/" + str(ntid), headers=ubearer)
-            ms4 = json.loads(raw)["messages"]
-            ok(len(ms4) == n_msgs + 2 and ms4[-2]["text"] == "count" and ms4[-2].get("mode") == "line"
-               and ms4[-1]["role"] == "assistant",
-               "the client's turn landed on the FORGE thread (user line + answer)",
-               (n_msgs, len(ms4), ms4[-2:]))
-            cthreads = []
-            cudir = chome + "/.local/state/spark/users"
-            for _r, _d, fs in os.walk(cudir):
-                cthreads += [f for f in fs if f.endswith(".sealed")]
-            ok(not cthreads, "no thread landed in the client's own store", cthreads)
-            # #86 on a client: its own `?` lands in its own store, so its
-            # `??` goes on with that turn while the FORGE's newest thread is
-            # the one it saw then; once the page (or the box's prompt) moved
-            # the FORGE's newest, `??` goes on with the FORGE's again
-            def _cline(words):
-                return subprocess.run([sys.executable, SPARK, "line", "--cwd", chome, "--shell", "zsh"],
-                                      input=words, capture_output=True, text=True, env=cenv, timeout=30)
-
-            def _chist():
-                h = subprocess.run([sys.executable, SPARK, "history"], capture_output=True, text=True,
-                                   env=cenv, timeout=30).stdout
-                return [l.split(None, 3) for l in h.splitlines() if re.match(r"\s+\d{4}-\d\d-\d\d-", l)]
-            p4 = _cline("? own-line-turn here")
-            p5 = _cline("?? and count them")
-            st, _, raw = req(url, "GET", "/api/threads/" + str(ntid), headers=ubearer)
-            ms5 = json.loads(raw)["messages"]
-            _own = [r for r in _chist() if len(r) == 4 and "own-line-turn" in r[3]]
-            ok(p4.returncode == 0 and p5.returncode == 0 and len(ms5) == len(ms4)
-               and _own and _own[0][1] == "2",
-               "a client's ?? goes on with its own newest ? turn while the FORGE's newest has not moved",
-               (p5.stdout[:80], len(ms4), len(ms5), _chist()[:2]))
-            st, _, _ = req(url, "POST", "/api/chat", {"text": "count"},
-                           headers=dict(ubearer, **{"X-Spark": "1", "Origin": url}), timeout=30)
-            st, _, raw = req(url, "GET", "/api/threads?n=1", headers=ubearer)
-            ptid = json.loads(raw)["threads"][0]["id"]
-            p6 = _cline("?? after-the-page")
-            st, _, raw = req(url, "GET", "/api/threads/" + str(ptid), headers=ubearer)
-            ms6 = json.loads(raw)["messages"]
-            _own = [r for r in _chist() if len(r) == 4 and "own-line-turn" in r[3]]
-            ok(p6.returncode == 0 and ptid != ntid and any(m.get("text") == "after-the-page" for m in ms6)
-               and _own and _own[0][1] == "2",
-               "once the page moved the FORGE's newest thread, a client's ?? goes on with the FORGE's",
-               (p6.stdout[:80], ptid, [m.get("text") for m in ms6][-3:], _chist()[:2]))
-            import shutil as _sh2
-            _sh2.rmtree(chome, ignore_errors=True)
+            # A legacy login with no recorded origin is not sent to a remote
+            # Forge. Positive cross-machine continuation is tested over TLS.
+            with tempfile.TemporaryDirectory(prefix="spark-unbound-thread-") as chome:
+                cenv = thread_client_env(env, chome)
+                cenv.update({"SITE_AI_MODEL": "none", "SITE_PEER_AI_URL": url})
+                state2 = chome + "/.local/state/spark"
+                os.makedirs(state2, mode=0o700)
+                account = os.path.join(state2, "account")
+                with open(account, "w") as f:
+                    f.write("name=ualice\ntoken=%s\n" % utoken)
+                os.chmod(account, 0o600)
+                st, _, raw = req(url, "GET", "/api/threads?n=1", headers=ubearer)
+                tid = json.loads(raw)["threads"][0]["id"]
+                st, _, before = req(url, "GET", "/api/threads/" + tid, headers=ubearer)
+                p3 = subprocess.run([sys.executable, SPARK, "line", "--cwd", chome, "--shell", "zsh"],
+                                    input="?? count", capture_output=True, text=True, env=cenv, timeout=30)
+                st, _, after = req(url, "GET", "/api/threads/" + tid, headers=ubearer)
+                ok(p3.returncode != 0 and "token refused" in p3.stdout + p3.stderr and st == 200 and after == before,
+                   "an unbound legacy login cannot continue a remote plaintext Forge thread",
+                   (p3.returncode, p3.stdout[:80], p3.stderr[:120]))
 
             bbearer = {"Authorization": "Bearer " + btoken}
             st, _, raw = req(url, "GET", "/api/threads", headers=bbearer)
