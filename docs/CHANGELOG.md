@@ -2,6 +2,9 @@
 
 ## v1.117
 
+- A knowledge refresh whose `spark help` read timed out or returned
+  nothing keeps the top entry pending and reads it again next time,
+  instead of saving it blank (#189).
 - The use-case replay in the gate requires its 45 indexed stable cases
   to run against the recorded replies, and names a missing, stale,
   empty or unrecorded case instead of passing without it (#188).
