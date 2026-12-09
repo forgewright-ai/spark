@@ -11,9 +11,9 @@
 # one-liner, and sbom.cdx.json beside it: `spark ver --sbom`, the
 # CycloneDX bill of what this tree pins, read from the tree at the tag
 # so the bill and the code cannot disagree. Nothing is rerun here: the
-# first step refuses a tag whose commit ci.yml has not passed (the one
-# check in tests/land.sh, asked on the server whatever a workstation's
-# hook did).
+# gate refuses a tag without exact-commit CI, real isolation on Linux
+# and macOS, and CodeQL for Python and JavaScript. CI can run on the try
+# branch; the other proofs must already have passed on main.
 name: release
 on:
   push:
@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write   # gh release create, this job alone
-      actions: read     # the first step asks whether ci.yml passed
+      actions: read     # read the CI, real-isolation and CodeQL evidence
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:
@@ -80,6 +80,14 @@ jobs:
             t=$p
           done
           echo "release: $GITHUB_REF_NAME signed by a key in $from; the chain behind it verified back to ${t:-$GITHUB_REF_NAME}"
+      - name: real isolation and CodeQL passed for the signed commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tagged=$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")
+          [ "$tagged" = "$(git rev-parse 'HEAD^{commit}')" ] \
+            || { echo "release: the signed tag does not name the checked-out commit"; exit 1; }
+          python3 .github/release-proof.py "$tagged" "$GITHUB_REPOSITORY"
       - name: the tag agrees with the CHANGELOG
         run: |
           v=${GITHUB_REF_NAME#v}

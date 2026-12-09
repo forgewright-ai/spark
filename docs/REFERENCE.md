@@ -3434,14 +3434,18 @@ ssh-keygen (openssh). `get` asks for both before it clones.
    `ci.yml`, and on green moves `main` forward to the same commit. On
    red `main` is untouched: amend and run it again. The pre-push hook
    refuses `main` and a `v*` tag for a commit CI has not passed.
-2. Tag only what CI passed: `git tag -s vX.Y -m 'spark vX.Y' && git
-   push origin vX.Y`. A patch is tagged the same way by `tests/tag.sh`
-   on the machine with the second key. The tag push runs `release.yml`
-   and no test. Its
-   first step refuses a tag whose commit has no green `ci.yml` run. It
-   verifies the signature against `allowed-signers`. It checks the
-   CHANGELOG heading, and that `spark ver` says `spark X.Y` (or
-   `spark X.Y.Z`) at the tag.
+2. Before tagging, wait for `ci.yml` to pass for the exact commit.
+   Wait for that commit's `validation.yml` and `codeql.yml` runs from
+   its push to `main`. Both real isolation jobs and both CodeQL jobs
+   must pass in their workflow's latest attempt. If only part of a
+   workflow was rerun, rerun all its jobs before tagging. A scheduled
+   model run does not count.
+   Tag with `git tag -s vX.Y -m 'spark vX.Y' && git push origin vX.Y`.
+   `tests/tag.sh` tags patches the same way on the machine with the
+   second key. The tag push runs `release.yml`, which checks the
+   proofs without rerunning the tests. It verifies the signature
+   against `allowed-signers` and checks the CHANGELOG heading and
+   `spark ver` at the tag.
    Then it creates the GitHub Release with that CHANGELOG section as
    its notes and two assets. The assets
    are `get` (`releases/latest/download/get`, the one-liner) and
