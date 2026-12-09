@@ -2760,7 +2760,7 @@ def cmd_token(args):
 def cmd_onoff(sub, args=()):
     from . import site
     site.set_keys(_file=SPARK_ENV, SPARK_FORGE=sub)
-    rc = site.apply(["spark-forge", "spark.forge"])
+    rc = site.apply(["spark-forge", "spark.forge"], settings_saved=True)
     if rc:
         return rc
     return cmd_start([]) if sub == "on" else cmd_stop(args or ["--force"])

@@ -259,24 +259,28 @@ def open_private(path, flags):
     return fd
 
 
-def write_private(path, data, durable=False):
+def write_private(path, data, durable=False, *, sync_parent=None):
     """A 0600 file that was never world-readable: private temp beside the
     target, then an atomic replace. The temp's name is mkstemp's, unique
     per call: two threads of one process (the threaded server) writing
     the same path no longer collide on one pid-named temp. `durable`
-    fsyncs the temp before the replace and the directory after it: a
-    commit point (a key file) survives a power cut whole, or not at all."""
+    fsyncs the temp before the replace and attempts a directory sync
+    after it. The default directory sync is best-effort; a caller may
+    supply its own to report a post-rename error."""
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp.", dir=os.path.dirname(path) or ".")
-    os.fchmod(fd, 0o600)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            if durable:
-                f.flush()
-                os.fsync(f.fileno())
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb", closefd=False) as f:
+                f.write(data)
+                if durable:
+                    f.flush()
+                    os.fsync(f.fileno())
+        finally:
+            os.close(fd)
         os.replace(tmp, path)
         if durable:
-            sync_dir(os.path.dirname(path))
+            (sync_parent or sync_dir)(os.path.dirname(path))
     finally:
         try:
             os.remove(tmp)

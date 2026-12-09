@@ -11,12 +11,11 @@
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
 
-from . import (HOME, IS_MAC, MARK, REPO, SHARE_TOKEN, SHARE_URL, SITE_ENV, SPARK_ENV, TOKEN_FILE,
+from . import (HOME, IS_MAC, MARK, REPO, SHARE_TOKEN, SHARE_URL, SPARK_ENV, TOKEN_FILE,
                STATE_DIR, config, mem_total_gb, say)
 from . import vault
 from . import engine, packages, session, site, wire
@@ -182,12 +181,8 @@ def _write(name, user, model, keys_off=None):
     the keys decided here; and a no to the keys, KEYS=off in keys.env.
     Nothing is written before this, so a setup that stops at a question
     leaves no file and asks again."""
-    if not os.path.exists(SITE_ENV):
-        os.makedirs(os.path.dirname(SITE_ENV), exist_ok=True)
-        shutil.copy(os.path.join(REPO, "site.env.example"), SITE_ENV)
-        os.chmod(SITE_ENV, 0o600)
     keys = {"SITE_NAME": name, "SITE_USER": user, "SITE_AI_MODEL": model}
-    site.set_keys(_quiet=True, **keys)
+    site.set_keys(_quiet=True, _seed=os.path.join(REPO, "site.env.example"), **keys)
     if keys_off is not None:
         from . import keys as _keys_mod
         site.set_keys(_file=_keys_mod.KEYS_ENV, _quiet=True, KEYS="off" if keys_off else "on")
@@ -564,7 +559,7 @@ def _join(name, user, opts, yes, voice=False, own="", keys_off=None):
         site.set_keys(_file=SPARK_ENV, _quiet=True, SPARK_API_KEY_FILE=SHARE_TOKEN)
         say("ok     join         %s, the shared model" % url)
     _account(user)                                          # this user's own sealed store, no root
-    rc = site.apply(CORE_ROWS, stream=True)
+    rc = site.apply(CORE_ROWS, stream=True, settings_saved=True)
     if rc != 0:
         return rc
     _rc_line()
@@ -615,7 +610,7 @@ def _run(opts):
     waiting = _sudo(_packages_pending(), yes)
     pend = [] if os.environ.get("SPARK_NO_APPLY") else modeltab._downloads_pending(cfg)
     modeltab._announce_downloads(pend)
-    rc = site.apply(CORE_ROWS, stream=True)
+    rc = site.apply(CORE_ROWS, stream=True, settings_saved=True)
     if waiting:
         say("todo   packages     still to install: %s -- %s, then spark setup again"
             % (waiting, packages.install_line(waiting.split())))

@@ -1058,6 +1058,424 @@ def config_parity_cases(t):
                          label, repr((p.returncode, actual, p.stderr)))
 
 
+def config_writer_cases(t):
+    """Only scratch files: real setter processes, one stopped before publish."""
+    from pathlib import Path
+
+    driver = r"""
+import errno, json, os, stat, sys, time
+from pathlib import Path
+from spark import site
+path, mode, source = sys.argv[1:]
+if mode == "wait":
+    site.CONFIG_LOCK_WAIT = 0.25
+elif mode == "hold":
+    def hold(*args, **kwargs):
+        Path(path + ".ready").touch()
+        time.sleep(30)
+    site.vault.write_private = hold
+elif mode == "fail":
+    def refuse(*args, **kwargs):
+        raise OSError("fixture: no space")
+    site.vault.os.replace = refuse
+elif mode in ("temp-chmod", "temp-open"):
+    original = site.vault.tempfile.mkstemp
+    temp_fd = None
+    def create(*args, **kwargs):
+        global temp_fd
+        temp_fd, name = original(*args, **kwargs)
+        return temp_fd, name
+    def refuse(real):
+        def check(fd, *args, **kwargs):
+            if fd == temp_fd:
+                raise OSError(errno.EIO, "fixture: temp setup fault")
+            return real(fd, *args, **kwargs)
+        return check
+    site.vault.tempfile.mkstemp = create
+    if mode == "temp-chmod":
+        os.fchmod = refuse(os.fchmod)
+    else:
+        os.fdopen = refuse(os.fdopen)
+elif mode in ("apply-fail", "apply-spawn", "apply-live", "apply-only"):
+    import runpy, subprocess
+    from spark import model
+    os.environ.pop("SPARK_NO_APPLY")
+    def run(cmd, **kwargs):
+        if cmd != ["sh", os.path.join(site.REPO, "bootstrap.sh")]:
+            # A host probe can be unavailable; do not launch any subprocess
+            # from the driver, even if bootstrap's invocation changes.
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if mode in ("apply-fail", "apply-spawn"):
+            assert Path(path).read_bytes() == b"SITE_AI_MODEL=none\n"
+            with site._config_lock(path):
+                pass                       # the setter released its lock before apply
+        if mode == "apply-live":
+            assert not kwargs
+            return subprocess.CompletedProcess(cmd, 1)
+        if mode == "apply-spawn":
+            raise OSError(errno.EIO, "fixture: could not launch")
+        return subprocess.CompletedProcess(cmd, 1, "", "fixture: apply failed")
+    site.subprocess.run = run
+    model._downloads_pending = lambda cfg: []
+    if mode == "apply-only":
+        sys.exit(site.apply(()))
+    if mode == "apply-live":
+        sys.stdout.isatty = lambda: True
+        sys.exit(site.apply((), stream=True, settings_saved=True))
+    entry = os.path.join(site.REPO, "bin", "spark")
+    sys.argv = [entry, "model", "none"]
+    runpy.run_path(entry, run_name="__main__")
+    sys.exit(3)                            # the real entry point must exit
+elif mode in ("file-sync", "dir-sync", "unsupported-dir-sync"):
+    real_sync = os.fsync
+    def sync(fd):
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if directory == (mode != "file-sync"):
+            code = errno.EINVAL if mode == "unsupported-dir-sync" else errno.EIO
+            raise OSError(code, "fixture: sync fault")
+        return real_sync(fd)
+    os.fsync = sync
+elif mode == "race":
+    end = time.monotonic() + 4
+    while not Path(path + ".go").exists():
+        if time.monotonic() >= end:
+            sys.exit(2)
+        time.sleep(0.01)
+try:
+    site.set_keys(_file=path, **json.loads(source))
+finally:
+    if mode in ("temp-chmod", "temp-open"):
+        assert temp_fd is not None
+        try:
+            os.fstat(temp_fd)
+        except OSError as e:
+            assert e.errno == errno.EBADF
+        else:
+            sys.exit(4)                    # the failure left the descriptor open
+"""
+    with tempfile.TemporaryDirectory(prefix="spark-config-writer-") as root:
+        home = Path(root)
+        path = home / ".config" / "spark" / "site.env"
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": root,
+               "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".state"),
+               "XDG_DATA_HOME": str(home / ".data"), "XDG_CACHE_HOME": str(home / ".cache"),
+               "PYTHONPATH": os.path.join(REPO, "lib"), "SPARK_NO_APPLY": "1"}
+
+        def run(mode, target=path, **kv):
+            return subprocess.run(args(mode, target, **kv), env=env, capture_output=True, text=True, timeout=8)
+
+        def args(mode, target=path, **kv):
+            return [sys.executable, "-B", "-c", driver, str(target), mode, json.dumps(kv)]
+
+        p = subprocess.run([sys.executable, "-B", SPARK, "model", "none"],
+                           env=env, capture_output=True, text=True, timeout=8)
+        lock = path.with_suffix(".env.lock")
+        t.ok(p.returncode == 0 and "SITE_AI_MODEL=none" in p.stdout and path.is_file() and lock.is_file()
+             and path.read_bytes() == b"SITE_AI_MODEL=none\n"
+             and path.stat().st_mode & 0o777 == lock.stat().st_mode & 0o777 == 0o600,
+             "config writer: the real model setter saves a missing file and lock privately, without applying", p.stderr)
+
+        before = "# keep\r\nEXTRA=literal\u2028part\r\nSITE_AI_MODEL=old\r\nSITE_AI_MODEL=ignored\r\n".encode()
+        path.write_bytes(before)
+        p = run("set", SITE_AI_MODEL="none")
+        want = before.replace(b"=old", b"=none").replace(b"=ignored", b"=none")
+        t.ok(p.returncode == 0 and path.read_bytes() == want,
+             "config writer: comments, duplicate keys, CRLF and literal non-LF values survive", p.stderr)
+
+        p = run("set", SITE_AI_MODEL="first\nSECOND=fixture")
+        t.ok(p.returncode == 2 and not p.stdout and path.read_bytes() == want,
+             "config writer: a multi-line setting cannot change the file", p.stderr)
+        bad = b"EXTRA=fixture\nnot a line: hidden-fixture\n"
+        path.write_bytes(bad)
+        p = run("set", SITE_AI_MODEL="none")
+        t.ok(p.returncode == 2 and not p.stdout and "site.env:2:" in p.stderr
+             and "hidden-fixture" not in p.stderr and path.read_bytes() == bad,
+             "config writer: malformed existing content is left intact and not printed", p.stderr)
+        bad = b"EXTRA=\xff\n"
+        path.write_bytes(bad)
+        p = run("set", SITE_AI_MODEL="none")
+        t.ok(p.returncode == 2 and not p.stdout and "not UTF-8" in p.stderr and path.read_bytes() == bad,
+             "config writer: an undecodable file is not mistaken for an absent one", p.stderr)
+        path.write_bytes(want)
+        path.chmod(0)
+        try:
+            if not os.access(path, os.R_OK):
+                p = run("set", SITE_AI_MODEL="none")
+                t.ok(p.returncode != 0 and not p.stdout and "cannot read existing settings" in p.stderr
+                     and path.stat().st_mode & 0o777 == 0,
+                     "config writer: an unreadable file is not replaced", p.stderr)
+        finally:
+            path.chmod(0o600)
+        p = run("set", path.parent, SITE_AI_MODEL="none")
+        t.ok(p.returncode != 0 and not p.stdout and "cannot read existing settings" in p.stderr
+             and path.read_bytes() == want,
+             "config writer: a non-file target is refused without replacing it", p.stderr)
+        link = path.with_name("alias.env")
+        link.symlink_to(path)
+        p = run("set", link, SITE_AI_MODEL="none")
+        t.ok(p.returncode != 0 and not p.stdout and "cannot read existing settings" in p.stderr
+             and link.is_symlink() and path.read_bytes() == want,
+             "config writer: a symlink target is refused without replacing it or following it", p.stderr)
+        p = run("fail", SITE_AI_MODEL="fixture")
+        t.ok(p.returncode != 0 and not p.stdout and "could not save" in p.stderr
+             and path.read_bytes() == want and not list(path.parent.glob("site.env.tmp.*")),
+             "config writer: failed rename leaves the prior file, no temp and no success row", p.stderr)
+        for mode in ("temp-chmod", "temp-open"):
+            p = run(mode, SITE_AI_MODEL="unpublished")
+            t.ok(p.returncode == 1 and not p.stdout and "could not save" in p.stderr
+                 and "Traceback" not in p.stderr and "settings published" not in p.stderr
+                 and path.read_bytes() == want and not list(path.parent.glob("site.env.tmp.*")),
+                 "config writer: %s failure closes the descriptor, removes the temp and leaves the old bytes" % mode,
+                 repr((p.returncode, p.stderr)))
+            # A failed assertion must not leave either fixture's leak in the next case.
+            for tmp in path.parent.glob("site.env.tmp.*"):
+                tmp.unlink()
+        p = run("file-sync", SITE_AI_MODEL="unpublished")
+        t.ok(p.returncode != 0 and not p.stdout and "could not save" in p.stderr
+             and "settings published" not in p.stderr and path.read_bytes() == want
+             and not list(path.parent.glob("site.env.tmp.*")),
+             "config writer: file sync EIO happens before replacement, leaving the prior bytes", p.stderr)
+        for mode, hint in (("dir-sync", "directory sync failed"),
+                           ("unsupported-dir-sync", "directory sync is unsupported")):
+            p = run(mode, SITE_AI_MODEL="published")
+            t.ok(p.returncode != 0 and not p.stdout and "settings published" in p.stderr and hint in p.stderr
+                 and "durability is not confirmed" in p.stderr and "could not save" not in p.stderr
+                 and path.read_bytes() == want.replace(b"SITE_AI_MODEL=none", b"SITE_AI_MODEL=published"),
+                 "config writer: %s reports the published bytes but unconfirmed durability" % mode, p.stderr)
+            path.write_bytes(want)
+
+        for mode, hint in (("apply-fail", "setup failed; changes may be partly applied"),
+                           ("apply-spawn", "setup could not run to completion")):
+            path.write_bytes(b"SITE_AI_MODEL=auto\n")
+            p = run(mode)
+            t.ok(p.returncode == 1 and "settings saved, but " + hint in p.stdout and not p.stderr
+                 and ("fixture: apply failed" in p.stdout) == (mode == "apply-fail")
+                 and path.read_bytes() == b"SITE_AI_MODEL=none\n",
+                 "config writer: model setter keeps saved bytes and distinguishes %s" % mode,
+                 repr((p.returncode, p.stdout, p.stderr)))
+        p = run("apply-only")
+        t.ok(p.returncode == 1 and "setup failed" in p.stdout and "settings saved" not in p.stdout
+             and not p.stderr and path.read_bytes() == b"SITE_AI_MODEL=none\n",
+             "config writer: apply without a setter does not claim a save", p.stdout)
+        p = run("apply-live")
+        t.ok(p.returncode == 1 and "settings saved, but setup failed; changes may be partly applied" in p.stdout
+             and "(see above)" in p.stdout and not p.stderr
+             and path.read_bytes() == b"SITE_AI_MODEL=none\n",
+             "config writer: the live apply path also reports saved settings without capturing process output",
+             repr((p.returncode, p.stdout, p.stderr)))
+        path.write_bytes(want)
+
+        with subprocess.Popen(args("hold", SITE_AI_MODEL="other"), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as holder:
+            marker = Path(str(path) + ".ready")
+            end = time.monotonic() + 4
+            while not marker.is_file() and holder.poll() is None and time.monotonic() < end:
+                time.sleep(0.02)
+            try:
+                p = run("wait", SITE_AI_MODEL="contender")
+                t.ok(marker.is_file() and p.returncode != 0 and not p.stdout and "another writer" in p.stderr
+                     and path.read_bytes() == want,
+                     "config writer: a competing writer times out while the old snapshot is still visible", p.stderr)
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                out, err = holder.communicate(timeout=5)
+            p = run("set", SITE_AI_MODEL="auto")
+            t.ok(holder.returncode == -signal.SIGKILL and not out and not err and p.returncode == 0
+                 and path.read_bytes() == want.replace(b"SITE_AI_MODEL=none", b"SITE_AI_MODEL=auto"),
+                 "config writer: a killed saver leaves the file alone and its successor can save", p.stderr)
+
+        both = [subprocess.Popen(args("race", **{"FIXTURE_%d" % i: str(i)}), env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(6)]
+        try:
+            Path(str(path) + ".go").touch()
+            replies = [p.communicate(timeout=8) for p in both]
+            t.ok(all(p.returncode == 0 for p in both) and all("ok " in out and not err for out, err in replies)
+                 and {x for x in path.read_bytes().split(b"\n") if x.startswith(b"FIXTURE_")}
+                 == {("FIXTURE_%d=%d" % (i, i)).encode() for i in range(6)},
+                 "config writer: six simultaneous updates keep every distinct setting", repr(replies))
+        finally:
+            for p in both:
+                if p.poll() is None:
+                    p.kill()
+                    p.communicate(timeout=5)
+
+
+def config_seed_cases(t):
+    """Bootstrap only in dry-run; actual writes stay under test homes."""
+    from pathlib import Path
+
+    driver = """
+import errno, sys, time
+from pathlib import Path
+from spark import site
+mode, path, template = sys.argv[1:]
+if mode == "update":
+    write = site.vault.write_private
+    def hold(*args, **kwargs):
+        Path(path + ".ready").touch()
+        end = time.monotonic() + 6
+        while not Path(path + ".release").exists():
+            if time.monotonic() >= end:
+                sys.exit(2)
+            time.sleep(0.01)
+        return write(*args, **kwargs)
+    site.vault.write_private = hold
+    site.set_keys(_file=path, _quiet=True, SITE_AI_MODEL="none", SITE_AI_BUDGET="37")
+else:
+    if mode == "waiting-seed":
+        lock = site.fcntl.flock
+        def observe(fd, op):
+            try:
+                return lock(fd, op)
+            except OSError as error:
+                if error.errno in (errno.EAGAIN, errno.EACCES):
+                    Path(path + ".waiting").touch()
+                raise
+        site.fcntl.flock = observe
+    print("created" if site.set_keys(_file=path, _seed=template, _quiet=True) else "kept")
+"""
+    with tempfile.TemporaryDirectory(prefix="spark-config-seed-") as root:
+        root = Path(root)
+        bins = root / "stub-bin"
+        bins.mkdir()
+        for name in ("sudo", "curl", "systemctl", "loginctl", "launchctl", "brew",
+                     "apt", "apt-get", "dpkg-query", "pacman", "xbps-install", "dnf", "zypper", "rpm"):
+            stub = bins / name
+            stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            stub.chmod(0o700)
+
+        def env_for(home):
+            home.mkdir(exist_ok=True)
+            env = {"PATH": str(bins) + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+                   "HOME": str(home), "SHELL": "/bin/sh", "XDG_CONFIG_HOME": str(home / ".config"),
+                   "XDG_STATE_HOME": str(home / ".state"), "XDG_DATA_HOME": str(home / ".data"),
+                   "XDG_CACHE_HOME": str(home / ".cache"), "PYTHONPATH": os.path.join(REPO, "lib"),
+                   "SPARK_NO_APPLY": "1", "SITE_AI_MODEL": "none", "SPARK_SERVICE": "none", "SPARK_FORGE": "off",
+                   "SPARK_OS_RELEASE": str(root / "no-release"), "SPARK_SYSFS_DRM": str(root / "no-drm"),
+                   "SPARK_TERMINAL_DOMAIN": str(root / "no-terminal.plist")}
+            env.update(init_env(str(root)))
+            for leaf in ("CONSOLE_UNIT", "RC_LOCAL", "CONSOLE_SETUP", "VCONSOLE", "RCCONF", "MOTD",
+                         "ISSUE", "UNAME_MOTD", "GRUB_DROPIN", "DEFAULT_GRUB", "GETTY_CONF",
+                         "MKINITCPIO_D", "CMDLINE_DROPIN"):
+                env["SPARK_ETC_" + leaf] = str(root / "no-etc" / leaf)
+            return env
+
+        home = root / "boot"
+        env = env_for(home)
+        cfg = home / ".config" / "spark"
+        boot = ["sh", os.path.join(REPO, "bootstrap.sh"), "--dry-run"]
+        p = subprocess.run(boot, env=env, capture_output=True, text=True, timeout=30)
+        t.ok(p.returncode == 0 and not cfg.exists()
+             and bool(re.search(r"^would +site +create .* from site.env.example$", p.stdout, re.M))
+             and bool(re.search(r"^would +spark.env +create .* from spark.env.example$", p.stdout, re.M)),
+             "config seed: dry-run plans both templates without writing settings or locks", p.stdout + p.stderr)
+        cfg.mkdir(parents=True, exist_ok=True)
+        site_path = cfg / "site.env"
+        site_path.write_bytes(b"SITE_AI_MODEL=none\n")
+        site_path.chmod(0o644)
+        p = subprocess.run(boot, env=env, capture_output=True, text=True, timeout=30)
+        t.ok(p.returncode == 0 and site_path.stat().st_mode & 0o777 == 0o644
+             and site_path.read_bytes() == b"SITE_AI_MODEL=none\n" and not list(cfg.glob("*.lock")),
+             "config seed: dry-run does not chmod an existing settings file", p.stdout + p.stderr)
+
+        example = Path(REPO, "site.env.example")
+        spark_example = Path(REPO, "home", ".config", "spark", "spark.env.example")
+        # Exercise just bootstrap's actual seed helper and its call. No
+        # later bootstrap row, package action or service runs here.
+        boot_source = Path(REPO, "bootstrap.sh").read_text(encoding="utf-8")
+        begin = boot_source.index("\nseed_env() ")
+        end = boot_source.index("\n# spark.env:", begin)
+        seed_shell = """REPO=$1
+MODE=apply
+. "$REPO/lib/env.sh"
+need() { return 0; }
+ok() { printf '%s %s\n' "$1" "$2"; }
+""" + boot_source[begin:end]
+        caller = root / "caller"
+        package = caller / "spark"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text(
+            'from pathlib import Path\nPath("ordinary-import-marker").touch()\n', encoding="utf-8")
+        shell_home = root / "bootstrap-seed"
+        shell_env = dict(env_for(shell_home), PYTHONPATH=str(caller))
+        p = subprocess.run(["sh", "-eu", "-c", seed_shell, "seed-fixture", REPO],
+                           cwd=caller, env=shell_env, capture_output=True, text=True, timeout=8)
+        shell_saved = shell_home / ".config" / "spark" / "site.env"
+        t.ok(p.returncode == 0 and p.stdout == "site created\n" and not p.stderr
+             and not (caller / "ordinary-import-marker").exists()
+             and shell_saved.read_bytes() == example.read_bytes(),
+             "config seed: bootstrap uses the checkout package, not the caller directory or PYTHONPATH",
+             p.stdout + p.stderr)
+
+        def cmd(mode, path, template=example):
+            return [sys.executable, "-B", "-c", driver, mode, str(path), str(template)]
+
+        def seed(path, template=example):
+            return subprocess.run(cmd("seed", path, template), env=env, capture_output=True, text=True, timeout=8)
+
+        missing = cfg / "spark.env"
+        p = seed(missing, spark_example)
+        t.ok(p.returncode == 0 and p.stdout == "created\n" and missing.read_bytes() == spark_example.read_bytes()
+             and missing.stat().st_mode & 0o777 == 0o600,
+             "config seed: spark.env gets the exact example bytes in a private atomic publication", p.stdout + p.stderr)
+        ino = site_path.stat().st_ino
+        p = seed(site_path)
+        t.ok(p.returncode == 0 and p.stdout == "kept\n" and site_path.read_bytes() == b"SITE_AI_MODEL=none\n"
+             and site_path.stat().st_ino == ino and site_path.stat().st_mode & 0o777 == 0o600,
+             "config seed: existing user settings are not rewritten, only safely made private", p.stdout + p.stderr)
+        owner = root / "owner"
+        owner.write_bytes(b"SITE_AI_MODEL=none\n")
+        owner.chmod(0o644)
+        for name, link in (("symlink", lambda dest: dest.symlink_to(owner)), ("hardlink", lambda dest: os.link(owner, dest))):
+            unsafe = cfg / (name + ".env")
+            link(unsafe)
+            p = seed(unsafe)
+            t.ok(p.returncode != 0 and not p.stdout and owner.stat().st_mode & 0o777 == 0o644
+                 and owner.read_bytes() == b"SITE_AI_MODEL=none\n" and os.path.samefile(unsafe, owner),
+                 "config seed: a %s cannot redirect chmod or publication" % name, p.stdout + p.stderr)
+
+        fresh_home = root / "setup"
+        p = subprocess.run([sys.executable, "-B", SPARK, "setup", "--yes"], env=env_for(fresh_home),
+                           capture_output=True, text=True, timeout=30)
+        saved = fresh_home / ".config" / "spark" / "site.env"
+        t.ok(p.returncode == 0 and "ok     site         SITE_NAME=" in p.stdout and saved.exists()
+             and saved.read_text(encoding="utf-8").startswith("# spark site configuration")
+             and "SITE_AI_MODEL=none\n" in saved.read_text(encoding="utf-8")
+             and "SITE_AI_BUDGET=60\n" in saved.read_text(encoding="utf-8")
+             and not saved.with_name("spark.env").exists(),
+             "config seed: noninteractive no-apply setup keeps the documented defaults and receipt", p.stdout + p.stderr)
+
+        def reached(path, proc):
+            end = time.monotonic() + 4
+            while not path.exists() and proc.poll() is None and time.monotonic() < end:
+                time.sleep(0.01)
+            return path.exists()
+
+        target = cfg / "race.env"
+        with subprocess.Popen(cmd("update", target), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as setter:
+            read_before = reached(Path(str(target) + ".ready"), setter)
+            with subprocess.Popen(cmd("waiting-seed", target), env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as initializer:
+                try:
+                    queued = reached(Path(str(target) + ".waiting"), initializer)
+                    unpublished = not target.exists()
+                    Path(str(target) + ".release").touch()
+                    init_out, init_err = initializer.communicate(timeout=8)
+                    write_out, write_err = setter.communicate(timeout=8)
+                finally:
+                    for proc in (initializer, setter):
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate(timeout=5)
+                t.ok(read_before and queued and unpublished and setter.returncode == initializer.returncode == 0
+                     and init_out == "kept\n" and not (init_err or write_err or write_out)
+                     and target.read_bytes() == b"SITE_AI_MODEL=none\nSITE_AI_BUDGET=37\n",
+                     "config seed: a waiting initializer re-reads under the setter lock and keeps user values",
+                     repr((init_out, init_err, write_out, write_err)))
+
+
 def read_timing_cases(t):
     """A fake clock separates setup, discarded chunks and kept output."""
     import io
@@ -4582,9 +5000,11 @@ def client_units_cases(t):
         def get(self, key, default=""):
             return default
 
+    peer = "http://192.0.2.10:8081"
     for shape in ("systemd", "launchd", "runit"):
         home = tempfile.mkdtemp(prefix="spark-client-units-")
         calls = []
+        settings = []
         unitdir = os.path.join(home, ".config", "systemd", "user")
         agents = os.path.join(home, "Library", "LaunchAgents")
         os.makedirs(unitdir)
@@ -4605,10 +5025,14 @@ def client_units_cases(t):
             def run(argv, **kw):
                 calls.append(" ".join(argv))
 
+        def apply(rows, stream=False, *, settings_saved):
+            settings.append(("apply", stream, settings_saved))
+            return 0
+
         patches = [(_si, "HOME", home), (_si, "IS_MAC", shape == "launchd"), (_en, "IS_MAC", shape == "launchd"),
                    (_si, "init_shape", lambda: "runit" if shape == "runit" else "systemd"),
                    (_en, "_runit", lambda: shape == "runit"),
-                   (_si, "set_keys", lambda *a, **k: None), (_si, "apply", lambda rows: 0),
+                   (_si, "set_keys", lambda **kv: settings.append(("save", kv))), (_si, "apply", apply),
                    (_si, "say", lambda line: calls.append("say " + line)), (_si, "subprocess", Sub),
                    (_cf, "load", lambda: Cfg()), (_wi, "forget_peer", lambda: None), (_wi, "drop_cache", lambda: None),
                    (_wi, "plain", lambda cfg, probe=False: True), (_en, "own_pids", lambda cfg: []),
@@ -4619,10 +5043,13 @@ def client_units_cases(t):
         try:
             for o, k, v in patches:
                 setattr(o, k, v)
-            rc = _si.cmd_client(["http://192.0.2.10:8081"])
+            rc = _si.cmd_client([peer])
         finally:
             for o, k, v in saved:
                 setattr(o, k, v)
+        t.ok(settings == [("save", {"SITE_PEER_AI_URL": peer, "SITE_AI_MODEL": "none"}),
+                          ("apply", False, True)],
+             "client: settings are saved before apply on " + shape, repr(settings))
         said = "say * the check that ran here is stopped" in calls
         if shape == "systemd":
             gone = not os.path.lexists(os.path.join(unitdir, "spark-check.timer")) \
@@ -14957,6 +15384,8 @@ site.cmd_headless([])
     def part_tree():
         import pty
         config_parity_cases(t)
+        config_writer_cases(t)
+        config_seed_cases(t)
             # ---- end of the v1.41 block ------------------------------------------
 
         # spark reveal: piped it is an exact copy (bytes, no pacing); at a
