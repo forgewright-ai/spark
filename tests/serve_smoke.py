@@ -509,12 +509,18 @@ def main():
         ok(kept() == before, "no model: serve on keeps nothing (spark.env untouched)", kept())
         rc, out, err = spark("serve", "on", extra={"SPARK_ENGINE_DIR": tmp + "/nope"})
         ok(rc == 78 and "spark update" in err, "no engine: exit 78 naming spark update", err)
+        def local_join_hint(text):
+            return ("local only" in text and "spark serve https" in text
+                    and not any(x in text for x in ("http://", "SITE_PEER_AI_URL=", "spark client ",
+                                                     "spark user add", "spark user login", "scp")))
+
         rc, out, _ = spark("serve", "--print-client")
-        ok(rc == 0 and ("SITE_PEER_AI_URL=" + furl) in out and "spark user add NAME" in out and "scp" not in out,
-           "--print-client, an older spelling: the page's URL and a user, no scp", out)
+        ok(rc == 0 and local_join_hint(out),
+           "--print-client: local only; configure HTTPS instead of publishing plaintext join steps", out)
         rc, out, _ = spark("serve", "--login")
-        ok(rc == 0 and out.splitlines()[0] == furl + "/login" and ("spark client " + furl) in out,
-           "serve --login: the page's login URL, then how another machine joins", out)
+        link, _, rest = out.partition("\n")
+        ok(rc == 0 and link == furl + "/login" and local_join_hint(rest),
+           "serve --login: local login URL, then HTTPS guidance and no plaintext join steps", out)
         rc, out, _ = spark("serve", "--login", extra={"SITE_AI_MODEL": "none", "SITE_PEER_AI_URL": "http://192.0.2.10:8081"})
         ok(rc == 0 and "a client of 192.0.2.10:8081" in out and "spark serve --login there" in out
            and "spark client " not in out.replace("spark client off", ""),
