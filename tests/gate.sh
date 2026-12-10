@@ -266,6 +266,7 @@ group_lint() {
     printf '== static\n'
     static
     tree_privacy
+    run architecture_test.py "$PY" tests/architecture_test.py
     run docs_test.py "$PY" tests/docs_test.py
     run advisories_test.py "$PY" tests/advisories_test.py
     run patch_test.py "$PY" tests/patch_test.py

@@ -3,24 +3,36 @@
 ## Engineering improvement roadmap
 
 The assessment baseline is `6f268ed003b6f80b0d98a70b4afc0b797eb6f8ca`.
-The work is approved. None of these arcs has landed yet. This section
-tracks the work and its proof. A green check for a different commit,
-or a skipped check on this commit, is not proof.
+The work is approved. Individual changes have landed. The status below
+distinguishes those changes from the checks that close each arc. A
+green check for a different commit, or a skipped check on this
+commit, is not proof.
 
 ### A0. Restore the browser
 
-In progress (F1). Keep the present page and repair its startup.
+The startup repair (F1) landed in `01b5955` (#177). Chromium drove
+the real browser against a local stub, not a live model. Keep the
+present page and its startup gate.
 Done when every shipped script parses and the page starts in a real
 browser, logs in, streams a reply and withholds an unapproved action.
 The startup gate must fail on a deliberately broken fixture.
 
 ### A1. Set the trust boundaries
 
-In progress (F2 and F4); F3, F6, F10 and F11 are pending. Bind a
-model credential to its destination and kind. Keep model removal in
-its own directory and protect both selected models. Keep cleartext
-administration local; give authenticated remote access a deliberate
-secure path. Separate server trust, tool approval and secret entry.
+MCP trust (F6) landed in `f8a610a` (#183), credential origin binding
+(F2) in `4a24d71` (#182), and stop-first model removal (F4) in
+`add2a92` (#181). Remote HTTPS and admin-only host stats (F3
+and F10) landed in `af4e906` (#193). Destination accounting (F11)
+landed in `d795de6` (#198). It groups recorded model request bytes by
+normalized destination and keeps the host report admin-only. An
+observed HTTP response does not prove the whole body was read.
+Activity records use fixed completion and failure labels.
+
+Bind a model credential to its destination and kind. Keep model
+removal in its own directory and protect both selected models. Keep
+cleartext administration local; give authenticated remote access a
+deliberate secure path. Separate server trust, tool approval and
+secret entry.
 Decide which activity a named user may see. Count sends by their
 actual destination.
 
@@ -30,10 +42,18 @@ not. The browser checks depend on A0.
 
 ### A2. Require release evidence
 
-In progress (F5); the release checks and inventory work (F9 and F13)
-are pending. Default setup requires a verified tag; deliberate
-developer setup stays separate. Define the checks required for a
-change and bind the shipped assets to the reviewed source.
+Release checks landed in `86ac394` (#180), the signed default
+installer (F5) in `bb96af2` (#179), and independent asset
+verification (F13) in `3965c68` (#187). Runtime advisory triage
+landed in `8349055` (#186). The Linux isolation job now refreshes
+its package index before installing build dependencies (`d36fd4a`,
+#195). The widget test waits for actual hook startup (`1e09a0a`,
+#197). Workflow checks do not establish a published release or a
+fresh user walkthrough.
+
+Default setup requires a verified tag; deliberate developer setup
+stays separate. Define the checks required for a change and bind the
+shipped assets to the reviewed source.
 
 Done when an unverified install leaves no runnable new tree, an
 independent check verifies the release artifacts, and the required
@@ -42,8 +62,18 @@ existing signatures, hashes, and software inventory.
 
 ### A3. Bound work and recover cleanly
 
-Pending (F7 and F8). Use the destination rules from A1. Bound reply
-size and time; recover a held slot on disconnect, timeout or error.
+Explicit model selection (F8) landed in `808d168` with its isolated
+fixture in `21ce31a` (#184). The help cache now retries incomplete
+reads (`1c60545`, #185). Durable settings writes (F8) landed in
+`41720a0` (#194); tests use temporary data and do not prove recovery
+after power loss. Response bounds (F7) landed in `e0a0d6b` (#196),
+after the remote transport changes. They bound the upstream body
+after headers, not DNS, connection setup, headers or a blocked
+write to the reader. Native fixtures passed; live-engine interruption
+checks remain open.
+
+Use the destination rules from A1. Bound reply size and time; recover
+a held slot on disconnect, timeout or error.
 Serialize configuration writes and report when a saved change did
 not apply. Do not silently load a different explicitly chosen model.
 
@@ -53,7 +83,10 @@ and storage failure on the supported paths.
 
 ### A4. Prove model and user journeys
 
-Pending (F9). Baseline measurement can start independently. Before
+The model harness now requires an explicit verdict (`0123151`,
+#176), and the stable replay gate landed in `2652066` (#178).
+Matched live-model runs and a fresh user walkthrough are pending
+(F9). Baseline measurement can start independently. Before
 expanding claims, compare real held-out tasks for the same engine,
 model, platform and inputs. Record incorrect actions, grounding,
 clarification, recovery, latency and memory. Distinguish replay from
@@ -65,9 +98,13 @@ tested trust and execution paths from A0 through A3.
 
 ### A5. Simplify the boundaries the evidence identifies
 
-Pending (F11 and F12). Pursue small removals and separations after
-the contract tests and measurements are in place. Keep the shell
-grammar, established configuration formats and light runtime.
+The destination accounting change (F11) is tracked under A1.
+This change adds a narrow gate (F12) for direct imports and tests
+the private Forge adapters with fixtures. Transitive dependencies
+and measured regressions remain open. Pursue small removals and
+separations after the contract tests and measurements are in place.
+Keep the shell grammar, established configuration formats and light
+runtime.
 
 Done when focused checks prevent wrong-way dependencies, the user
 journeys still work, and measurements show no regression. Do not
