@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.119
+
+- Upstream replaced the file under its name; voice is refused until the
+  pinned hash is renewed. This release renews it, and `spark voice on`
+  downloads the voice again (#205).
+
 ## v1.118
 
 - `spark steps --preflight` reports whether a tool catalog fits and

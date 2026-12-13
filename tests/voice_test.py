@@ -333,7 +333,7 @@ total = sum(p["size"] for p in ps) / 1e6
 check("voice.env: about 600 MB in all on this machine (%d MB)" % total, 570 < total < 620)
 mouth = [p for p in ps if p["name"] == "mouth"][0]
 check("voice.env: the mouth is Kokoro's full-precision export (model.onnx), 350 MB",
-      mouth["url"].endswith("/kokoro-multi-lang-v1_0.tar.bz2") and mouth["size"] == 349906910, mouth)
+      mouth["url"].endswith("/kokoro-multi-lang-v1_0.tar.bz2") and mouth["size"] == 349886476, mouth)
 check("threads: 8 from 8 cores up, else the cores, at least 2",
       [voice.threads(n) for n in (16, 10, 8, 6, 4, 2, 1)] == [8, 8, 8, 6, 4, 2, 2]
       and voice.THREADS == voice.threads(os.cpu_count()))
@@ -415,6 +415,36 @@ try:
 except voice.VoiceError as e:
     refused = str(e)
 check("fetch: a size mismatch is refused before the sha256", "the wrong size" in refused and not leftovers(), refused)
+
+# upstream replaced a file under its name: the pinned hash renewed for the
+# new copy fetches it, and the same file one byte off is refused whole
+RENEWED = tarball("renewed.tar.bz2", [("kokoro/model.onnx", "file", b"m"), ("kokoro/voices.bin", "file", b"v")])
+renewed = fetch_pins(VOICE_MOUTH=row(RENEWED))
+renewed_mouth = [x for x in voice.parts(renewed) if x["name"] == "mouth"][0]
+KEPT = os.path.join(ROOT, "kept-voice")
+shutil.copytree(VDIR, KEPT, symlinks=True)
+shutil.rmtree(VDIR, ignore_errors=True)
+got = voice.fetch(None, renewed, out=lambda s: None)
+took = "mouth" in got and voice.installed(renewed_mouth) and not leftovers()
+shutil.rmtree(os.path.join(VDIR, "mouth"))
+os.remove(os.path.join(VDIR, "mouth.sha"))
+with open(RENEWED, "rb") as f:
+    whole = f.read()
+whys = []
+for off in (whole + b"\0", whole[:-1] + bytes([whole[-1] ^ 1])):
+    with open(RENEWED, "wb") as f:
+        f.write(off)
+    try:
+        voice.fetch(None, renewed, out=lambda s: None)
+        whys.append("")
+    except voice.VoiceError as e:
+        whys.append(str(e))
+check("fetch: a renewed pinned hash takes the new file; one byte off is refused, nothing kept",
+      took and "the wrong size (%d bytes, not %d)" % (len(whole) + 1, len(whole)) in whys[0]
+      and "damaged" in whys[1] and not os.path.exists(os.path.join(VDIR, "mouth"))
+      and not os.path.exists(os.path.join(VDIR, "mouth.sha")) and not leftovers(), (took, whys, leftovers()))
+shutil.rmtree(VDIR, ignore_errors=True)
+os.rename(KEPT, VDIR)
 
 for label, members in (
         ("a `..` member", [("kokoro/model.int8.onnx", "file", b"m"), ("kokoro/../../evil", "file", b"x")]),
