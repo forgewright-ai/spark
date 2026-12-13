@@ -81,7 +81,7 @@ _spark_complete() {
         setup)   words="--yes --model --engine --name --user --no-serve" ;;
         user)    words="list add remove login logout token claim status" ;;
         mcp)     words="add rm trust call read status $(_spark_mcp_names)" ;;
-        steps)   words="--about" ;;
+        steps)   words="--about --preflight" ;;
         *)       return 0 ;;
     esac
     COMPREPLY=($(compgen -W "$words" -- "$cur"))

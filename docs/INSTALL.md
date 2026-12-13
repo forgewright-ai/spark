@@ -414,6 +414,11 @@ spark mcp call notes add_note text=milk
   missing without proposing the other changes. An ambiguous target gets
   a question. The caller still checks current targets before running.
   The model also sees up to 160 characters of each tool's description.
+- `spark steps --preflight < tools.json` checks that catalog before
+  you ask anything. It reports input bytes, plannable and dropped
+  tools, and the projected brief's character count as JSON. Exit 0
+  means the catalog fits; exit 2 means it cannot be used as supplied.
+  It does not contact a model or start a provider.
 
 For `spark edit`, `--at N` and `--sel A B` use UTF-8 byte boundaries.
 An offset inside a character is refused. With `--thread`, each question

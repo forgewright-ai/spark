@@ -75,7 +75,7 @@ _spark() {
             setup)   comp=(--yes --model --engine --name --user --no-serve) ;;
             user)    comp=(list add remove login logout token claim status) ;;
             mcp)     comp=(add rm trust call read status ${(f)"$(_spark_mcp_names)"}) ;;
-            steps)   comp=(--about) ;;
+            steps)   comp=(--about --preflight) ;;
         esac
     fi
     (( ${#comp} )) && compadd -- "${comp[@]}"

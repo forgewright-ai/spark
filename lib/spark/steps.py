@@ -36,12 +36,15 @@ USAGE = """spark steps -- the tool calls that do what you say (tools on stdin)
 
   spark steps <words>          the steps for the words, from the tools
                                on stdin: an MCP tools/list result
+  spark steps --preflight      check that same catalog without a model
   --about TEXT                 what the caller knows now ("the sound
                                is muted")
   --                           the rest are words, not options
 
   The list may offer up to 256 tools. A larger list is refused.
   Each description sends up to 160 characters to explain its tool.
+  Preflight prints JSON: input bytes, plannable and dropped tools,
+  projected brief characters, and the limits. Exit 0 if ready, 2 if not.
 
   Prints one JSON object: "answer" (an answer or clarification),
   "steps" (each {"name", "arguments"}) and "refused" (a step that did
@@ -104,15 +107,24 @@ class PlanningTool:
 
     @classmethod
     def from_mcp(cls, data):
+        return cls.project(data)[0]
+
+    @classmethod
+    def project(cls, data):
+        """The same projection used by planning, with a fixed refusal reason."""
         tool = mcp.tool_of("", data, False)
         if tool is None:
-            return None
+            return None, "invalid_tool"
         required = set(mcp.required(tool.schema))
-        properties = {k: p for k, p in (tool.schema.get("properties") or {}).items()
+        props = tool.schema.get("properties") or {}
+        properties = {k: p for k, p in props.items()
                       if not mcp.secret(k, p) and wire.tool_value_supported(p)}
-        if not required.issubset(properties):
-            return None
-        return cls(tool, properties, required, data.get("description", ""))
+        missing = required - properties.keys()
+        if missing:
+            reason = ("required_credential" if any(mcp.secret(k, props.get(k)) for k in missing)
+                      else "required_unsupported")
+            return None, reason
+        return cls(tool, properties, required, data.get("description", "")), None
 
     def brief(self):
         """One tool line, with square brackets around optional arguments."""
@@ -131,22 +143,79 @@ class PlanningTool:
         return " ".join(parts) + (" -- " + meaning if meaning else "")
 
 
-def offered(data):
-    """The unique plannable tools in provider order, and how many entries
-    were skipped. An oversized catalog cannot yield a partial plan."""
+def _catalog(data, *, stop_at_limit=True):
+    """The unique plannable tools in provider order and a reason per drop."""
     raw = data.get("tools") if isinstance(data, dict) else data
     if not isinstance(raw, list):
         raise ValueError("the tools are an MCP tools/list result, or its list")
-    tools, dropped = {}, 0
+    tools, dropped = {}, {}
     for entry in raw:
-        tool = PlanningTool.from_mcp(entry)
-        if tool is None or tool.name in tools:
-            dropped += 1
+        tool, reason = PlanningTool.project(entry)
+        if tool is not None and tool.name in tools:
+            reason = "duplicate_name"
+        if reason:
+            dropped[reason] = dropped.get(reason, 0) + 1
             continue
-        if len(tools) == STEPS_TOOLS_MAX:
+        if stop_at_limit and len(tools) == STEPS_TOOLS_MAX:
             raise ValueError("the tools exceed the limit of %d -- send fewer" % STEPS_TOOLS_MAX)
         tools[tool.name] = tool
     return list(tools.values()), dropped
+
+
+def offered(data):
+    """The planner refuses an oversized catalog rather than planning a subset."""
+    tools, dropped = _catalog(data)
+    return tools, sum(dropped.values())
+
+
+def _read_catalog():
+    return sys.stdin.buffer.read(STEPS_IN_MAX + 1)
+
+
+def _decode_catalog(raw):
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
+def _brief(tools):
+    return "\n".join(t.brief() for t in tools)
+
+
+def _preflight(args):
+    """Report only counts and fixed labels; never resolve a model or run tools."""
+    limits = {"input_bytes": STEPS_IN_MAX, "plannable_tools": STEPS_TOOLS_MAX, "brief_chars": STEPS_BRIEF_MAX}
+    report = {"status": "refused", "reason": None, "exceeded_limits": [], "limits": limits,
+              "input_bytes": None, "input_bytes_exact": None, "plannable_tools": None,
+              "dropped_tools": None, "dropped_reasons": None, "brief_chars": None}
+
+    def finish(reason=None):
+        report.update(status="ready" if reason is None else "refused", reason=reason)
+        sys.stdout.write(json.dumps(report) + "\n")
+        return 0 if reason is None else 2
+
+    if args:
+        return finish("unexpected_arguments")
+    if sys.stdin.isatty():
+        return finish("catalog_needed")
+    raw = _read_catalog()
+    exact = len(raw) <= STEPS_IN_MAX
+    report.update(input_bytes=len(raw), input_bytes_exact=exact)
+    if not exact:
+        report["exceeded_limits"].append("input_bytes")
+        return finish("limit_exceeded")
+    try:
+        data = _decode_catalog(raw)
+    except (ValueError, RecursionError):
+        return finish("invalid_json")
+    try:
+        tools, dropped = _catalog(data, stop_at_limit=False)
+    except ValueError:
+        return finish("invalid_catalog")
+    report.update(plannable_tools=len(tools), dropped_tools=sum(dropped.values()),
+                  dropped_reasons=dropped, brief_chars=len(_brief(tools)))
+    report["exceeded_limits"] = [k for k in ("plannable_tools", "brief_chars") if report[k] > limits[k]]
+    if report["exceeded_limits"]:
+        return finish("limit_exceeded")
+    return finish(None if tools else "no_plannable_tools")
 
 
 def check(tools, reply):
@@ -181,6 +250,8 @@ def cmd_steps(args):
     if args[:1] and args[0] in ("-h", "--help", "help"):
         say(USAGE.rstrip())
         return 0
+    if args[:1] == ["--preflight"]:
+        return _preflight(args[1:])
     try:
         about, words = _args(args)
     except ValueError as e:
@@ -197,12 +268,12 @@ def cmd_steps(args):
     if sys.stdin.isatty():
         say(USAGE.rstrip())
         return 2
-    raw = sys.stdin.buffer.read(STEPS_IN_MAX + 1)
+    raw = _read_catalog()
     if len(raw) > STEPS_IN_MAX:
         say("%s steps -- the tools are %d kB at most" % (MARK, STEPS_IN_MAX // 1024))
         return 2
     try:
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _decode_catalog(raw)
     except (ValueError, RecursionError):
         say("%s steps -- the tools on stdin are not JSON" % MARK)
         return 2
@@ -214,7 +285,7 @@ def cmd_steps(args):
     if not tools:
         say("%s steps -- no tool on stdin spark can offer" % MARK)
         return 2
-    brief = "\n".join(t.brief() for t in tools)
+    brief = _brief(tools)
     if len(brief) > STEPS_BRIEF_MAX:
         say("%s steps -- the tools come to %d characters; spark steps sends %d at most -- send fewer"
             % (MARK, len(brief), STEPS_BRIEF_MAX))
