@@ -7471,9 +7471,9 @@ def living_waits_cases(t):
             closing = sys.stdout.getvalue()
         finally:
             sys.stdout = out
-        t.ok(closing.splitlines()[-1] == "next: spark awaken -- give this machine a personality and a look"
+        t.ok(closing.splitlines()[-1] == "next, in a new shell: spark awaken -- give this machine a personality and a look"
              and os.path.exists(_su.OFFERED),
-             "door: setup ends with the one suggestion to awaken (and marks it offered)", closing)
+             "door: setup ends with the one suggestion to awaken, where to type it (and marks it offered)", closing)
         os.remove(_su.OFFERED)
 
         def door_once(stream):

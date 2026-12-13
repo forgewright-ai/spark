@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.119.1
+
+- S4: setup ended with `next: spark awaken`, a command its own shell
+  does not find yet; the line now says `next, in a new shell: spark
+  awaken` (#203)
+
 ## v1.119
 
 - Upstream replaced the file under its name; voice is refused until the

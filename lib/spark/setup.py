@@ -319,14 +319,16 @@ def _closing():
     say("  spark check                 what needs attention")
     say("  spark chat                  ask a harmless question, such as What is 2 + 2?")
     say("  ? how many files are here   a command lands in your line; Enter runs it")
-    door()
+    door(line=NEW_SHELL_DOOR)
 
 
 DOOR = "next: spark awaken -- give this machine a personality and a look"
+# setup's own shell has no spark on its PATH yet, so its line says where
+NEW_SHELL_DOOR = "next, in a new shell: spark awaken -- give this machine a personality and a look"
 OFFERED = os.path.join(STATE_DIR, "awaken-offered")
 
 
-def door(once=False):
+def door(once=False, line=DOOR):
     """The one suggestion the living layer makes before it is asked for:
     printed while this machine is not awakened. once=True (spark update)
     prints it a single time ever, at a terminal, and marks it offered in
@@ -340,7 +342,7 @@ def door(once=False):
         return False
     if once and (os.path.exists(OFFERED) or not sys.stdout.isatty()):
         return False
-    say(DOOR)
+    say(line)
     try:
         os.makedirs(os.path.dirname(OFFERED), mode=0o700, exist_ok=True)
         os.close(vault.open_private(OFFERED, os.O_WRONLY | os.O_CREAT | os.O_APPEND))
