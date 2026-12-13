@@ -1,9 +1,12 @@
 # Changelog
 
-## v1.117
+## v1.118
 
 - `spark steps --preflight` reports whether a tool catalog fits and
   why entries were dropped, as JSON, without contacting a model.
+
+## v1.117
+
 - A knowledge refresh whose `spark help` read timed out or returned
   nothing keeps the top entry pending and reads it again next time,
   instead of saving it blank (#189).
