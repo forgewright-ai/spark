@@ -2831,6 +2831,22 @@ and may change freely.
     planner's protocol: an MCP tools/list result, or its list, on stdin,
     256 kB at most, and one JSON object out, `{"answer", "steps",
     "refused"}`. A step is `{"name", "arguments"}`, and nothing runs.
+    `spark steps --preflight < TOOLS` uses the same projection and
+    limits without building a grammar, loading a model or starting a
+    tool. It prints one JSON object: `status` is `ready` (exit 0) or
+    `refused` (exit 2). `reason` is null on success; refusals use
+    `limit_exceeded`, `invalid_json`, `invalid_catalog`,
+    `no_plannable_tools`, `catalog_needed` or `unexpected_arguments`.
+    `input_bytes`, `plannable_tools` and `brief_chars` name the counts
+    in `limits` and any entries in `exceeded_limits`. Brief characters
+    count tool lines and their separators, not the whole request.
+    `dropped_tools` totals `dropped_reasons` (one fixed reason per
+    dropped entry: `invalid_tool`, `duplicate_name`,
+    `required_credential` or `required_unsupported`). When input is
+    too large, the command stops at the byte limit plus one: the
+    count is a lower bound and `input_bytes_exact` is false. Counts
+    not measured are null. The report includes no catalog contents
+    and creates no turn record. Ready is not model or tool approval.
     The request carries each tool as one line (`steps.PlanningTool`).
     It gives the name, arguments and up to 160 characters of the
     description (`STEPS_DESCRIPTION_MAX`), scrubbed by `mcp.short`.
@@ -2841,8 +2857,8 @@ and may change freely.
     brackets. The kinds name JSON types and each simple string choice.
     A complete range of decimal strings can be written `"1".."100"`.
     Sparse lists and values with leading zeros keep their own spellings.
-    The tool lines fit `STEPS_BRIEF_MAX` (32 kB), with at most
-    `STEPS_TOOLS_MAX` (256) plannable tools across providers. A larger
+    The brief fits 32768 characters (`STEPS_BRIEF_MAX`) and up to 256
+    plannable tools (`STEPS_TOOLS_MAX`) across providers. A larger
     list returns exit 2 before asking the model. The tool lines stand
     first in the request and the words last. Reusing the same list
     preserves the served prompt's cached prefix. The words

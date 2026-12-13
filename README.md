@@ -104,6 +104,8 @@ spark chat                      talk with the model
   It returns proposed calls as JSON and checks each tool's constraints.
   A refused step leaves no partial plan. Missing choices get a question.
   The caller checks current targets and decides what to run.
+  `spark steps --preflight < tools.json` checks catalog limits without
+  running tools or contacting a model.
 - `spark serve on`: use this machine's model from a browser or another
   machine. [Read about network access](#on-this-machine) before sharing.
 - `spark voice on`: spark reads aloud.
