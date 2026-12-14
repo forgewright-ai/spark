@@ -14672,7 +14672,8 @@ def main():
         senv, skeys = kread(sh1 + "/.config/spark/site.env"), kread(sh1 + "/.config/spark/keys.env")
         t.ok(rc == 0 and "* spark adds one line to ~/.zshrc: PATH, TAB completion, ? words\n"
              "   and the row above the prompt. It can also add these keys to zsh:\n" in out
-             and re.search(r"^   Esc s +ask about the line you are on +was spell-word$", out, re.M)
+             and re.search(r"^   Esc s +ask about the line you are on +replaces fix a word's spelling$", out, re.M)
+             and " was " not in out.split("add the keys?")[0]
              and "   Enter, Ctrl-U, Ctrl-L and paste stay as they are\n" in out
              and "   with the keys, after Esc, your shell waits up to 1 s for the next key\n" in out
              and "   spark keys moves one, or turns them all off\n" in out
@@ -14681,6 +14682,19 @@ def main():
              and "KEYS=o" not in senv and "SITE_NAME=box\n" in senv
              and all(len(l) <= 80 for l in out.splitlines() if l.startswith(("*", "  "))),
              "setup at a terminal lists the keys and asks; a no writes KEYS=off in keys.env, one line", out + senv + skeys)
+        # bash: the row names what a key did in a person's words, never
+        # readline's own name for it (#204)
+        rc, out = setup_tty("n\n", os.path.join(home, "setup-bash"), more={"SHELL": "/bin/bash"})
+        t.ok(rc == 0 and re.search(r"^   Esc r +find a past command by what it did +replaces undo edits on the line$",
+                                   out, re.M)
+             and "revert-line" not in out and " was " not in out.split("add the keys?")[0],
+             "setup in bash lists what each key replaces in plain words, not readline's name", out)
+        from spark import keys as _keys
+        _stock = {v for d in _keys.DEFAULTS.values() for v in d.values()}
+        t.ok(_stock <= set(_keys.PLAIN) and all(len("   %-7s %-36s replaces %s" % ("Esc r", d, _keys.plain(v))) <= 80
+                                               for _, _, d in _keys.NAMES for v in _stock),
+             "every stock binding a key can replace has plain words, and its setup row fits 80 columns",
+             sorted(_stock - set(_keys.PLAIN)))
         # the closing block is the same after a no: the rc line gives the
         # next shell its PATH and the ? line whatever the keys are
         t.ok("* open a new shell (exec $SHELL), then try:\n  spark check                 what needs attention\n"

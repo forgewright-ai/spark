@@ -77,6 +77,44 @@ DEFAULTS = {
 for _sh in DEFAULTS.values():
     _sh.update(("Esc %d" % _n, "digit-argument") for _n in range(10))
 
+# What each of those does, in a person's words: setup's list names what
+# a key replaces with these, never the shell's own name for it (#204).
+# Short enough that a row still fits 80 columns.
+PLAIN = {
+    "accept-and-hold": "run, keep the line", "backward-word": "back one word",
+    "capitalize-word": "capitalize a word", "kill-word": "cut the next word",
+    "forward-word": "forward one word", "get-line": "bring back a held line",
+    "run-help": "help for the command", "down-case-word": "lowercase a word",
+    "downcase-word": "lowercase a word", "up-case-word": "uppercase a word",
+    "upcase-word": "uppercase a word", "history-search-forward": "next matching command",
+    "history-search-backward": "older matching command",
+    "non-incremental-forward-search-history": "next matching command",
+    "non-incremental-reverse-search-history": "older matching command",
+    "push-line": "hold the line aside", "spell-word": "fix a word's spelling",
+    "transpose-words": "swap two words", "copy-region-as-kill": "copy a marked part",
+    "execute-named-cmd": "run an editor command", "execute-last-named-cmd": "redo an editor command",
+    "yank-pop": "paste an older cut", "yank": "paste the last cut",
+    "revert-line": "undo edits on the line", "beginning-of-line": "go to the line's start",
+    "end-of-line": "go to the line's end", "backward-char": "back one letter",
+    "forward-char": "forward one letter", "send-break": "cancel the line",
+    "abort": "cancel a key sequence", "kill-line": "cut to the line's end",
+    "down-line-or-history": "next command", "up-line-or-history": "previous command",
+    "next-history": "next command", "previous-history": "previous command",
+    "accept-line-and-down-history": "run, then next command",
+    "operate-and-get-next": "run, then next command",
+    "history-incremental-search-backward": "search past commands",
+    "reverse-search-history": "search past commands", "transpose-chars": "swap two letters",
+    "quoted-insert": "type a key as is", "backward-kill-word": "cut the word before",
+    "unix-word-rubout": "cut the word before", "digit-argument": "a count for a key",
+}
+
+
+def plain(old):
+    """What a key did, in a person's words: the shell's name when spark
+    has no words for it (a binding the person made, so a name they know)."""
+    return PLAIN.get(old, old)
+
+
 _WRAPPED_WORDS = {"enter": "Enter", "return": "Enter", "ctrl-m": "Enter", "ctrl-j": "Enter",
                   "ctrl-u": "Ctrl-U", "ctrl-l": "Ctrl-L", "paste": "paste"}
 SPELL = "a key is Esc a, Alt-a or Ctrl-g"

@@ -444,7 +444,7 @@ def _keys(cfg, yes):
     say("* spark adds one line to ~%s: PATH, TAB completion, ? words" % path[len(HOME):])
     say("   and the row above the prompt. It can also add these keys to %s:" % shell)
     for _, key, does, old in keys.rows(shell):
-        say(("   %-7s %-36s %s" % (key, does, "was " + old if old else "")).rstrip())
+        say(("   %-7s %-36s %s" % (key, does, "replaces " + keys.plain(old) if old else "")).rstrip())
     held = [k for k, _ in keys.wrapped(shell)]
     say("   %s and %s stay as they are" % (", ".join(held[:-1]), held[-1]))
     if any(key.startswith("Esc") for _, key, _, _ in keys.rows(shell)):

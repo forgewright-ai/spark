@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.119.2
+
+- S4: setup's list of keys named what a key replaced by the shell's own
+  name, such as `was revert-line`; each row now says it in plain words,
+  such as `replaces undo edits on the line` (#204)
+
 ## v1.119.1
 
 - S4: setup ended with `next: spark awaken`, a command its own shell
