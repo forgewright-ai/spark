@@ -268,6 +268,46 @@ def chat_observation_cases(ok):
         ok(False, "chat timing: the retained fixture body has a byte limit")
 
 
+def engine_health(ok):
+    """llama-server leaves /health open but guards even unknown routes."""
+    from unittest.mock import patch
+    from spark import config, forgeserve
+
+    refused = []
+
+    class Engine(smoke.Stub):
+        def do_GET(self):
+            if self.path != "/health" and not self._auth():
+                refused.append(self.path)
+                return self._send(401, {})
+            super().do_GET()
+
+    port = free_port()
+    url = "http://127.0.0.1:%d" % port
+    with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Engine) as engine:
+        env = {"HOME": home, "NO_PROXY": "127.0.0.1", "SPARK_BASE_URL": "http://127.0.0.1:%d" % engine.server_port,
+               "SPARK_API_KEY": smoke.TOKEN}
+        with patch.dict(os.environ, env, clear=True), \
+                forgeserve.ForgeServer(("127.0.0.1", port), config.load(), url) as page:
+            threading.Thread(target=page.serve_forever, daemon=True).start()
+            try:
+                threading.Thread(target=engine.serve_forever, daemon=True).start()
+                try:
+                    st, _, raw = req(url, "GET", "/api/health")
+                    h = json.loads(raw)
+                    ok(st == 200 and h["upstream"] == "ok" and h["model"] == "stub-7b-q4"
+                       and not refused, "health finds the keyed engine without a refusal")
+                finally:
+                    engine.shutdown()
+                    engine.server_close()
+                page.upstream.t = 0  # expire the cached answer
+                st, _, raw = req(url, "GET", "/api/health")
+                ok(st == 200 and json.loads(raw)["upstream"] == "down",
+                   "health reports the stopped engine down")
+            finally:
+                page.shutdown()
+
+
 def transport_boundary(ok):
     """The real dispatcher with a synthetic socket peer: transport precedes auth."""
     from types import SimpleNamespace
@@ -1513,6 +1553,7 @@ def main():
         fails += not cond
 
     chat_observation_cases(ok)
+    engine_health(ok)
     transport_boundary(ok)
     generation_admission(ok)
     reply_interruptions(ok)

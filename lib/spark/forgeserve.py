@@ -492,9 +492,8 @@ class Upstream:
         """(url, model, state) now: state ok | loading | down."""
         loading = ""
         for u in self.candidates():
-            fh = wire.forge_health(u, cfg=self.cfg)
-            if fh == "down" or (fh and fh.get("forge")):
-                continue                    # nothing there, or a FORGE: not for us
+            # Only the engine serves /health. Its key gate can refuse
+            # even an unknown route such as the FORGE's /api/health.
             st = wire.health(u)
             if st == "ok":
                 try:
