@@ -109,7 +109,11 @@ spark chat                      talk with the model
 - `spark serve on`: use this machine's model from a browser or another
   machine. [Read about network access](#on-this-machine) before sharing.
 - `spark voice on`: spark reads aloud.
-- `spark awaken`: give spark a personality and a look.
+- `spark setup --yes --no-demo` sets up spark without asking you
+  questions or sending the first example to the model.
+- `spark awaken` gives spark a personality and a look. To give the
+  three answers without a terminal, repeat `--answer KEY=VALUE` for
+  temperament, pace and voice. See `spark awaken -h`.
 - `spark check`: is spark ok, and what to fix. Your prompt says when
   something breaks. Its engine check reads spark's own running engine.
   `spark status` is the full report.

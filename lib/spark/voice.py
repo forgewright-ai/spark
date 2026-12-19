@@ -324,15 +324,11 @@ def _mb(n):
 
 # ------------------------------------------------------------------ fetch
 def _download(url, dest):
-    """curl into dest, https only, redirects included: the bar at a
-    terminal (grammar rule 6), quiet otherwise. True when curl says so."""
+    """curl into dest, https only. The byte count is shown by fetch."""
     if not shutil.which("curl"):
         raise VoiceError("no curl on PATH, so nothing can be downloaded")
-    tty = sys.stderr.isatty()
-    cmd = ["curl", "-fL" if tty else "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+    cmd = ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
            "-o", dest, url]
-    if tty:
-        cmd.insert(2, "--progress-bar")
     return subprocess.run(cmd).returncode == 0
 
 
@@ -504,19 +500,20 @@ def fetch(cfg=None, p=None, out=say):
     d = voice_dir()
     os.makedirs(d, mode=0o755, exist_ok=True)
     done = []
+    from . import progress
     for k, part in enumerate(todo, 1):
-        partial = os.path.join(d, "." + part["name"] + ".part")
-        out("downloading the voice (%d of %d, %d MB)" % (k, len(todo), _mb(part["size"])))
-        try:
-            if not _download(part["url"], partial):
-                raise VoiceError("the download failed -- try again")
+        label = "voice (%d of %d)" % (k, len(todo))
+        with tempfile.TemporaryDirectory(dir=d) as scratch:
+            partial = os.path.join(scratch, "part")
+            item = progress.Download(label, part["size"], lambda: progress.size(partial), out)
+            with progress.watch([item]):
+                if not _download(part["url"], partial):
+                    raise VoiceError("the download failed -- try again")
             why = verify(partial, part["size"], part["sha"])
             if why:
                 raise VoiceError("the download %s -- nothing kept, try again" % why)
             _install(part, partial)
-        finally:
-            if os.path.exists(partial):
-                os.remove(partial)
+            item.finish()
         done.append(part["name"])
     return done
 
@@ -2568,9 +2565,11 @@ def audition(cfg, temper, seed, ask, out=say):
     speaker of the temperament; after the last there is none). What is
     missing of the engine is downloaded first, its size said and asked.
     The recipe kept, or None; nothing is written here."""
+    from . import question
     gone = missing()
     if gone:
-        a = ask("a voice of its own too, %d MB to download? yes/NO: " % _mb(sum(x["size"] for x in gone)))
+        size = _mb(sum(x["size"] for x in gone))
+        a = question("download a voice of its own (%d MB)" % size, "no", ask).lower()
         if a not in ("y", "yes"):
             return None
         try:
@@ -2589,7 +2588,8 @@ def audition(cfg, temper, seed, ask, out=say):
         except VoiceError as e:
             out("! %s" % e)
             return None
-        a = ask("its voice: %s. keep it? (keep, again, none): " % describe(r))
+        out("* its voice is %s" % describe(r))
+        a = question("keep it (keep, again, none)", "none", ask).lower()
         if a in ("keep", "k", "yes", "y"):
             return r
         if a not in ("again", "a"):

@@ -71,7 +71,7 @@ the model and the server
 """ % MARK
 
 USAGE_MACHINE = """the machine
- spark setup                  set up the name, user, model and voice
+ spark setup [--no-demo]      set up in four steps (-h)
  spark check                  is spark ok: every check, what to fix
  spark update [--dry-run]     update to the newest release
  spark uninstall [--purge]    remove spark from this machine (asks first)
@@ -91,7 +91,7 @@ USAGE_TOOLS = """the MCP tools
 """
 
 USAGE_LIVING = """the living prompt
- spark awaken                 give this machine a personality and a look
+ spark awaken [--answer K=V]  temperament, pace and voice (-h)
  spark look [on|off|auto]     the look: motion, colour and the face (-h)
  spark height [N]             the row above your prompt spark writes in
  Esc k                        move that row

@@ -4969,6 +4969,12 @@ def own_engine_cases(t):
              out + err)
         t.ok("ok     account      " in out and re.search(r"^\* ok$", out, re.M) and os.path.isdir(home2 + "/.local/state/spark/users"),
              "setup --engine URL: this machine's own store is made, and the first question is answered", out)
+        open(log2, "w").close()
+        rc, out, err = spark("setup", "--engine", url2, "--no-demo", extra=e2)
+        t.ok(rc == 0 and "how many files" not in out and "open a new shell" not in out
+             and "spark awaken" not in out and url2 not in out and not any("completions" in line for line in seen(log2))
+             and re.findall(r"step (\d) of 4", out) == list("1234"),
+             "setup: an engine with --no-demo still gets four steps and no example request")
         # the account's token never reaches the user's server: the kind
         # is recorded by setup itself, and with no record a probe says
         tok2 = re.search(r"^token=(.*)$", open(home2 + "/.local/state/spark/account").read(), re.M).group(1)
@@ -5010,7 +5016,7 @@ def own_engine_cases(t):
                spark("", "", exe=ask, extra=dict(e5, SPARK_PORT="9"))[1]]
         got.append(spark("", "", exe=ask, extra=dict(e5, SPARK_ENGINE_DIR=theirs))[1])
         t.ok("* a llama-server of yours answers at %s" % url2 in got[0]
-             and got[0].splitlines()[-1] == "join %s ['   use it, and download no model? [Y/n]: ']" % url2,
+             and got[0].splitlines()[-1] == "join %s ['* use it, and download no model? [yes]: ']" % url2,
              "setup at a terminal: a server of the user's on SPARK_PORT is offered once, Enter takes it", got[0])
         t.ok(got.pop().splitlines()[-1].startswith("join %s [" % url2),
              "setup at a terminal: a system llama-server in spark's engine dir is still the user's, and is offered", repr(got))
@@ -6949,6 +6955,184 @@ def living_core_cases(t):
     t.ok(got.count(b"chat>") >= 2 and status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
          "living: Ctrl-C at chat> clears the line and gives a fresh prompt; /q ends the chat", repr(got[-200:]))
     _shutil.rmtree(tmp, ignore_errors=True)
+def first_run_cases(t):
+    """First-run prompts have one renderer, including the voice audition."""
+    import ast
+    import inspect
+    from spark import setup, awaken, voice, check
+
+    def other_forms(source):
+        calls = (n.func for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call))
+        return [f.lineno for f in calls if getattr(f, "id", getattr(f, "attr", "")) in
+                ("input", "confirm", "ask", "readline", "getpass")]
+
+    for fn in (setup, awaken, voice.audition):
+        other = other_forms(inspect.getsource(fn))
+        t.ok(not other, "%s sends every first-run prompt through question" % fn.__name__, repr(other))
+    t.ok(other_forms("input('extra')\nask('extra')\nmodule.confirm('extra')") == [1, 2, 3],
+         "first run: a second question form fails the suite")
+    from spark import question, progress
+    seen = []
+    t.ok(question("go on", "no", seen.append) == "no" and seen == ["* go on? [no]: "],
+         "first run: the one question shows what Enter chooses", repr(seen))
+    rows = [check.ok("fine"), check.warn("not running", "spark serve"),
+            check.na("absent"), check.fail("no\nspace", "spark check disk")]
+    for r, name in zip(rows, ("tools", "ai", "voice", "disk")):
+        r.name = name
+    t.ok(check.first_run_summary(rows) == ["! check the model -- spark check ai",
+                                           "! check disk space -- spark check disk"]
+         and check.first_run_summary(rows[::2]) == [],
+         "first run: one plain line per warning or failure and silence for healthy rows")
+    from unittest.mock import patch
+    from spark import engine
+    t.ok(engine.pinned_version() == progress.RELEASE and set(progress.ENGINE_BYTES) == {f for f, _ in engine.FLAVOURS.values()},
+         "first run: each engine size belongs to the current release")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "part")
+        lines = []
+        item = progress.Download("model", 4096, lambda: progress.size(path), lines.append)
+        with patch.object(progress.time, "monotonic", return_value=1):
+            with progress.watch([item]):
+                t.ok(lines == ["* downloading model (4 KiB)"] and not os.path.exists(path),
+                     "first run: announce the size before the first byte", repr(lines))
+                with open(path, "wb") as f:
+                    f.truncate(2048)
+                item.sample(4)
+                t.ok(lines[-1] == "* model -- 2 KiB of 4 KiB done, 3 s left",
+                     "first run: the line shows measured bytes and time left", repr(lines))
+        t.ok(len(lines) == 2, "first run: no completed line for an interrupted transfer", repr(lines))
+        os.remove(path)
+        os.symlink(os.path.join(REPO, "README.md"), path)
+        t.ok(progress.size(path) == 0, "first run: never measure through a symlink")
+
+    import contextlib
+    import io
+    from types import SimpleNamespace
+    from spark import site, config
+    titles = getattr(check, "FIRST_RUN_SUBJECTS", {})
+    t.ok(set(titles) == {s.name for s in check.SPECS},
+         "first run: every check has a plain description")
+    t.ok([titles[k] for k in ("hooks", "ledger", "privacy", "cost")] ==
+         ["the checks before a commit", "saved decisions", "access to private files and addresses", "check duration"],
+         "first run: names describe the checks behind the rows")
+    rows[1].name, rows[1].value = "failure", "no shell has it yet"
+    rows[3].name = "pending"
+    t.ok(check.first_run_summary(rows) == ["! open a new shell to see help after a command fails -- exec $SHELL",
+                                           "! check available system updates -- spark check pending"],
+         "first run: explain the new shell and pending updates in words")
+    log = []
+    plan = ["would  linger       enable (sudo)", "would  supervisor   install (sudo)",
+            "would  packages     install: example (sudo)"]
+    with patch.object(setup, "say", log.append), patch.object(setup.subprocess, "run",
+            side_effect=lambda *a, **k: log.append("sudo") or SimpleNamespace(returncode=0)):
+        setup._sudo(plan, False)
+    t.ok(log and log[-1] == "sudo" and log[0] == "* sudo is needed for linger, supervisor, packages"
+         and "example" in log[1],
+         "first run: every privilege is explained before sudo", repr(log))
+    with tempfile.TemporaryDirectory() as d:
+        plan = ["would  engine       install llama.cpp %s macos-arm64" % progress.RELEASE,
+                "would  model        download first (4 MB)", "would  ember        download second (2 MB)"]
+        models = [("first", "first.gguf", "", 4096), ("second", "second.gguf", "", 2048)]
+        cfg = SimpleNamespace(models_dir=d)
+        log = io.StringIO()
+        watching, before = [], []
+        watch = progress.watch
+
+        def observe(items):
+            watching.extend(items)
+            return watch(items)
+
+        def apply(rows, **kwargs):
+            tmp = kwargs["setup_tmp"]
+            os.mkdir(os.path.join(tmp, "work"))
+            paths = [os.path.join(tmp, "work", "llama.tgz"), os.path.join(d, "first.gguf.part"),
+                     os.path.join(d, "second.gguf.part")]
+            before.extend(log.getvalue().splitlines())
+            for i, path in enumerate(paths):
+                for item in watching:
+                    item.sample(60 * (i + 1))
+                with open(path, "wb") as f:
+                    f.truncate(watching[i].total // 2)
+                watching[i].sample(60 * (i + 1) + 2)
+                os.remove(path)
+            return 0
+
+        opts = setup._parse(["--yes", "--no-demo", "--no-serve"])
+        with patch.object(setup.wire, "forge_health", return_value="down"):
+            try:
+                setup._engine_probe(cfg, "fixture-address", False)
+                quiet = False
+            except setup.Abort as e:
+                quiet = e.code == 2 and "fixture-address" not in str(e)
+            t.ok(quiet, "setup: --no-demo leaves a failed engine address out of the log")
+        diagnostics = io.StringIO()
+        with patch.dict(os.environ, SPARK_NO_APPLY=""), patch.object(site.subprocess, "run",
+                return_value=SimpleNamespace(stdout="todo   supervisor   fixture-path", stderr="fixture-log", returncode=1)), \
+                contextlib.redirect_stdout(diagnostics):
+            failed = site.apply([], setup_tmp=d, setup_quiet=True)
+        t.ok(failed == 1 and "spark check" in diagnostics.getvalue() and "fixture" not in diagnostics.getvalue(),
+             "setup: --no-demo keeps raw bootstrap diagnostics private")
+        diagnostics = io.StringIO()
+        with patch.object(setup, "_serve", side_effect=lambda c: print("fixture-address") or 1), \
+                contextlib.redirect_stdout(diagnostics):
+            failed = setup._start(cfg, False)
+        t.ok(failed == 1 and "spark check serve" in diagnostics.getvalue() and "fixture" not in diagnostics.getvalue(),
+             "setup: --no-demo gives a remedy without server details")
+        with patch.dict(os.environ, SPARK_NO_APPLY="", SPARK_NO_REFRESH="1"), \
+                patch.object(setup, "_plan", return_value=plan), patch.object(config, "model_tables", return_value=models), \
+                patch.object(site, "apply", apply), patch.object(progress, "watch", observe), \
+                patch.object(check, "run_rows", return_value=rows), patch.object(voice, "cmd_voice", return_value=1), \
+                patch.object(progress.time, "monotonic", return_value=0), contextlib.redirect_stdout(log):
+            rc = setup._finish(cfg, opts, True, local=True)
+        lines = log.getvalue()
+        t.ok(before[-3:] == ["* downloading engine (15.7 MiB)", "* downloading first (4 KiB)",
+                            "* downloading second (2 KiB)"],
+             "setup: sizes for engine and both models precede bootstrap", repr(before))
+        t.ok(lines.count("done, 2 s left") == 3 and lines.count("done, 0 s left") == 3
+             and "second -- 1 KiB of 2 KiB done" in lines,
+             "setup: later downloads have their own clock and all three finish", lines)
+        t.ok(rc == 1 and "check available system updates" in lines,
+             "setup: a failed clear voice returns failure and the final check still runs")
+    with tempfile.TemporaryDirectory() as d:
+        shared = os.path.join(d, "address")
+        with patch.object(setup, "SHARE_URL", shared):
+            for kind in ("link", "too long"):
+                if kind == "link":
+                    os.symlink(SPARK, shared)
+                else:
+                    with open(shared, "w") as f:
+                        f.write("x" * 2050)
+                try:
+                    setup._join("box", "me", opts, True)
+                    refused = False
+                except setup.Abort as e:
+                    refused = e.code == 2
+                t.ok(refused, "setup: refuses a shared address that is a %s" % kind)
+                os.remove(shared)
+        with patch.object(setup, "question", side_effect=AssertionError("unexpected question")):
+            try:
+                setup._ask("model", "x" * 129, False)
+                refused = False
+            except setup.Abort as e:
+                refused = e.code == 2
+            t.ok(refused, "setup: a bad default cannot ask forever on EOF")
+        script = [sys.executable, SPARK, "setup", "--yes", "--no-serve", "--model", "auto"]
+        env = dict(os.environ, HOME=d, XDG_CONFIG_HOME=d + "/.config", XDG_STATE_HOME=d + "/.local/state",
+                   XDG_DATA_HOME=d + "/.local/share", SPARK_NO_APPLY="1", SPARK_NO_REFRESH="1")
+        p = subprocess.run(script + ["--user", "--no-demo"], env=env, capture_output=True, text=True, timeout=30)
+        t.ok(p.returncode == 2 and not os.path.exists(d + "/.config/spark/site.env"),
+             "setup: a missing user value cannot consume --no-demo")
+        for turn in ("first", "second"):
+            p = subprocess.run(script + ["--name", "fixturebox", "--user", "fixtureuser", "--no-demo"],
+                               env=env, capture_output=True, text=True, timeout=30)
+            account = os.path.join(env["XDG_STATE_HOME"], "spark", "account")
+            with open(account) as f:
+                token = next(line[6:].strip() for line in f if line.startswith("token="))
+            t.ok(p.returncode == 0 and token and not any(word in p.stdout + p.stderr for word in
+                 ("fixturebox", "fixtureuser", token, "how many files", "spark awaken")),
+                 "setup: --no-demo keeps the %s run private" % turn)
+
+
 def living_awaken_cases(t):
     """v1.59 awaken: the door to the living layer. No model means the
     shipped personality; a garbage birth is refused and the shipped
@@ -7106,6 +7290,7 @@ def living_awaken_cases(t):
             path = e["HOME"] + "/answers"
             with open(path, "w") as f:
                 f.write(answers)
+            os.chmod(path, 0o600)
             e["SPARK_AWAKEN_TTY"] = path
         p = subprocess.run([sys.executable, SPARK] + list(args), capture_output=True, text=True, env=e, timeout=60)
         return p.returncode, p.stdout, p.stderr
@@ -7125,12 +7310,45 @@ def living_awaken_cases(t):
         rc, out, _ = run(env, "awaken")
         t.ok(rc == 2 and out.startswith("spark awaken -- ") and not os.path.exists(cfgd + "/faces"),
              "awaken: no terminal is one signed line, exit 2, nothing written", out)
+        driven = home_env(root + "/driven", env["SPARK_BASE_URL"])
+        folder = driven["XDG_CONFIG_HOME"] + "/spark"
+        flags = ["--answer", "temperament=warm", "--answer", "pace=32", "--answer", "voice=off"]
+        for label, bad in (("missing", flags[:-2]), ("duplicate", flags[:4] + flags[:2]),
+                           ("unknown", flags[:-1] + ["sound=on"]), ("voice", flags[:-1] + ["voice=maybe"]),
+                           ("pace", flags[:3] + ["pace=201"] + flags[4:]),
+                           ("temperament", ["--answer", "temperament=other"] + flags[2:])):
+            rc, out, _ = run(driven, "awaken", *bad)
+            t.ok(rc == 2 and len(out.splitlines()) == 1 and not os.listdir(folder),
+                 "awaken: invalid %s answer changes nothing" % label, out)
+        rc, out, _ = run(driven, "awaken", *flags)
+        settings = read(folder + "/spark.env")
+        t.ok(rc == 0 and "? [" not in out and "TEMPER=warm" in read(folder + "/faces")
+             and "SPARK_REVEAL=32" in settings and "SPARK_VOICE=off" in settings,
+             "awaken: all three answers without a terminal or a sample", out)
+        rc, out, _ = run(driven, "awaken", *flags[:-1], "voice=on", extra={"SPARK_NO_APPLY": "1"})
+        t.ok(rc == 0 and "SPARK_VOICE=on" in read(folder + "/spark.env") and "? [" not in out,
+             "awaken: a voice can be chosen without playback", out)
+        with open(folder + "/spark.env", "w") as settings:
+            settings.write("SPARK_VOICE=clear\n")
+        rc, out, _ = run(driven, "awaken", *flags[:-1], "voice=on", extra={"SPARK_NO_APPLY": "1"})
+        t.ok(rc == 0 and "SPARK_VOICE=clear" in read(folder + "/spark.env") and "clear voice stays" in out,
+             "awaken: a voice chosen by flag preserves the clear voice")
+        answers = home + "/answers"
+        os.symlink(SPARK, answers)
+        rc, out, _ = run(env, "awaken", extra={"SPARK_AWAKEN_TTY": answers})
+        t.ok(rc == 2 and not os.path.exists(cfgd + "/faces") and "invalid answer file" in out,
+             "awaken: the test reader rejects links before reading")
+        os.remove(answers)
+        rc, out, _ = run(env, "awaken", answers="x" * 4097)
+        t.ok(rc == 2 and not os.path.exists(cfgd + "/faces") and "xxx" not in out,
+             "awaken: oversized answer files are rejected without echo")
         rc, out, _ = run(env, "words", "greet")
         t.ok(rc == 0 and out == "", "words greet: silent on a machine that was never awakened", repr(out))
         rc, out, err = run(env, "awaken", answers="wistful\nwarm\n")
         warm = _words.personality("warm")
         wf, ff, pf = cfgd + "/words", cfgd + "/faces", cfgd + "/personality"
-        t.ok(rc == 0 and "not answering" in out and out.count("temperament [plain]") == 2
+        t.ok("wistful" not in out, "awaken: test input is never echoed")
+        t.ok(rc == 0 and "not answering" in out and out.count("temperament (plain, warm, playful, terse)? [plain]") == 2
              and "* awake -- the look is on auto" in out and "(^.^)" not in out and "I am awake" not in out,
              "awaken with no model: asked again once, said so, the closing line", out + err)
         t.ok(not os.path.exists(wf) and "TEMPER=warm" in read(ff) and "RATE=28" in read(ff)
@@ -7236,6 +7454,7 @@ def living_awaken_cases(t):
         Birth.mode["slow"] = 4
         with open(home + "/answers", "w") as f:
             f.write("warm\n")
+        os.chmod(home + "/answers", 0o600)
         p = subprocess.Popen([sys.executable, SPARK, "awaken"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env=dict(env, SPARK_AWAKEN_TTY=home + "/answers"))
         time.sleep(1.5)
@@ -7553,16 +7772,15 @@ def living_waits_cases(t):
         os.remove(_su.NOTICED)
         # the no after get showed the lines: the clone's own path, the
         # default one spelled ~/.spark/bin/spark, under 80 columns
-        import spark as _pkg
-        _conf, _repo = _pkg.confirm, _su.REPO
-        _pkg.confirm, _su.REPO = (lambda q: False), os.path.join(_su.HOME, ".spark")
+        _conf, _repo = _su._consent, _su.REPO
+        _su._consent, _su.REPO = (lambda q: False), os.path.join(_su.HOME, ".spark")
         sys.stdout = io.StringIO()
         try:
             went = _su.notice(ask=True, shown=True)
             said = sys.stdout.getvalue()
         finally:
             sys.stdout = out
-            _pkg.confirm, _su.REPO = _conf, _repo
+            _su._consent, _su.REPO = _conf, _repo
         t.ok(went is False and said == "* nothing set up -- ~/.spark/bin/spark setup when you are ready\n"
              and len(said) <= 81 and not os.path.exists(_su.NOTICED),
              "notice: a no after get showed it prints one line naming the clone's spark, nothing marked", said)
@@ -14271,10 +14489,10 @@ def main():
                     data += chunk
                 elif q.poll() is not None:
                     break
-                if not sent and b"yes/NO: " in data:
+                if not sent and b"* go on? [no]: " in data:
                     os.write(m, answer)
                     sent = True
-                if not keyed and b"add the keys? [Y/n]: " in data:
+                if not keyed and b"add the keys? [yes]: " in data:
                     os.write(m, b"\n")              # the keys question, where this shell gets one
                     keyed = True
             try:
@@ -14289,17 +14507,17 @@ def main():
         if os.path.exists(_noticed):
             os.remove(_noticed)
         rc, out = _setup_tty(b"\n")
-        t.ok(rc == 0 and _nlines + "go on? yes/NO: " in out and out.rstrip().endswith("* nothing changed")
+        t.ok(rc == 0 and _nlines + "* go on? [no]: " in out and out.rstrip().endswith("* nothing changed")
              and "machine's name" not in out and "GB for models" not in out,
              "setup at a terminal: the notice, one question, and Enter is no -- nothing changed, exit 0", out)
         t.ok(not os.path.exists(_site) and not os.path.exists(_noticed),
              "setup declined: no site.env written, the notice not marked shown")
         rc, out = _setup_tty(b"yes\n")
-        t.ok(rc == 0 and out.count("go on? yes/NO: ") == 1 and out.count(_nsu.NOTICE[0]) == 1
+        t.ok(rc == 0 and out.count("* go on? [no]: ") == 1 and out.count(_nsu.NOTICE[0]) == 1
              and "open a new shell" in out and os.path.exists(_site) and os.path.exists(_noticed),
              "setup at a terminal: a yes goes on, writes site.env and marks the notice shown", out)
         rc, out = _setup_tty(b"n\n")
-        t.ok(rc == 0 and "yes/NO" not in out and _nsu.NOTICE[0] not in out and "open a new shell" in out,
+        t.ok(rc == 0 and "go on? [no]:" not in out and _nsu.NOTICE[0] not in out and "open a new shell" in out,
              "setup again: the notice is not printed and nothing is asked", out)
         # get showed the two lines a moment ago (SPARK_NOTICE_SHOWN=1,
         # set on the setup it starts): the question alone; a no names how
@@ -14308,26 +14526,28 @@ def main():
         os.remove(_noticed)
         os.remove(_site)
         rc, out = _setup_tty(b"\n", SPARK_NOTICE_SHOWN="1")
-        t.ok(rc == 0 and out.count("go on? yes/NO: ") == 1 and not any(l in out for l in _nsu.NOTICE)
+        t.ok(rc == 0 and out.count("* go on? [no]: ") == 1 and not any(l in out for l in _nsu.NOTICE)
              and out.rstrip().splitlines()[-1] == "* nothing set up -- %s/bin/spark setup when you are ready" % REPO
              and "nothing changed" not in out and not os.path.exists(_site) and not os.path.exists(_noticed),
              "setup after get, at a terminal: the question alone, and a no says how to come back -- nothing written", out)
         rc, out = _setup_tty(b"yes\n", SPARK_NOTICE_SHOWN="1")
-        t.ok(rc == 0 and out.count("go on? yes/NO: ") == 1 and not any(l in out for l in _nsu.NOTICE)
+        t.ok(rc == 0 and out.count("* go on? [no]: ") == 1 and not any(l in out for l in _nsu.NOTICE)
              and "open a new shell" in out and os.path.exists(_site) and os.path.exists(_noticed),
              "setup after get, at a terminal: a yes goes on and marks the notice shown, the lines not printed again", out)
         os.remove(_noticed)
         os.remove(_site)
         rc, out, err = spark("setup", "--yes", "--no-serve", "--model", "none", extra=dict(off, SPARK_NOTICE_SHOWN="1"))
-        t.ok(rc == 0 and not any(l in out for l in _nsu.NOTICE) and "yes/NO" not in out and "GB for models" in out
+        t.ok(rc == 0 and not any(l in out for l in _nsu.NOTICE) and "go on? [no]:" not in out and "GB for models" in out
              and os.path.exists(_noticed),
              "setup after get, no terminal: nothing printed for the notice, no question, marked shown", out + err)
         os.remove(_noticed)
         os.remove(_site)
         rc, out, err = spark("setup", "--yes", "--no-serve", "--model", "none", extra=off)
-        t.ok(out.count(_nlines) == 1 and "yes/NO" not in out and out.index(_nlines) < out.index("GB for models")
+        t.ok(out.count(_nlines) == 1 and "go on? [no]:" not in out and out.index(_nlines) < out.index("GB for models")
              and os.path.exists(_noticed),
              "setup with no terminal: the notice once, no question, marked shown", out)
+        t.ok(re.findall(r"step (\d) of 4", out) == list("1234"),
+             "setup: all four steps in order even without a model")
         site_env = open(home + "/.config/spark/site.env").read()
         t.ok(rc == 0 and err == "", "spark setup --yes --no-serve --model none exits 0", out + err)
         t.ok(re.search(r"^SITE_NAME=\S", site_env, re.M) and re.search(r"^SITE_USER=\S", site_env, re.M)
@@ -14685,10 +14905,10 @@ def main():
                     if gone_ and not chunk:
                         break
                     got += chunk
-                    if not went and b"go on? yes/NO: " in got:
+                    if not went and b"* go on? [no]: " in got:
                         os.write(m, b"yes\n")       # the notice comes first
                         went = True
-                    if not sent and b"add the keys? [Y/n]: " in got:
+                    if not sent and b"add the keys? [yes]: " in got:
                         os.write(m, answer.encode())
                         sent, sent_at = True, time.time()
                     if stop_at and not cut and stop_at in got:
@@ -14747,13 +14967,13 @@ def main():
         # a no, then setup interrupted at the model question: nothing is
         # written, so the next run asks the model (and the keys) again
         sh4 = os.path.join(home, "setup-cut")
-        rc, out = setup_tty("n\n", sh4, model=(), stop_at=b"model [")
+        rc, out = setup_tty("n\n", sh4, model=(), stop_at=b"model? [")
         t.ok(rc == 130 and "no key added" in out and not os.path.exists(sh4 + "/.config/spark/site.env")
              and not os.path.exists(sh4 + "/.config/spark/keys.env"),
              "setup, a no to the keys then Ctrl-C at the model question: no site.env and no keys.env is left",
              "%r %s" % (rc, out[-300:]))
-        rc, out = setup_tty("n\n", sh4, model=(), stop_at=b"model [")
-        t.ok(rc == 130 and "add the keys? [Y/n]: " in out and "model [" in out,
+        rc, out = setup_tty("n\n", sh4, model=(), stop_at=b"model? [")
+        t.ok(rc == 130 and "add the keys? [yes]: " in out and "model? [" in out,
              "setup again after that: the keys and the model are asked again", "%r %s" % (rc, out[-300:]))
         rc, out = setup_tty("n\n", sh1)
         t.ok(rc == 0 and "add the keys?" not in out and "these keys" not in out
@@ -14762,7 +14982,7 @@ def main():
         sh2 = os.path.join(home, "setup-yes")
         rc, out = setup_tty("\n", sh2)
         rc2, out2 = setup_tty("\n", sh2)
-        t.ok(rc == 0 and "add the keys? [Y/n]: " in out and "no key added" not in out
+        t.ok(rc == 0 and "add the keys? [yes]: " in out and "no key added" not in out
              and kread(sh2 + "/.config/spark/keys.env") == "KEYS=on\n"
              and rc2 == 0 and "add the keys?" not in out2,
              "setup at a terminal: Enter is yes, the keys on; again, not asked", out + out2)
@@ -15814,6 +16034,7 @@ site.cmd_headless([])
         engine_env_cases(t)
         living_core_cases(t)
         chat_awake_cases(t)
+        first_run_cases(t)
         living_awaken_cases(t)
         living_widget_cases(t)
         living_waits_cases(t)

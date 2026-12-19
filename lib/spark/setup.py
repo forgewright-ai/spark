@@ -1,22 +1,17 @@
-# spark.setup -- `spark setup`: the guided first run. Greet, show the
-# notice (once, with one question at a terminal), ask three
-# things (this machine's name, yours, the model) and whether spark should
-# read aloud (the clear voice, default no, acted on last), write
-# site.env, sudo once when the package manager has something to install, run bootstrap on
-# the terminal, wait for the brain, ask the first question live, print the
-# measured speed and the three things to try. Every step reuses code that
-# exists: cmd_ver, print_model_table's rows, set_keys, apply, cmd_serve,
-# `spark line`. Re-runnable: bootstrap's rows are
-# idempotent, and a key site.env already holds is never asked again.
+# spark.setup -- a guided first run. Local and remote engines use the
+# same four steps and the same final check. Re-running keeps settings
+# already saved unless a flag changes them.
 
+import contextlib
+import io
 import os
 import re
 import subprocess
 import sys
-import time
+import tempfile
 
-from . import (HOME, IS_MAC, MARK, REPO, SHARE_TOKEN, SHARE_URL, SPARK_ENV, TOKEN_FILE,
-               STATE_DIR, config, mem_total_gb, say)
+from . import (HOME, MARK, REPO, SHARE_TOKEN, SHARE_URL, SPARK_ENV, TOKEN_FILE,
+               STATE_DIR, config, mem_total_gb, question, say)
 from . import vault
 from . import engine, packages, session, site, wire
 from . import text as textmod
@@ -32,13 +27,8 @@ USAGE = SIGN + """
   spark setup --name NAME     this machine's name
   spark setup --user NAME     your name
   spark setup --no-serve      set up, but leave the model off
+  spark setup --no-demo       skip the first question and the closing hint
 """
-# the bootstrap rows that are the AI layer, by their names in bootstrap.sh
-# (the filter apply() uses when its output is captured; at a terminal the
-# whole bootstrap shows, progress bars included)
-CORE_ROWS = ["site", r"spark\.env", "name", "hostname", "model", "ember", "packages", "engine", "token", "dir",
-             "configs", "rc", "spark", "explain", "PATH", "hooks", "linger", "render", "systemd", "runit", "supervisor", "launchd",
-             r"spark[-.]serve", r"spark[-.]forge", r"spark[-.]check"]
 QUESTION = "how many files are here"    # the one first question: the site, the README and the page say the same
 VALUE = re.compile(r"^[^;`$()|&<>]*$")     # what a KEY=value line may hold (contract 3)
 
@@ -51,28 +41,39 @@ class Abort(Exception):
         self.code = code
 
 
+def _valid_url(url):
+    return (len(url) <= 2048 and url.isprintable() and site.CLIENT_URL.fullmatch(url)
+            and not any(c in url for c in "?#\\") and VALUE.fullmatch(url) and wire.origin_url(url))
+
+
+def _valid_name(name):
+    return len(name) <= 128 and name.isprintable() and VALUE.fullmatch(name)
+
+
 def _parse(args):
-    opts = {"yes": False, "model": None, "name": None, "user": None, "serve": True, "engine": None}
+    opts = {"demo": True, "yes": False, "model": None, "name": None, "user": None, "serve": True, "engine": None}
     it = iter(args)
     for a in it:
         if a == "--yes":
             opts["yes"] = True
+        elif a == "--no-demo":
+            opts["demo"] = False
         elif a == "--no-serve":
             opts["serve"] = False
         elif a in ("--model", "--name", "--user", "--engine"):
             val = next(it, None)
-            if val is None:
+            if val is None or val.startswith("--"):
                 raise Abort("%s needs a value (spark setup -h)" % a, 2)
             opts[a[2:]] = val
         else:
             raise Abort("no word %s; spark setup -h lists them" % a, 2)
     # every word is checked here, before the banner and any question
     for flag, label in (("name", "this machine's name"), ("user", "your name")):
-        if opts[flag] is not None and not VALUE.match(opts[flag]):
+        if opts[flag] is not None and not _valid_name(opts[flag]):
             raise Abort("%s: no shell syntax in a value" % label, 2)
     if opts["engine"] is not None:
         opts["engine"] = opts["engine"].rstrip("/")
-        if not site.CLIENT_URL.match(opts["engine"]):
+        if not _valid_url(opts["engine"]):
             raise Abort("--engine URL is http://host:port", 2)
         if opts["model"] not in (None, "none"):
             raise Abort("--engine uses your server's model: leave --model out", 2)
@@ -88,21 +89,17 @@ ASKED = False      # whether any question was printed (the blank line after them
 
 
 def _ask(label, default, yes):
-    """`label [default]: ` on the terminal; Enter or EOF keeps the default.
+    """Enter or EOF keeps the default.
     A value that contract 3 refuses is asked again."""
     global ASKED
     while True:
         if yes:
             return default
         ASKED = True
-        try:
-            val = input("%s [%s]: " % (label, default)).strip()
-        except EOFError:
-            say()
-            return default
-        if not val:
-            return default
-        if VALUE.match(val):
+        if not _valid_name(default):
+            raise Abort("invalid default for %s" % label, 2)
+        val = question(label, default)
+        if _valid_name(val):
             return val
         say("! a value cannot hold ; ` $ ( ) | & < >")
 
@@ -111,7 +108,7 @@ def _decide(cfg, key, flag, cfg_value, label, yes):
     """The flag, else the environment or site.env (no question), else the
     prompt with the default."""
     if flag is not None:
-        if not VALUE.match(flag):
+        if not _valid_name(flag):
             raise Abort("%s: no shell syntax in a value" % label, 2)
         return flag
     if key in os.environ or key in cfg.site_file:
@@ -119,12 +116,15 @@ def _decide(cfg, key, flag, cfg_value, label, yes):
     return _ask(label, cfg_value, yes)
 
 
-def _table(cfg):
+def _table(cfg, quiet=False):
     """The header and the rows auto may pick (tested on the line, open
     license), the default row (the spark pick) marked *; the name of that
     row, or none. The rest of `models.env` is counted in one line under
     the table, not printed: a first run is no place for twenty rows, and
     naming any of them with --model still works."""
+    if quiet:
+        return next((r["name"] for r in modeltab.model_rows(cfg)
+                     if r["tested"] and r["open"] and r["role"] == "spark"), "none")
     budget = mem_total_gb() * cfg.ai_budget / 100.0
     say("%.0f GB for models, budget %.0f GB (%d%%)" % (mem_total_gb(), budget, cfg.ai_budget))
     note = engine.cap_note(cfg)
@@ -176,7 +176,7 @@ def _model(cfg, opts, default, yes):
         say("! no model named %s -- %s" % (name, choices))
 
 
-def _write(name, user, model, keys_off=None):
+def _write(name, user, model, keys_off=None, demo=True):
     """site.env: the documented example first when there is none, then
     the keys decided here; and a no to the keys, KEYS=off in keys.env.
     Nothing is written before this, so a setup that stops at a question
@@ -187,48 +187,46 @@ def _write(name, user, model, keys_off=None):
         from . import keys as _keys_mod
         site.set_keys(_file=_keys_mod.KEYS_ENV, _quiet=True, KEYS="off" if keys_off else "on")
     # one row, not one per key: bootstrap's own `site` row names the file
-    say("ok     site         " + " ".join("%s=%s" % kv for kv in keys.items()))
+    if demo:
+        say("ok     site         " + " ".join("%s=%s" % kv for kv in keys.items()))
 
 
-def _packages_pending():
-    """The packages bootstrap's packages row would install (Linux), from a
-    dry-run: '' when none. The dry-run never calls sudo."""
-    if IS_MAC or os.environ.get("SPARK_NO_APPLY"):
-        return ""
+def _plan():
     p = subprocess.run(["sh", os.path.join(REPO, "bootstrap.sh"), "--dry-run"], capture_output=True, text=True)
-    for line in p.stdout.splitlines():
+    if p.returncode:
+        raise Abort("could not plan setup -- spark check")
+    return p.stdout.splitlines()
+
+
+def _packages_pending(plan):
+    for line in plan:
         m = re.match(r"^would\s+packages\s+install:(.*?)\s*\(sudo\)\s*$", line)
         if m:
             return m.group(1).strip()
     return ""
 
 
-def _sudo(pkgs, yes):
+def _sudo(plan, yes):
     """sudo once, before bootstrap needs it. Returns the packages still
     waiting when sudo is not to be had without a terminal."""
+    pkgs = _packages_pending(plan)
+    steps = []
+    for line in plan:
+        m = re.match(r"^would\s+([a-z-]{1,32})\s+.*\(sudo[;)]", line)
+        if m and m[1] not in steps:
+            steps.append(m[1])
+    if steps:
+        say("* sudo is needed for %s" % ", ".join(steps))
     if not pkgs:
         return ""
     if not yes:
-        say("sudo once, to install: %s" % pkgs)
+        say("* packages to install -- %s" % pkgs)
         if subprocess.run(["sudo", "-v"]).returncode != 0:
             raise Abort("no sudo -- %s, then spark setup again" % packages.install_line(pkgs.split()))
         return ""
     if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
         return pkgs
     return ""
-
-
-def _rc_line():
-    """The rc row once more, after everything scrolled by -- only when it
-    is a todo: bootstrap already showed the ok."""
-    shell = site.login_shell()
-    state, path = site.rc_hook_state(shell)
-    if state in ("link", "hook"):
-        return
-    if path:
-        say("todo   rc           ~%s lacks the spark line -- spark update" % path[len(HOME):])
-    else:
-        say("todo   rc           %s has no prompt line -- chsh -s /bin/zsh" % shell)
 
 
 def _serve(cfg):
@@ -243,6 +241,17 @@ def _serve(cfg):
         return 0
     say("todo   server       not ready yet -- spark check")
     return 1
+
+
+def _start(cfg, demo):
+    if demo:
+        return _serve(cfg)
+    # The interactive server reports its address and may quote a log.
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        rc = _serve(cfg)
+    if rc:
+        say("! the model could not start -- spark check serve")
+    return rc
 
 
 def _first_question(cfg):
@@ -288,14 +297,14 @@ def _first_question(cfg):
                                               " (a guess)" if kind == "estimate" else ""))
 
 
-def _account(user):
+def _account(user, yes, demo):
     """The box's own sealed account, minted here so the very first chat
-    is encrypted at rest. The token prints once -- it is the key to log
-    in from other machines, and there is no reset."""
+    is encrypted at rest. The driver never gets the login token."""
     from . import users
     have = users.account()[0]
     if have:
-        say("ok     account      this machine is %s" % have)
+        if demo:
+            say("ok     account      this machine is %s" % have)
         return
     base = users.sanitize(user)
     name, n = base, 2
@@ -303,13 +312,20 @@ def _account(user):
         name, n = "%s-%d" % (base, n), n + 1
     token = users.add(name)
     users.write_login(name, token, users.unlock(name, token))
-    say("ok     account      %s -- your token, shown once:" % name)
-    say("                    %s" % token)
+    if demo:
+        say("ok     account      %s -- your token, shown once:" % name)
+        say("                    %s" % token)
+    else:
+        say("* your account is ready")
     left = users.legacy_threads()
-    if left and sys.stdin.isatty():
-        from . import confirm
-        if confirm("seal the %d old thread%s into %s" % (left, "" if left == 1 else "s", name)):
+    if left and not yes:
+        label = "seal the %d old thread%s into %s" % (left, "" if left == 1 else "s", name)
+        if _consent(label):
             users.cmd_claim()
+
+
+def _consent(label):
+    return os.environ.get("SPARK_YES") == "1" or question(label, "no").lower() in ("y", "yes")
 
 
 def _closing():
@@ -376,8 +392,7 @@ def notice(ask=False, shown=False):
         for line in NOTICE:
             say(line)
     if ask:
-        from . import confirm
-        if not confirm(NOTICE_QUESTION):
+        if not _consent(NOTICE_QUESTION):
             say("* nothing set up -- %s setup when you are ready" % _tilde(os.path.join(REPO, "bin", "spark"))
                 if shown else "* nothing changed")
             return False
@@ -395,7 +410,7 @@ def _tilde(path):
     return "~" + path[len(HOME):] if path.startswith(HOME + os.sep) else path
 
 
-VOICE_QUESTION = "read aloud to you (for low vision)? [y/N]: "
+VOICE_QUESTION = "read aloud to you (for low vision)"
 
 
 def _voice_question(cfg, yes):
@@ -405,12 +420,7 @@ def _voice_question(cfg, yes):
     if yes or os.environ.get("SPARK_VOICE") or "SPARK_VOICE" in cfg.spark_file:
         return False
     ASKED = True
-    try:
-        ans = input(VOICE_QUESTION).strip().lower()
-    except EOFError:
-        say()
-        return False
-    return ans in ("y", "yes")
+    return question(VOICE_QUESTION, "no").lower() in ("y", "yes")
 
 
 def _voice(want):
@@ -419,10 +429,11 @@ def _voice(want):
     if want:
         from . import voice
         say()
-        voice.cmd_voice(["clear"])
+        return voice.cmd_voice(["clear"])
+    return 0
 
 
-KEYS_QUESTION = "   add the keys? [Y/n]: "
+KEYS_QUESTION = "add the keys"
 KEYS_NO = "* no key added -- spark keys on adds them"
 
 
@@ -450,18 +461,13 @@ def _keys(cfg, yes):
     if any(key.startswith("Esc") for _, key, _, _ in keys.rows(shell)):
         say("   with the keys, " + keys.ESC_WAIT)
     say("   spark keys moves one, or turns them all off")
-    try:
-        ans = input(KEYS_QUESTION).strip().lower()
-    except EOFError:
-        say()
-        return None
-    if ans in ("", "y", "yes"):
+    if question(KEYS_QUESTION, "yes").lower() in ("y", "yes"):
         return False
     say(KEYS_NO)
     return True
 
 
-USE_IT = "   use it, and download no model? [Y/n]: "
+USE_IT = "use it, and download no model"
 # llama-server's own default port is 9931 since b11960 (8080 before, which
 # SPARK_PORT's default still is): a stock server started with no --port
 # listens there, so setup looks on both, SPARK_PORT first
@@ -488,21 +494,21 @@ def _joining(yes):
     if yes:
         return True
     say("* this machine shares its model")
-    try:
-        ans = input(USE_IT).strip().lower()
-    except EOFError:
-        return True
-    return ans in ("", "y", "yes")
+    return question(USE_IT, "yes").lower() in ("y", "yes")
 
 
-def _engine_probe(cfg, url):
+def _engine_probe(cfg, url, demo=True):
     """`--engine URL` asked before anything is written: a spark machine
     there is `spark client URL`'s to join (it holds the accounts, so
     none is made here), and a URL nothing answers at is no engine."""
     fh = wire.forge_health(url, cfg=cfg)
     if isinstance(fh, dict):
+        if not demo:
+            raise Abort("this is a spark machine -- spark client URL", 2)
         raise Abort("%s is a spark machine -- spark client %s" % (url, url), 2)
     if fh == "down" or wire.health(url) not in ("ok", "loading"):
+        if not demo:
+            raise Abort("no answer -- start your llama-server first", 2)
         raise Abort("no answer from %s -- start your llama-server first" % url, 2)
 
 
@@ -523,12 +529,8 @@ def _own_engine(cfg, name, user, opts, yes, voice, keys_off=None):
         if not url:
             return None
         ASKED = True
-        say("* a llama-server of yours answers at %s" % url)
-        try:
-            ans = input(USE_IT).strip().lower()
-        except EOFError:
-            ans = ""
-        if ans not in ("", "y", "yes"):
+        say("* a llama-server of yours answers at %s" % url if opts.get("demo", True) else "* your server is answering")
+        if question(USE_IT, "yes").lower() not in ("y", "yes"):
             return None
     return _join(name, user, opts, yes, voice, url, keys_off)
 
@@ -540,37 +542,93 @@ def _join(name, user, opts, yes, voice=False, own="", keys_off=None):
     `own` is the user's own llama-server instead (_own_engine): the same
     shape, with no shared token."""
     url = own
-    try:
-        with open(SHARE_URL, encoding="utf-8") as f:
-            url = url or f.read().strip()
-    except OSError:
-        pass
     if not url:
-        url = "" if yes else input("   its address [http://127.0.0.1:8080]: ").strip()
-        url = url or "http://127.0.0.1:8080"
+        from . import bounded
+        try:
+            with bounded.regular(SHARE_URL, nofollow=True) as f:
+                raw = f.read(2050)
+            if len(raw) > 2049:
+                raise Abort("invalid engine address", 2)
+            url = raw.decode("utf-8").removesuffix("\n")
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeError):
+            raise Abort("cannot read the shared engine address", 2)
+    if not url:
+        default = config.load().loopback_url()
+        url = default if yes else question("its address", default)
+    if not _valid_url(url):
+        raise Abort("invalid engine address", 2)
     say()
-    _write(name, user, "none", keys_off)                    # SITE_AI_MODEL=none
+    _step(2)
+    _write(name, user, "none", keys_off, opts["demo"])                    # SITE_AI_MODEL=none
     site.set_keys(_quiet=True, SITE_PEER_AI_URL=url)
     if own:
         # what the peer is, recorded before the account is made: its
         # token must never ride a request to the user's own server
         wire.forget_peer()
         wire.note_peer(config.load(), url, "engine")
-        say("ok     engine       %s, your own llama-server" % url)
+        if opts["demo"]:
+            say("ok     engine       %s, your own llama-server" % url)
     else:
         site.set_keys(_file=SPARK_ENV, _quiet=True, SPARK_API_KEY_FILE=SHARE_TOKEN)
-        say("ok     join         %s, the shared model" % url)
-    _account(user)                                          # this user's own sealed store, no root
-    rc = site.apply(CORE_ROWS, stream=True, settings_saved=True)
-    if rc != 0:
+        if opts["demo"]:
+            say("ok     join         %s, the shared model" % url)
+    _account(user, yes, opts["demo"])
+    return _finish(config.load(), opts, voice, remote=True)
+
+
+STEPS = ("choose your settings", "save your choices", "set up spark", "check this machine")
+
+
+def _step(n):
+    say("* step %d of %d -- %s" % (n, len(STEPS), STEPS[n - 1]))
+
+
+def _finish(cfg, opts, voice, remote=False, local=False):
+    _step(3)
+    waiting = ""
+    with tempfile.TemporaryDirectory(prefix="spark-setup-") as tmp:
+        from . import progress
+        plan = [] if os.environ.get("SPARK_NO_APPLY") else _plan()
+        try:
+            downloads = progress.planned(cfg, plan, tmp)
+        except ValueError as e:
+            raise Abort(str(e)) from e
+        if not remote:
+            waiting = _sudo(plan, opts["yes"] or not sys.stdin.isatty())
+        with progress.watch(downloads):
+            rc = site.apply([], settings_saved=True, setup_tmp=tmp, setup_quiet=not opts["demo"])
+        if not rc:
+            for item in downloads:
+                item.finish()
+    if waiting:
+        say("todo   packages     still to install: %s -- %s, then spark setup again"
+            % (waiting, packages.install_line(waiting.split())))
+    if rc:
         return rc
-    _rc_line()
-    cfg = config.load()
-    if opts["serve"]:
-        _first_question(cfg)                                # asks the shared engine
-    _voice(voice)
-    _closing()
-    return 0
+    if not local and not remote:
+        say("* no model chosen -- spark model NAME, or spark client URL")
+    if opts["serve"] and (local or remote or cfg.prefer_url):
+        cfg = config.load()
+        if local and not os.environ.get("SPARK_NO_APPLY"):
+            rc = _start(cfg, opts["demo"])
+        if not rc and opts["demo"]:
+            _first_question(cfg)
+    if not rc:
+        rc = _voice(voice)
+    _step(4)
+    if not os.environ.get("SPARK_NO_APPLY"):
+        from . import check
+        ctx = check.Ctx(fresh=True)
+        rows = check.run_rows(ctx)
+        if not os.environ.get("SPARK_NO_REFRESH"):
+            check.write_snapshot(ctx, rows)
+        for line in check.first_run_summary(rows):
+            say(line)
+    if opts["demo"]:
+        _closing()
+    return rc
 
 
 def _run(opts):
@@ -578,9 +636,11 @@ def _run(opts):
     yes = opts["yes"] or not sys.stdin.isatty()
     cfg = config.load()
     if opts["engine"] is not None:
-        _engine_probe(cfg, opts["engine"])
-    cli.cmd_ver([])
-    say()
+        _engine_probe(cfg, opts["engine"], opts["demo"])
+    if opts["demo"]:
+        cli.cmd_ver([])
+        say()
+    _step(1)
     if not notice(ask=not yes, shown=bool(os.environ.get("SPARK_NOTICE_SHOWN"))):
         return 0
     name = _decide(cfg, "SITE_NAME", opts["name"], cfg.name, "this machine's name", yes)
@@ -596,10 +656,11 @@ def _run(opts):
         return _join(name, user, opts, yes, voice, keys_off=keys_off)
     if ASKED:
         say()          # one blank line after the questions; none when there were none
-    default = _table(cfg)
+    default = _table(cfg, quiet=yes and not opts["demo"])
     model = _model(cfg, opts, default, yes)
     say()
-    _write(name, user, model, keys_off)
+    _step(2)
+    _write(name, user, model, keys_off, opts["demo"])
     if model == "none":
         # no brain here yet, so no account yet: a box mints its own on the
         # first thread write (spark model NAME), and a client of a FORGE
@@ -607,31 +668,8 @@ def _run(opts):
         # FORGE it answers from is the account authority
         say("skip   account      no model here -- on a client: spark user login NAME")
     else:
-        _account(user)
-    cfg = config.load()
-    waiting = _sudo(_packages_pending(), yes)
-    pend = [] if os.environ.get("SPARK_NO_APPLY") else modeltab._downloads_pending(cfg)
-    modeltab._announce_downloads(pend)
-    rc = site.apply(CORE_ROWS, stream=True, settings_saved=True)
-    if waiting:
-        say("todo   packages     still to install: %s -- %s, then spark setup again"
-            % (waiting, packages.install_line(waiting.split())))
-    if rc != 0:
-        return rc
-    _rc_line()
-    if model == "none":
-        say("* no model chosen -- spark model NAME, or spark client URL")
-    if opts["serve"] and (model != "none" or cfg.prefer_url):
-        cfg = config.load()
-        # SPARK_NO_APPLY (tests): no server here, but the question still
-        # goes to whatever brain the environment names (the smoke stub)
-        if model != "none" and not os.environ.get("SPARK_NO_APPLY") and _serve(cfg) != 0:
-            _closing()
-            return 1
-        _first_question(cfg)
-    _voice(voice)
-    _closing()
-    return 0
+        _account(user, yes, opts["demo"])
+    return _finish(config.load(), opts, voice, local=model != "none")
 
 
 def main(args):

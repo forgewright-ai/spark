@@ -221,6 +221,16 @@ def paged(fn):
     return rc
 
 
+def question(label, default, read=None):
+    """First run: show the default exactly once. Enter and EOF keep it."""
+    prompt = "* %s? [%s]: " % (label, default)
+    try:
+        return ((read or input)(prompt) or "").strip() or default
+    except EOFError:
+        say()
+        return default
+
+
 def confirm(question):
     """The one confirm shape (grammar rule 5): `<question>? yes/NO: ` --
     only y or yes proceeds; Enter, anything else, or EOF is no. SPARK_YES=1
