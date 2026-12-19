@@ -155,10 +155,17 @@ class AdvisoryCases(unittest.TestCase):
                     self.assertIn("nodt", summary)
                 paths[feed] = [[advisory("safe", AFTER, product("< 1.13.8"))]]
                 self.assertNotIn("safe", check(0))
-                paths[feed] = [[advisory("text", AFTER, product("untrusted text"))]]
-                summary = check(0)
-                self.assertIn("published after the pin", summary)
-                self.assertNotIn("untrusted text", summary)
+                # No affected row here. A review alone fails only when
+                # published strictly after the pin's commit.
+                for published, expected in ((AFTER, 1), (CUTOFF, 0), (BEFORE, 0), (None, 0)):
+                    with self.subTest(published=published):
+                        paths[feed] = [[advisory("text", published, product("untrusted text"))]]
+                        summary = check(expected)
+                        self.assertIn("Affected (0)", summary)
+                        self.assertIn("Needs review (1)", summary)
+                        self.assertIn("GHSA-abcd-1234-text", summary)
+                        self.assertEqual("published after the pin" in summary, published == AFTER)
+                        self.assertNotIn("untrusted text", summary)
                 paths[tag_path] = {"ref": "refs/tags/v1.13", "object": exact["object"]}
                 self.assertIn("Upstream tag mapping unavailable", check(1))
                 paths[tag_path] = exact

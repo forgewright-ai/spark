@@ -611,8 +611,9 @@ tests/          smoke.py (the spine end to end against a stub engine; its
                 triples with the published affected ranges. A match fails
                 the run and names the advisory, pin and range in the summary.
                 The summary lists unclear packages, ranges and conflicting
-                fixes for review. Only these entries get a date notice when
-                newer than the pin. A failed lookup fails the run. The job
+                fixes for review. A review item published after the pinned
+                commit also fails the run. An older or undated item stays
+                in the summary. A failed lookup fails the run. The job
                 has read access only. It opens no issue and changes no pin.
                 workflows/line-audition-help.yml: by hand, each OS's --help for
                 the commands the prompt-line audition names, as artifacts
@@ -3519,7 +3520,9 @@ ssh-keygen (openssh). `get` asks for both before it clones.
    the section only once the tag exists, because it renders the newest
    release tag.
    `tests/docs_test.py` refuses a heading more than one release ahead
-   of that tag.
+   of that tag. While the next release is open, the owner can leave
+   `docs/ROADMAP.md` at the last released minor. Once the new tag
+   exists, the roadmap must name its minor.
    Commit: the pre-commit hook runs the fast gate. Land it with `sh
    tests/land.sh`. That pushes the commit to a `try/` branch, waits for
    `ci.yml`, and on green moves `main` forward to the same commit. On

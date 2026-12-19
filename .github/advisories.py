@@ -161,6 +161,7 @@ def run(runtime, api=gh_json):
     if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
         raise ValueError("upstream advisory response was not a complete paginated list")
     matches, review = [], []
+    recent_review = False
     outside = 0
     for page in pages:
         for advisory in page:
@@ -172,7 +173,10 @@ def run(runtime, api=gh_json):
                 matches.append("- %s in %s" % (ident, ", ".join("`%s`" % spec for spec in ranges)))
             elif verdict == UNKNOWN:
                 published = utc_date(advisory.get("published_at"))
-                note = " (published after the pin)" if cutoff and published and published > cutoff else ""
+                note = ""
+                if cutoff and published and published > cutoff:
+                    recent_review = True
+                    note = " (published after the pin)"
                 review.append("- %s%s" % (ident, note))
             else:
                 outside += 1
@@ -185,7 +189,7 @@ def run(runtime, api=gh_json):
     if review:
         report.extend(["", "### Needs review (%d)" % len(review), "", *review])
     report.extend(["", "%d outside the listed ranges." % outside, ""])
-    return "\n".join(report), bool(matches) or not commit
+    return "\n".join(report), bool(matches) or recent_review or not commit
 
 
 def main(runtime, api=gh_json):
