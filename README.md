@@ -285,6 +285,8 @@ basics and checks for updates. There is no telemetry.
 A release is signed. A first install checks it against the key inside
 `get`. Each update checks against the key already installed, and only
 moves forward. A clone on `main` is not checked.
+Before running `get`, you can check the installer, software inventory
+and file hashes [offline](docs/INSTALL.md#check-a-release-offline).
 
 ## On this machine
 
