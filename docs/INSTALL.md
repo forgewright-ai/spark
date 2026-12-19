@@ -937,6 +937,21 @@ the same under Bugs.
 8. `1 record in thread ID could not be read -- skipped`: part of that
    thread is damaged on disk. The rest of it reads, and new turns land.
 
+### Check a release offline
+
+Save `get`, `sbom.cdx.json` and `release-manifest.json` in one
+directory. Use a trusted spark checkout that already has the signed tag
+and its full tree. Use an `allowed-signers` file you already trust
+from a prior release. Replace the tag, directory and file below.
+
+```sh
+python3 .github/release-assets.py verify vX.Y DIR --allowed-signers FILE
+```
+
+The command checks the tag signature and compares all three downloads
+with the files it rebuilds. The manifest lists a SHA-256 hash for each
+file in the signed tree. It never runs the downloaded installer.
+
 ## 8. What an attacker can and cannot do
 
 The page binds loopback by default. Sharing it requires HTTPS. The raw

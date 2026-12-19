@@ -3539,18 +3539,26 @@ ssh-keygen (openssh). `get` asks for both before it clones.
    `get` is the one-liner at `releases/latest/download/get`. The
    CycloneDX 1.5 SBOM is the signed tree's declared inventory, not an
    installed inventory. Its timestamp is the commit time at the tag.
-   The manifest names the tag object and commit and the two hashes.
-   To verify a downloaded bundle offline, use a trusted checkout and
-   an independently trusted prior SSH `allowed-signers` file:
+   The manifest names the signed tag object and its commit. In schema 2,
+   `sha256` covers the installer and SBOM. `tree_sha256` maps every
+   tracked path to the SHA-256 of its Git blob, including the stored
+   text of each link. The builder never follows a link. Only regular
+   files supply the installer and the inputs to `spark ver --sbom`.
+
+   To verify offline, put the three downloads in `DIR`. Use a trusted
+   checkout with the annotated tag and all its objects already present.
+   Set `TRUSTED_FILE` to the path of an independently trusted prior SSH
+   `allowed-signers` file. Substitute the release tag for `vX.Y`.
 
    ```sh
    python3 .github/release-assets.py verify vX.Y DIR \
      --allowed-signers TRUSTED_FILE
    ```
 
-   The verifier checks the tag before it regenerates the three files
-   from the signed Git tree and compares the exact bytes. The manifest
-   is not a signature or a builder attestation.
+   The verifier checks the signature and tag name first. It rebuilds
+   all three files from the signed tree, then compares the exact bytes.
+   A missing object or any difference fails the check. For an older
+   schema 1 bundle, use the verifier from that trusted release.
 3. The project site (spark.forgewright.ai) is rendered outside this
    tree, at the newest signed tag. Run its render by hand now (`gh
    workflow run` in the repository that renders it), or let its

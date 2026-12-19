@@ -192,7 +192,7 @@ WINDOWS
   wsl --install -d Ubuntu-24.04   then install as on Linux
 
 DOCUMENTS
-  docs/INSTALL.md                 install, models, other machines, updates
+  docs/INSTALL.md                 install, models, updates, verify offline
   docs/CHEATSHEET.txt             this page
   docs/CHANGELOG.md               what each release changed
   docs/ROADMAP.md                 what comes next
