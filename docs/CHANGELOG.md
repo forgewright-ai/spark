@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.120
+
+- The weekly check compares the pinned engine and voice releases with
+  the affected versions in each advisory. A match fails the run and
+  appears in its summary. The check opens no issue (#191).
+
 ## v1.119.3
 
 - S3: `spark model add` also served the model it added, and a download

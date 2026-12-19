@@ -983,6 +983,11 @@ names what spark uses, with the notice. `spark stats --sends` shows
 acknowledged model request body bytes from recorded turns, by
 destination and day. Other network traffic is not counted.
 
+The weekly `advisories` check on GitHub reads the engine and voice
+versions in the repository. A match with a published advisory fails
+the run. The run summary lists matches and cases that need review.
+The check opens no issues and leaves the versions in place.
+
 ## How it fits together
 
 - The engine, llama-server on port 8080, runs the model.

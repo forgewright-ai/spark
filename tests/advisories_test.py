@@ -28,10 +28,14 @@ def advisory(label, published, *products):
             "vulnerabilities": list(products)}
 
 
+def triage(runtime, pin, commit, rows):
+    verdict, _ = APP["triage"](runtime, pin, commit, rows)
+    return verdict
+
+
 class AdvisoryCases(unittest.TestCase):
     def test_native_range_matching(self):
-        triage = APP["triage"]
-        for spec in ("= 1.13.8", "= v1.13.8", "< 2.0.0", ">= 1.9.0, < 1.14.0",
+        for spec in ("= 1.13.8", "= v1.13.8", "1.13.8", "< 2.0.0", ">= 1.9.0, < 1.14.0",
                      ">= 1.13.8, <= 1.13.8", "<= 1.13.8", "> 1.13.7"):
             with self.subTest(spec=spec):
                 self.assertEqual(triage(SHERPA, PIN, COMMIT, [product(spec)]), APP["MATCH"])
@@ -42,20 +46,19 @@ class AdvisoryCases(unittest.TestCase):
     def test_zero_version_with_and_without_a_lower_bound(self):
         for spec in ("<= 0.0.0", "< 1.0.0", ">= 0.0.0", ">= 0.0.0, < 1.0.0"):
             with self.subTest(spec=spec):
-                self.assertEqual(APP["triage"](SHERPA, "v0.0.0", COMMIT, [product(spec)]), APP["MATCH"])
+                self.assertEqual(triage(SHERPA, "v0.0.0", COMMIT, [product(spec)]), APP["MATCH"])
         for spec in ("< 0.0.0", "> 0.0.0", "> 0.0.0, < 1.0.0"):
             with self.subTest(spec=spec):
-                self.assertEqual(APP["triage"](SHERPA, "v0.0.0", COMMIT, [product(spec)]), APP["OUTSIDE"])
+                self.assertEqual(triage(SHERPA, "v0.0.0", COMMIT, [product(spec)]), APP["OUTSIDE"])
 
     def test_unknown_schema_does_not_exclude(self):
-        triage = APP["triage"]
         rows = ([product(">= 1.9.0", ecosystem="pip")],
                 [product(">= 1.9.0", name="sherpa-onnx-go")],
                 [product(">= 1.13.7-rc1")], [product(">= 01.13.8")],
                 [product(">= 2.0.0, < 1.0.0")],
                 [product("> 1.13.8, <= 1.13.8")],
                 [product("*")], [product(None)], [None], [],
-                [product("< 1.0.0"), product("*")],
+                [product("< 1.0.0"), product("*")], [product(">= 1.0.0", fixed=">= 1.13.8")],
                 [product("= 1.13.8"), product("= 1.13.7", fixed="v1.13.8")])
         for products in rows:
             with self.subTest(products=products):
@@ -63,13 +66,42 @@ class AdvisoryCases(unittest.TestCase):
         self.assertEqual(triage(SHERPA, PIN, None, [product("= 1.13.8")]), APP["UNKNOWN"])
         self.assertEqual(triage(SHERPA, "new-tag", COMMIT, [product("= 1.13.8")]), APP["UNKNOWN"])
 
-    def test_llama_builds_have_no_numeric_order_or_aliases(self):
-        for spec, expected in (("= b11960", "MATCH"), ("= b1196", "UNKNOWN"),
-                               ("< b11961", "UNKNOWN"), ("= 11960", "UNKNOWN"),
-                               ("= 0.8.0", "UNKNOWN")):
+    def test_llama_build_bounds_and_native_package_names(self):
+        for spec, expected in (("= b11960", "MATCH"), ("b11960", "MATCH"),
+                               ("<b11961", "MATCH"), (">= b9999,<= b11960", "MATCH"),
+                               ("= b1196", "OUTSIDE"), ("< b11960", "OUTSIDE"),
+                               ("> b11960", "OUTSIDE"), ("<=b9999", "OUTSIDE"),
+                               ("= 11960", "UNKNOWN"), ("= 0.8.0", "UNKNOWN"),
+                               ("< b11961 or later", "UNKNOWN"), ("< b11960-rc", "UNKNOWN")):
             with self.subTest(spec=spec):
-                self.assertEqual(APP["triage"](LLAMA, "b11960", COMMIT,
-                                                [product(spec, name=LLAMA)]), APP[expected])
+                row = product(spec, name=LLAMA)
+                self.assertEqual(triage(LLAMA, "b11960", COMMIT, [row]), APP[expected])
+        for name, ecosystem in ((LLAMA, ""), ("ggml-org/llama.cpp", ""), ("", LLAMA)):
+            row = product("<b11961", name=name, ecosystem=ecosystem)
+            self.assertEqual(triage(LLAMA, "b11960", COMMIT, [row]), APP["MATCH"])
+        for name, ecosystem in (("", ""), (LLAMA, "pip"), ("other", LLAMA)):
+            row = product("<b11961", name=name, ecosystem=ecosystem)
+            self.assertEqual(triage(LLAMA, "b11960", COMMIT, [row]), APP["UNKNOWN"])
+
+    def test_engine_pin_matches_on_second_page(self):
+        upstream = "repos/ggml-org/llama.cpp/"
+        paths = {
+            upstream + "git/ref/tags/b10000": {"ref": "refs/tags/b10000",
+                                               "object": {"type": "commit", "sha": COMMIT}},
+            upstream + "commits/" + COMMIT: {"sha": COMMIT, "commit": {"committer": {"date": CUTOFF}}},
+            upstream + "security-advisories?state=published": [
+                [advisory("out1", AFTER, product("<= b9999", LLAMA, fixed=">= b10000"))],
+                [advisory("hit1", BEFORE, product("< b9999", LLAMA),
+                          product(">= b9999, < b10001", LLAMA, fixed=">= b10001"))]],
+        }
+        with patch.object(Path, "read_text", autospec=True, return_value="LLAMA_VERSION=b10000\n") as read:
+            report, failed = APP["run"](LLAMA, lambda path, *args: paths[path])
+        read.assert_called_once_with(Path("engine.env"))
+        self.assertTrue(failed)
+        self.assertIn("GHSA-abcd-1234-hit1", report)
+        self.assertIn(">= b9999, < b10001", report)
+        self.assertNotIn("out1", report)
+        self.assertNotIn("< b9999", report)
 
     def test_verified_reference_and_pagination(self):
         upstream = "repos/k2-fsa/sherpa-onnx/"
@@ -97,27 +129,43 @@ class AdvisoryCases(unittest.TestCase):
             try:
                 os.chdir(temp)
                 Path("voice.env").write_text("VOICE_RUNTIME_VERSION=" + PIN + "\n")
+                target = Path("summary")
+
+                def check(expected):
+                    target.write_text("prior step\n")
+                    with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(target)}):
+                        self.assertEqual(APP["main"](SHERPA, api), expected)
+                    self.assertEqual(set(os.listdir()), {"summary", "voice.env"})
+                    summary = target.read_text()
+                    self.assertTrue(summary.startswith("prior step\n"))
+                    self.assertIn(PIN, summary)
+                    return summary
+
+                feed = upstream + "security-advisories?state=published"
                 for ref in (exact, annotated):
                     paths[tag_path] = ref
-                    summary = APP["run"](SHERPA, api)
-                    issue = Path("body.md").read_text()
-                    self.assertIn(COMMIT, issue)
-                    self.assertIn("old1", issue)  # Positive match wins even before the cutoff.
-                    self.assertIn("new2", issue)  # New unknown follows the prior notice rule.
-                    self.assertIn("nodt", issue)  # Unknown time cannot exclude review.
+                    summary = check(1)
+                    self.assertIn(COMMIT, summary)
+                    self.assertIn("old1", summary)  # Affected, even before the cutoff.
+                    self.assertIn("= 1.13.8", summary)
+                    self.assertNotIn("new1", summary)  # Outside, even after the cutoff.
                     self.assertIn("old2", summary)
-                    self.assertNotIn("old2", issue)
-                    self.assertNotIn("new1", issue)
+                    self.assertIn("new2", summary)
+                    self.assertIn("published after the pin", summary)
+                    self.assertIn("nodt", summary)
+                paths[feed] = [[advisory("safe", AFTER, product("< 1.13.8"))]]
+                self.assertNotIn("safe", check(0))
+                paths[feed] = [[advisory("text", AFTER, product("untrusted text"))]]
+                summary = check(0)
+                self.assertIn("published after the pin", summary)
+                self.assertNotIn("untrusted text", summary)
                 paths[tag_path] = {"ref": "refs/tags/v1.13", "object": exact["object"]}
-                summary = APP["run"](SHERPA, api)
-                self.assertIn("Upstream tag mapping unavailable", summary)
-                self.assertIn("old2", Path("body.md").read_text())
-                self.assertNotIn(APP["MATCH"], summary)
-                paths[upstream + "security-advisories?state=published"] = [[]]
-                self.assertIn("No published advisories", APP["run"](SHERPA, api))
-                self.assertEqual(Path("body.md").read_text(), "")
+                self.assertIn("Upstream tag mapping unavailable", check(1))
+                paths[tag_path] = exact
+                paths[feed] = [[]]
+                self.assertIn("No published advisories", check(0))
                 for malformed in ([], {}, [[{"ghsa_id": "../unexpected"}]]):
-                    paths[upstream + "security-advisories?state=published"] = malformed
+                    paths[feed] = malformed
                     with self.assertRaises(ValueError):
                         APP["run"](SHERPA, api)
             finally:
