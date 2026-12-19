@@ -241,7 +241,7 @@ Its verdict is one more label:
 - `needs-steps`: the steps could not be followed, and the comment says
   what is missing.
 - `arc`: the fix needs a new command, option, key, check row or help
-  row, so it goes to the roadmap for a planned release.
+  row. Track the fix on its issue for a planned release.
 - `not-a-bug`: the comment says what spark promises instead.
 
 A fixed issue closes when the fix lands on `main`, and a comment names
@@ -250,11 +250,6 @@ the release that carries it.
 Questions and ideas go to Discussions:
 https://github.com/forgewright-ai/spark/discussions. A model row has
 its own form.
-
-## Roadmap
-
-`docs/ROADMAP.md` lists what comes next. An idea that is not there is
-an issue away.
 
 ## Voice
 

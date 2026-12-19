@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.120
+
+- The repository no longer ships a roadmap or requires a roadmap
+  update for a release. Planned fixes stay on their issues.
+
 ## v1.119.3
 
 - S3: `spark model add` also served the model it added, and a download
