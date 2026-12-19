@@ -949,8 +949,9 @@ python3 .github/release-assets.py verify vX.Y DIR --allowed-signers FILE
 ```
 
 The command checks the tag signature and compares all three downloads
-with the files it rebuilds. The manifest lists a SHA-256 hash for each
-file in the signed tree. It never runs the downloaded installer.
+with the files it rebuilds. It never runs the downloaded installer.
+Earlier manifests (schema 1) cover the installer and software inventory.
+Schema 2 adds a SHA-256 hash for each file in the signed tree.
 
 ## 8. What an attacker can and cannot do
 

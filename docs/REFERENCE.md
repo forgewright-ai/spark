@@ -3516,7 +3516,9 @@ ssh-keygen (openssh). `get` asks for both before it clones.
    the section only once the tag exists, because it renders the newest
    release tag.
    `tests/docs_test.py` refuses a heading more than one release ahead
-   of that tag.
+   of that tag. While the next release is open, the owner can leave
+   `docs/ROADMAP.md` at the last released minor. Once the new tag
+   exists, the roadmap must name its minor.
    Commit: the pre-commit hook runs the fast gate. Land it with `sh
    tests/land.sh`. That pushes the commit to a `try/` branch, waits for
    `ci.yml`, and on green moves `main` forward to the same commit. On
@@ -3557,8 +3559,9 @@ ssh-keygen (openssh). `get` asks for both before it clones.
 
    The verifier checks the signature and tag name first. It rebuilds
    all three files from the signed tree, then compares the exact bytes.
-   A missing object or any difference fails the check. For an older
-   schema 1 bundle, use the verifier from that trusted release.
+   For a schema 1 download it rebuilds the earlier manifest with just
+   the installer and SBOM hashes. A missing object or any difference
+   fails the check.
 3. The project site (spark.forgewright.ai) is rendered outside this
    tree, at the newest signed tag. Run its render by hand now (`gh
    workflow run` in the repository that renders it), or let its

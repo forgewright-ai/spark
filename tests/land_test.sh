@@ -389,6 +389,30 @@ PY
         || bad "release assets: local export attributes changed assets"
     asset verify v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" >/dev/null \
         && ok "release assets: offline verification accepts the trusted signed tag" || bad "release assets: verification"
+
+    # Reproduce the original manifest format independently of the builder.
+    mkdir "$T/legacy"
+    cp "$T/bundle/get" "$T/bundle/sbom.cdx.json" "$T/legacy/"
+    python3 - "$T/legacy" "$base" "$tag_object" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+source = {"tag": "v9.9", "tag_object": sys.argv[3], "commit": sys.argv[2]}
+digests = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+           for name in ("get", "sbom.cdx.json")}
+legacy = {"schema": 1, "source": source, "inventory": "declared", "sha256": digests}
+(root / "release-manifest.json").write_text(json.dumps(legacy, indent=2) + "\n")
+PY
+    asset verify v9.9 "$T/legacy" --allowed-signers "$T/asset-signers" >/dev/null \
+        && ok "release assets: offline verification accepts a signed schema 1 bundle" || bad "release assets: schema 1"
+    printf ' ' >> "$T/legacy/release-manifest.json"
+    rc=0; out=$(asset verify v9.9 "$T/legacy" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'release-manifest.json does not match' \
+        && ok "release assets: a changed schema 1 manifest is refused" || bad "release assets: changed schema 1: $out"
+
     rc=0; out=$(asset verify v9.9 "$T/bundle" --allowed-signers "$T/other-signers" 2>&1) || rc=$?
     [ "$rc" -eq 1 ] && echo "$out" | grep -q 'not trusted by the supplied SSH allowlist' \
         && ok "release assets: an unrelated SSH allowlist is refused" || bad "release assets: wrong key: $out"

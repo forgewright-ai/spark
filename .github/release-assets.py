@@ -62,6 +62,8 @@ def blobs(commit):
         entries.append((blob[1], blob[2], path.decode("utf-8")))
 
     requests = b"".join(oid + b"\n" for _, oid, _ in entries)
+    # The entire tree must fit in memory and finish within git()'s single
+    # 30 second timeout for this batch. The clock does not reset per blob.
     batch = io.BytesIO(git("cat-file", "--batch", input=requests))
     for mode, oid, name in entries:
         header = batch.readline().split()
@@ -125,11 +127,20 @@ def artifacts(src):
 
 
 def same_bytes(path, expected):
-    # Check at most the expected length and one byte; downloaded data is
-    # not executed or parsed. A coordinated replacement cannot self-vouch.
+    # Schema 1 is shorter, so the current size bounds either format.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
-        return stat.S_ISREG(os.fstat(fd).st_mode) and f.read(len(expected) + 1) == expected
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        data = f.read(len(expected) + 1)
+    # Read only the canonical schema prefix from the download. Rebuild the
+    # earlier format from trusted bytes and still compare every byte.
+    if path.name == MANIFEST and data.startswith(b'{\n  "schema": 1,\n'):
+        legacy = json.loads(expected)
+        legacy["schema"] = 1
+        del legacy["tree_sha256"]
+        expected = json_bytes(legacy)
+    return data == expected
 
 
 def main():

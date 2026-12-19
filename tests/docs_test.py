@@ -1078,10 +1078,6 @@ def main():
                 stale.append("%s: '%s'" % (f, m.group(1)))
     check(not stale, "every signed line names a verb that exists%s"
           % ("" if not stale else " (found %s)" % ", ".join(stale[:3])))
-    # the roadmap starts where the changelog's top section is
-    top = re.search(r"^## v(\d+\.\d+)(?:\.\d+)?$", read("docs/CHANGELOG.md"), re.M).group(1)
-    m = re.search(r"What comes after v(\d+\.\d+)", read("docs/ROADMAP.md"))
-    check(m is not None and m.group(1) == top, "docs/ROADMAP.md: 'What comes after v%s' names docs/CHANGELOG.md's top section" % top)
     # the gated row lists: docs/REFERENCE.md states their counts, and names the
     # client's rows one by one
     src = read(os.path.join("lib", "spark", "check.py"))
@@ -1114,14 +1110,23 @@ def main():
     except (OSError, subprocess.CalledProcessError):
         tag = ""
     top = re.search(r"^## v(\d+)\.(\d+)(?:\.(\d+))?$", read("docs/CHANGELOG.md"), re.M)
+    roadmap_versions = [".".join(top.groups()[:2])] if top else []
     if tag and top and re.match(r"^\d+\.\d+(?:\.\d+)?$", tag):
         head = (int(top.group(1)), int(top.group(2)), int(top.group(3) or 0))
         t = [int(x) for x in tag.split(".")] + [0]
         tmaj, tmin, tpat = t[0], t[1], t[2]
-        allowed = ((tmaj, tmin, tpat), (tmaj, tmin, tpat + 1), (tmaj, tmin + 1, 0), (tmaj + 1, 0, 0))
+        next_releases = ((tmaj, tmin + 1, 0), (tmaj + 1, 0, 0))
+        allowed = ((tmaj, tmin, tpat), (tmaj, tmin, tpat + 1)) + next_releases
         check(head in allowed,
               "docs/CHANGELOG.md: the top section v%s is the newest tag v%s, its next patch, the next minor or the next major"
               % (top.group(0)[4:], tag))
+        # Until the new release is tagged, the owner may keep the roadmap
+        # at the last released minor. A patch already shares that minor.
+        if head in next_releases:
+            roadmap_versions.append("%d.%d" % (tmaj, tmin))
+    m = re.search(r"What comes after v(\d+\.\d+)", roadmap)
+    check(m is not None and m.group(1) in roadmap_versions,
+          "docs/ROADMAP.md: 'What comes after' names v%s" % " or v".join(roadmap_versions))
     # the customer-facing docs speak two nouns, spark and spark apps: the
     # names the code keeps (the FORGE, an ember, the brain, the seed) stay
     # in the maintainer's docs; no doc calls anything frozen or
