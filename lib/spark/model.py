@@ -37,6 +37,23 @@ def _announce_downloads(pend):
         say("ok     download     %s (%.1f GB)" % (r[0], r[3] / 2**30))
 
 
+def _choose(cfg, key, name, match, rows):
+    """Write the choice and run setup. A download that fails or is cut
+    short puts the old choice back: the engine never starts on a missing
+    file (#169)."""
+    was = cfg.site_file.get(key, "auto" if key == "SITE_AI_MODEL" else "none")
+    set_keys(**{key: name})
+    try:
+        pend = [] if os.environ.get("SPARK_NO_APPLY") else _downloads_pending(config.load())
+        _announce_downloads(pend)
+        rc = apply(rows, stream=bool(pend), settings_saved=True)
+    except KeyboardInterrupt:
+        rc = 130
+    if rc != 0 and match and was != name and not os.path.isfile(os.path.join(cfg.models_dir, match[0][1])):
+        set_keys(**{key: was})
+    return rc
+
+
 # ------------------------------------------------------------------ model
 MODEL_USAGE = """%s model -- which model this machine serves
 
@@ -459,8 +476,9 @@ def _model_add(args):
     set_keys(_file=USER_MODELS_FILE, _quiet=True, **{
         "MODEL_" + stem: '"%s %s %d %s %d"' % (fname, url, nbytes, sha256, ram_gb),
         "MODEL_" + stem + "_LICENSE": '"%s"' % license_})
-    say("ok     model        added %s (%.1f GB, needs %d GB)" % (name, nbytes / 2**30, ram_gb))
-    return cmd_model([name])
+    say("ok     model        added %s (%.1f GB, needs %d GB) -- spark model %s serves it"
+        % (name, nbytes / 2**30, ram_gb, name))
+    return 0
 
 
 # Include tokenless workers and unfamiliar keys. Process visibility is
@@ -645,10 +663,7 @@ def cmd_model(args):
         return _client_no(cfg, "model")
     if match and not _license_ok(match[0], "model"):
         return 1
-    set_keys(SITE_AI_MODEL=name)
-    pend = [] if os.environ.get("SPARK_NO_APPLY") else _downloads_pending(config.load())
-    _announce_downloads(pend)
-    rc = apply(["engine", "model"], stream=bool(pend), settings_saved=True)
+    rc = _choose(cfg, "SITE_AI_MODEL", name, match, ["engine", "model"])
     if rc != 0:
         return rc
     if os.environ.get("SPARK_NO_APPLY"):
@@ -711,10 +726,7 @@ def cmd_ember(args):
         return _client_no(cfg, "model --chat")
     if match and not _license_ok(match[0], "model --chat"):
         return 1
-    set_keys(SITE_EMBER_MODEL=name)
-    pend = [] if os.environ.get("SPARK_NO_APPLY") else _downloads_pending(config.load())
-    _announce_downloads(pend)
-    rc = apply(["engine", "model", "ember"], stream=bool(pend), settings_saved=True)
+    rc = _choose(cfg, "SITE_EMBER_MODEL", name, match, ["engine", "model", "ember"])
     if rc != 0:
         return rc
     if os.environ.get("SPARK_NO_APPLY"):

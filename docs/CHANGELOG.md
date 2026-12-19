@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.119.3
+
+- S3: `spark model add` also served the model it added, and a download
+  that failed or was cut short left the choice on a missing file; add
+  now only adds the row, and the old choice stays until the file is
+  whole (#169)
+
 ## v1.119.2
 
 - S4: setup's list of keys named what a key replaced by the shell's own

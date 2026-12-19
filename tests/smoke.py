@@ -4456,6 +4456,46 @@ def model_selection_cases(t):
                          "model selection: an explicit override does not serve the same file twice")
 
 
+def model_choice_kept_cases(t):
+    """#169: a choice whose download dies, fails or is cut by Ctrl-C keeps
+    the old choice in site.env, so the engine never starts on a missing
+    file. Setup is stood in for: apply fails or is interrupted."""
+    with tempfile.TemporaryDirectory(prefix="spark-model-kept-") as tmp:
+        conf = os.path.join(tmp, ".config", "spark")
+        models = os.path.join(tmp, "weights")
+        os.makedirs(conf)
+        os.makedirs(models)
+        with open(os.path.join(models, "kept.gguf"), "wb") as f:
+            f.write(b"scratch fixture")
+        with open(os.path.join(conf, "models.env"), "w") as f:
+            for key, fname in (("KEPT", "kept.gguf"), ("FRESH", "fresh.gguf")):
+                f.write('MODEL_%s="%s https://example.invalid/%s 1 %s 1"\nMODEL_%s_LICENSE="MIT https://x"\n'
+                        % (key, fname, fname, "0" * 64, key))
+        site_env = os.path.join(conf, "site.env")
+        script = os.path.join(tmp, "choose.py")
+        with open(script, "w") as f:
+            f.write("import sys\nsys.path.insert(0, %r)\nfrom spark import model\n"
+                    "def setup(*a, **k):\n"
+                    "    if sys.argv[3] == 'int':\n        raise KeyboardInterrupt\n"
+                    "    return 1\n"
+                    "model.apply = setup\n"
+                    "sys.exit(model.cmd_model([sys.argv[2]]) if sys.argv[1] == 'line' "
+                    "else model.cmd_ember([sys.argv[2]]))\n" % os.path.join(REPO, "lib"))
+        env = {"HOME": tmp, "PATH": os.defpath, "SPARK_MODELS_DIR": models, "SPARK_NO_REFRESH": "1",
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        for role, key in (("line", "SITE_AI_MODEL"), ("chat", "SITE_EMBER_MODEL")):
+            for how in ("fail", "int"):
+                with open(site_env, "w") as f:
+                    f.write("SITE_AI_MODEL=kept\nSITE_EMBER_MODEL=kept\n")
+                p = subprocess.run([sys.executable, script, role, "fresh", how], env=env, cwd=tmp,
+                                   text=True, capture_output=True, timeout=30)
+                text = open(site_env).read()
+                t.ok(p.returncode != 0 and "%s=kept\n" % key in text and "fresh" not in text,
+                     "spark model%s NAME: a download that %s keeps %s as it was"
+                     % (" --chat" if role == "chat" else "", "fails" if how == "fail" else "is cut by Ctrl-C", key),
+                     "%d: %s%s%s" % (p.returncode, p.stdout, p.stderr, text))
+
+
 # a llama-server the user runs, as a process of its own: the command line
 # reads `python3 DIR/llama-server --port N`, so ps shows what spark looks
 # for. One model with no alias, /props with its context size, no
@@ -13464,8 +13504,10 @@ def main():
              "spark model add --sha256: the user file gets a 5-field row, name tiny-model", outb + errb + user_env)
         t.ok('MODEL_TINY_MODEL_LICENSE="MIT https://x"' in user_env,
              "spark model add: the license lands too", user_env)
-        t.ok("SITE_AI_MODEL=tiny-model\n" in open(home + "/.config/spark/site.env").read(),
-             "spark model add delegates to cmd_model([name]): site.env picks it", outb)
+        t.ok("SITE_AI_MODEL=tiny-model" not in open(home + "/.config/spark/site.env").read()
+             and "spark model tiny-model" in outb,
+             "spark model add only adds the row (#169): site.env keeps its choice, the line names spark model NAME",
+             outb)
         rc, outc, errc = spark("model", "add", add_url, "--sha256", content_sha, "--license", "MIT https://x",
                                 extra={"SPARK_NO_APPLY": "1"})
         t.ok(rc != 0 and "~/.config/spark/models.env" in outc + errc,
@@ -15764,6 +15806,7 @@ site.cmd_headless([])
         continuing_tag_cases(t)
         model_name_cases(t)
         model_selection_cases(t)
+        model_choice_kept_cases(t)
         server_pids_cases(t)
         ps_width_cases(t)
         client_units_cases(t)
