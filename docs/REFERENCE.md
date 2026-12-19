@@ -629,7 +629,6 @@ docs/           every document but the 4 at the root. With a release (the
                 reference), INSTALL.md (every step and every key),
                 CHEATSHEET.txt (one page, 80 columns, what `lp` prints),
                 CHANGELOG.md (release.yml reads its top section as the notes),
-                ROADMAP.md (what comes after the current release, in order),
                 CONTRIBUTING.md (how a change lands, and the voice). The first
                 hour and the apps are sections of README.md
 ```
@@ -2972,11 +2971,14 @@ One grammar for every verb. A verb that breaks a rule is a bug.
 
 ## Adding things
 
+Before adding a new verb, make `spark read` show its first line sooner
+and measure grounding for every model `auto` can pick.
+
 - **A doc.** The project site (spark.forgewright.ai) is the docs
   rendered outside this tree, at the newest signed release tag, never
   main:
   `docs/INSTALL.md`, `docs/CHEATSHEET.txt`, `models.env`,
-  `docs/CHANGELOG.md`, `docs/ROADMAP.md`, `docs/CONTRIBUTING.md`,
+  `docs/CHANGELOG.md`, `docs/CONTRIBUTING.md`,
   and `CREDITS.md`. A change here reaches it with the
   next release, nothing to do, and nothing in this tree builds or
   publishes it (Releasing, step 3). Its look is this tree's: its build
