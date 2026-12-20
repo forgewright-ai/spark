@@ -139,6 +139,7 @@ THE PAGE (open the address spark serve --login prints)
 
 THE MACHINE
   spark setup [--yes]             name, user, model and voice
+  spark setup --yes --no-demo     skip questions and the closing hint
   spark setup --engine URL        set up with your own llama-server
   spark check                     is spark ok: every check, what to fix
                                   engine settings come from spark's own engine
@@ -171,6 +172,7 @@ VOICE AND LOOK
   spark voice listen | stop       ask by voice, stop speaking
   first use                       586 MB on Linux, 602 MB on macOS
   spark awaken                    give this machine a personality and a look
+  spark awaken --answer K=V       repeat for temperament, pace and voice (-h)
   spark look [on|off|auto]        motion, colour and the face
   the face                        waits, answers, rests above your prompt
   spark height [N]                the row spark writes in, 1 to 5

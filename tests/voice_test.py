@@ -409,12 +409,16 @@ check("fetch: a sha256 mismatch is refused, nothing kept of it",
       and not os.path.exists(os.path.join(VDIR, "mouth.sha")) and not leftovers(), (refused, leftovers()))
 check("fetch: the part before it landed whole (runtime, its sha file)",
       voice.installed(voice.parts(fetch_pins())[0]), os.listdir(VDIR))
+said = []
 try:
-    voice.fetch(None, fetch_pins(VOICE_MOUTH=row(GOOD_MOUTH, size=5)), out=lambda s: None)
+    voice.fetch(None, fetch_pins(VOICE_MOUTH=row(GOOD_MOUTH, size=5)), out=said.append)
     refused = ""
 except voice.VoiceError as e:
     refused = str(e)
 check("fetch: a size mismatch is refused before the sha256", "the wrong size" in refused and not leftovers(), refused)
+
+check("fetch: a bad voice download never shows completion",
+      said and not any(line.endswith("done, 0 s left") for line in said), said)
 
 # upstream replaced a file under its name: the pinned hash renewed for the
 # new copy fetches it, and the same file one byte off is refused whole
@@ -561,8 +565,11 @@ said = []
 got = voice.fetch(None, fetch_pins(), out=said.append)
 check("fetch: the missing parts come, each said with its size; the one there is not fetched again",
       got == ["mouth", "ears", "vad"] and fetched == ["mouth.tar.bz2", "ears.tar.bz2", "silero_vad.onnx"]
-      and said == ["downloading the voice (%d of 3, %d MB)" % (k, voice._mb(x["size"]))
-                   for k, x in enumerate(voice.parts(fetch_pins())[1:], 1)], (got, fetched, said))
+      and [line for line in said if line.startswith("* downloading voice")] ==
+      ["* downloading voice (%d of 3) (%d B)" % (k, x["size"])
+       for k, x in enumerate(voice.parts(fetch_pins())[1:], 1)], (got, fetched, said))
+check("fetch: every verified voice part shows bytes done and time left",
+      len([line for line in said if line.endswith(" done, 0 s left")]) == 3, said)
 check("fetch: the top directory is stripped, executables kept, links inside kept",
       os.path.isfile(os.path.join(VDIR, "mouth", "voices.bin"))
       and os.access(os.path.join(VDIR, "runtime", "bin", "sherpa-onnx-offline-tts"), os.X_OK)
@@ -1006,9 +1013,10 @@ if os.path.exists(spark_env):
 
 
 def awaken(answers, extra=None):
-    path = os.path.join(ROOT, "answers")
+    path = os.path.join(HOME, "answers")
     with open(path, "w") as f:
         f.write(answers)
+    os.chmod(path, 0o600)
     env = dict(os.environ, SPARK_AWAKEN_TTY=path, SPARK_BASE_URL="http://127.0.0.1:9", SPARK_API_KEY="t",
                SPARK_TIMEOUT="3", STUB_PLAY="0", **FAKE_ENV)
     env.pop("SPARK_NO_APPLY", None)
@@ -1024,7 +1032,7 @@ kept = voice.read_recipe()
 with open(os.path.join(LOG, "tts.jsonl")) as f:
     heard = [json.loads(l)["sid"] for l in f.read().splitlines()]
 check("awaken: the voice offered, spoken twice (again), kept: the recipe 0600, SPARK_VOICE=on",
-      rc == 0 and out.count("keep it? (keep, again, none)") == 2 and kept and sorted(kept) == ["SID", "SID_PT"]
+      rc == 0 and out.count("keep it (keep, again, none)? [none]") == 2 and kept and sorted(kept) == ["SID", "SID_PT"]
       and stat.S_IMODE(os.stat(voice.RECIPE_FILE).st_mode) == 0o600 and "SPARK_VOICE=on\n" in senv()
       and len(open(os.path.join(LOG, "player")).read().splitlines()) == 2, out[-900:])
 check("awaken: again is another speaker of the temperament, the one kept the last heard, named alone",
@@ -1034,7 +1042,7 @@ check("awaken: again is another speaker of the temperament, the one kept the las
 os.remove(voice.RECIPE_FILE)
 rc, out = awaken("warm\nagain\nagain\nagain\nagain\n")
 check("awaken: again past the fourth speaker ends the offer, none kept",
-      rc == 0 and out.count("keep it? (keep, again, none)") == 4 and voice.read_recipe() is None, out[-900:])
+      rc == 0 and out.count("keep it (keep, again, none)? [none]") == 4 and voice.read_recipe() is None, out[-900:])
 with open(voice.RECIPE_FILE, "w") as f:
     f.write("SID=3\nSID_PT=42\n")
 check("awaken: the audition says the one fixed sentence (v1.73), through the engine, no tool started",
@@ -1042,7 +1050,7 @@ check("awaken: the audition says the one fixed sentence (v1.73), through the eng
 os.remove(voice.RECIPE_FILE)
 rc, out = awaken("warm\n", extra={"STUB_NO_ENGINE": "1"})
 check("awaken with an engine that does not load: one line naming the remedy, nothing kept, no tool started",
-      rc == 0 and "! " + voice.no_engine("on") in out and "keep it?" not in out and voice.read_recipe() is None
+      rc == 0 and "! " + voice.no_engine("on") in out and "keep it (" not in out and voice.read_recipe() is None
       and tool_calls() == [], out[-600:])
 with open(spark_env, "w") as f:
     f.write("SPARK_VOICE=clear\n")
@@ -1054,13 +1062,13 @@ os.remove(voice.RECIPE_FILE)
 os.remove(spark_env)
 rc, out = awaken("plain\n\n")
 check("awaken: Enter at the voice is none: no recipe, SPARK_VOICE untouched",
-      rc == 0 and "keep it?" in out and voice.read_recipe() is None and "SPARK_VOICE" not in senv(), out[-600:])
+      rc == 0 and "keep it (" in out and voice.read_recipe() is None and "SPARK_VOICE" not in senv(), out[-600:])
 rc, out = awaken("terse\n", extra={"SPARK_NO_APPLY": "1"})
-check("awaken under SPARK_NO_APPLY: no voice offered", rc == 0 and "keep it?" not in out, out[-600:])
+check("awaken under SPARK_NO_APPLY: no voice offered", rc == 0 and "keep it (" not in out, out[-600:])
 shutil.rmtree(VDIR)
 rc, out = awaken("plain\n\n")
 check("awaken with no engine: the size asked first (yes/NO), Enter is no, nothing fetched",
-      rc == 0 and "MB to download? yes/NO" in out and not os.path.exists(VDIR) and voice.read_recipe() is None,
+      rc == 0 and "MB)? [no]" in out and not os.path.exists(VDIR) and voice.read_recipe() is None,
       out[-600:])
 
 # ---------------------------------------------------- 15. the surfaces

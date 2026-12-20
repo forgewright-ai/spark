@@ -2198,6 +2198,38 @@ def needs_you(rows):
     return [r for r in rows if r.status in NEEDS_YOU]
 
 
+FIRST_RUN_SUBJECTS = {
+    "ai": "the model", "models": "the model files", "engine": "the model engine",
+    "packages": "system packages", "configs": "your settings", "disk": "disk space",
+    "prompt": "the command line", "completion": "tab completion", "services": "background services",
+    "serve": "the model server", "voice": "reading aloud", "forge": "the local page",
+    "signed": "release verification", "tools": "installed tools", "ember": "the chat model",
+    "gpu": "graphics support", "peer": "the other machine", "users": "your account",
+    "throughput": "reply speed", "watchdog": "the automatic check", "git": "the local copy",
+    "failure": "help after a failed command", "pending": "available system updates",
+    "hooks": "the checks before a commit", "hardening": "server protections",
+    "https": "the secure connection", "sandbox": "isolation for tasks",
+    "answers": "the model's replies", "soul": "the personality file", "look": "the prompt's appearance",
+    "memory": "saved facts", "ledger": "saved decisions", "knowledge": "local manuals",
+    "battery": "battery power", "privacy": "access to private files and addresses", "sends": "what leaves this machine",
+    "mcp": "connected tools", "swap": "space for extra memory", "encryption": "disk encryption",
+    "headless": "services at startup", "share": "model sharing", "cost": "check duration",
+}
+
+
+def first_run_summary(rows):
+    """One plain next step for each concern. Details stay in the named
+    check, including paths, service diagnostics and server addresses."""
+    lines = []
+    for r in needs_you(rows):
+        if r.name == "failure" and r.value == "no shell has it yet":
+            lines.append("! open a new shell to see help after a command fails -- exec $SHELL")
+        else:
+            subject = FIRST_RUN_SUBJECTS.get(r.name, "this setting")
+            lines.append("! check %s -- spark check %s" % (subject, r.name))
+    return lines
+
+
 def render(ctx, rows, color, roles=False, every=False, named=False):
     """The report. Bare (every=False), the rows that need the user with
     their remedies, then the totals line: a machine with nothing to fix

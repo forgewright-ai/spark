@@ -220,24 +220,29 @@ newest signed release and runs `spark setup`. It never runs `sudo`.
 
 `get` prints a short notice first: the license, no warranty, and that
 a model can be wrong, so read a command before you run it.
-At a terminal `spark setup` then asks `go on? yes/NO:` before it
+At a terminal `spark setup` then asks `* go on? [no]:` before it
 changes anything. Run by itself, `spark setup` shows the notice once,
 then asks. `spark ver --credits` shows the notice again.
 
-`spark setup`:
+Setup shows each step, from `step 1 of 4` to `step 4 of 4`.
+Each question shows what Enter chooses in brackets.
 
-1. Asks this machine's name, your name and the model. The model marked
-   `*` is the one `auto` picks here.
-2. Asks whether spark should read aloud in a clear voice, for low
-   vision. The default is no.
-3. Asks for `sudo` once, only when a step needs root, and names the
-   step. On Linux that is a package: `libgomp1` on Debian and openSUSE,
-   `libgomp` on Void and Fedora, and the Vulkan drivers with a GPU.
-4. Downloads the engine and the model, and checks both by sha256.
-5. Writes a token, adds one line to your rc file and starts the
-   services: the engine, the page's server and a check every 5 minutes.
-   On Void it writes one root service with `sudo`, once.
-6. Asks one test question and prints the speed.
+1. Choose the machine's name, your name, the model, the keys and
+   whether to read aloud for low vision. The clear voice starts off.
+   The model marked `*` is the one `auto` picks here.
+2. Save your choices. If you need an account, spark makes one.
+3. Set up spark. On Linux, a package or a system service may need
+   `sudo`. You see the size before each engine, model or voice
+   download, then how much is done and the time left. Each download
+   is checked by sha256. Setup adds a line to your rc file and
+   starts the services. On Void it writes one root service.
+   It asks a test question and prints the speed.
+4. Check the machine. Each item that needs you gets one line.
+   Run the command on that line for details.
+
+For a script, `spark setup --yes --no-demo` takes the defaults and
+skips the test question and closing hint. It keeps the account token
+private. Use `spark user token --new` if you need a new one.
 
 You can run `spark setup` again at any time. `spark setup -h` lists its
 options.
@@ -447,6 +452,15 @@ changes until you run it. It asks for a temperament: plain, warm,
 playful or terse. The model writes a personality and picks a face.
 Where a player is, it offers a voice: keep it, hear another or have
 none. `Ctrl-C` leaves the machine as it was.
+
+You can give all three answers without a terminal. For example,
+
+```sh
+spark awaken --answer temperament=warm --answer pace=auto --answer voice=off
+```
+
+The pace is `auto`, `off` or 5 to 200 characters a second. Choose
+`voice=on` to download a voice without playing a sample.
 
 After awaken, spark has a face and uses a few colours. The face waits
 while a reply is on its way, and what moves beside it says what spark

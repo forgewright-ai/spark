@@ -329,6 +329,7 @@ lib/spark/      __init__ config wire engine serve session persona cli check
                 chaos (spark check --chaos: the rehearsed failures on a throwaway
                 machine; a llama-server with a mood, as a real process)
                 setup (spark setup: the guided first run)
+                progress (first-run downloads, size and time left)
                 keys (spark keys: the keys the widgets add to the shell --
                 the list, what each replaced, a key moved through keys.env,
                 the whole set off or on through its KEYS line)
@@ -694,8 +695,8 @@ State is `~/.local/state/spark/`, 0700:
   yours. `get` prints the same lines before it clones, and
   `tests/smoke.py` holds the two texts equal. `spark setup` prints them
   after the banner, before its first question and before any write. At
-  a terminal without `--yes` it asks `go on? yes/NO: ` once
-  (`confirm()`): a no prints `* nothing changed` and ends setup, exit
+  a terminal without `--yes` it asks `* go on? [no]: ` once
+  (`question()`). A no prints `* nothing changed` and ends setup, exit
   0, with no marker. With no terminal, `--yes` or `SPARK_YES=1` it
   prints the lines, asks nothing and goes on. Either way the marker is
   written, and a later setup says nothing. `get` runs setup with
@@ -2896,6 +2897,43 @@ and may change freely.
     others may write `mcp.env`, a line is not `KEY=value`, or a program
     is one spark would refuse to start.
 
+## The first run
+
+`spark setup` has four steps. Choose settings, save them, set up spark,
+then check this machine. The same steps apply with your own engine.
+Each starts with `* step N of 4`. The dry run names pending engine and
+model downloads. The release sizes and model and voice tables give
+the totals before transfer. Progress uses the partial file's size
+and elapsed time. A failed download gets no completion line.
+
+The last step prints one plain line for each warning or failure.
+Healthy and unavailable items stay silent. The command on each line
+opens the full check for that item. The usual `spark check` report
+keeps its totals.
+
+`spark setup --yes --no-demo` takes defaults without a terminal.
+`--no-demo` skips the example question, its speed and the closing
+hint. It keeps the account token out of the output. It still starts
+the server where needed unless you also give `--no-serve`.
+
+`spark awaken` alone needs a terminal. To give the answers directly,
+repeat `--answer KEY=VALUE` once for each of these three keys.
+
+- `temperament` takes `plain`, `warm`, `playful` or `terse`.
+- `pace` takes `auto`, `off` or 5 to 200 characters a second.
+- `voice` takes `on` or `off`. The choice sets the voice directly.
+  With `on`, spark downloads missing parts and chooses a voice for
+  the temperament. A clear voice stays clear until `spark voice on`.
+  Neither choice plays a sample.
+
+```sh
+spark awaken --answer temperament=warm --answer pace=auto --answer voice=off
+```
+
+Missing, repeated or invalid answers exit 2 before a model call or
+a write. The model still picks the face and personality when it can.
+A soul file of your own stays as it is.
+
 ## The grammar
 
 One grammar for every verb. A verb that breaks a rule is a bug.
@@ -2934,12 +2972,16 @@ One grammar for every verb. A verb that breaks a rule is a bug.
    in help or completion, named in `docs/CHANGELOG.md` alone.
 4. Every verb answers `-h|--help|help` first, before any gate or config
    read, signed per contract 8.
-5. One confirm shape: `<question>? yes/NO: `. Only `y` or `yes`
+5. Setup and awaken ask every question through `question()` in
+   `lib/spark/__init__.py`. The form is `* question? [default]: `.
+   Enter and EOF keep the default, including for the voice audition.
+   Other verbs confirm with `<question>? yes/NO: `. Only `y` or `yes`
    proceeds. Enter or EOF is no (`confirm()` in `lib/spark/__init__.py`,
    beside `say()`). The one deliberate second shape is the typed word
    `yes`: `spark do`'s danger step, the sandbox's apply (`apply N
    changes to DIR? type yes:`) and `spark uninstall`.
-6. One progress vocabulary. curl's bar for downloads. One dot-spinner
+6. One progress vocabulary. Setup and the voice show bytes done and
+   seconds left. Other downloads use curl's bar. One dot-spinner
    for every wait on a server coming up: `wait_ready(label, probe,
    timeout, interval)` in `lib/spark/__init__.py`, plain dots that
    survive in a log. One pulse for every wait on a reply: `text.Busy`,
