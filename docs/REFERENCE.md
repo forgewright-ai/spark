@@ -605,12 +605,16 @@ tests/          smoke.py (the spine end to end against a stub engine; its
                 and the javascript, on a push to main, a pull request and weekly
                 workflows/advisories.yml: checks published upstream advisories
                 weekly for the pinned native llama.cpp and sherpa-onnx releases.
-                Exact pin hits and recent unmapped advisories can open one issue
-                per pin; older unmapped advisories stay in the run summary for
-                review. Publication date never establishes a fix. The helper
-                compares literal llama.cpp build tags and stable sherpa-onnx
-                version bounds only for matching native package identities and
-                verified upstream tag mappings. No automated pin changes
+                .github/advisories.py reads LLAMA_VERSION in engine.env and
+                VOICE_RUNTIME_VERSION in voice.env. It verifies each upstream
+                tag and compares native build numbers (bNNN) or stable version
+                triples with the published affected ranges. A match fails
+                the run and names the advisory, pin and range in the summary.
+                The summary lists unclear packages, ranges and conflicting
+                fixes for review. A review item published after the pinned
+                commit also fails the run. An older or undated item stays
+                in the summary. A failed lookup fails the run. The job
+                has read access only. It opens no issue and changes no pin.
                 workflows/line-audition-help.yml: by hand, each OS's --help for
                 the commands the prompt-line audition names, as artifacts
                 dependabot.yml: the workflows' action sha pins, kept current weekly

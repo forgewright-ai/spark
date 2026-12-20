@@ -281,6 +281,10 @@ github.com, and your model from huggingface.co. The engine, the voice
 and the model are checked by sha256. Your package manager installs the
 basics and checks for updates. There is no telemetry.
 
+On GitHub, a weekly check compares the engine and voice versions in
+the repository with published security advisories. It reads nothing
+from your machine.
+
 A release is signed. A first install checks it against the key inside
 `get`. Each update checks against the key already installed, and only
 moves forward. A clone on `main` is not checked.

@@ -196,4 +196,4 @@ DOCUMENTS
   docs/CHEATSHEET.txt             this page
   docs/CHANGELOG.md               what each release changed
   docs/CONTRIBUTING.md            how to send a change
-  docs/REFERENCE.md               the maintainer's reference
+  docs/REFERENCE.md               maintainer's guide, weekly advisory check
