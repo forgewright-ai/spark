@@ -216,10 +216,10 @@ $long"
 # characters slipped through. Bytes outside tab + printable ASCII fail.
 ascii() {
     tab=$(printf '\t')
-    # The ten in docs/ are named (the glob would miss the .txt), and a named
-    # file that is missing refuses: only the glob may come back empty.
+    # Name the required docs, including the cheatsheet. A missing file
+    # fails the check even when the glob finds the rest.
     for f in README.md CLAUDE.md CREDITS.md AGENTS.md LICENSE get \
-             docs/INSTALL.md docs/CHEATSHEET.txt docs/CHANGELOG.md docs/ROADMAP.md docs/CONTRIBUTING.md docs/REFERENCE.md \
+             docs/INSTALL.md docs/CHEATSHEET.txt docs/CHANGELOG.md docs/CONTRIBUTING.md docs/REFERENCE.md \
              docs/*.md \
              lib/spark/forge/index.html lib/spark/forge/spark.css lib/spark/forge/spark.js \
              lib/spark/forge/tokens.css lib/spark/forge/theme.js \

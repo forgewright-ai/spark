@@ -199,7 +199,6 @@ Tasks:
 - [Install guide](docs/INSTALL.md): requirements, models and updates.
 - [Cheatsheet](docs/CHEATSHEET.txt): commands at a glance.
 - [Changelog](docs/CHANGELOG.md): changes in each release.
-- [Roadmap](docs/ROADMAP.md): planned work.
 - [Contributing](docs/CONTRIBUTING.md): how to send a change.
 - [Reference](docs/REFERENCE.md): the maintainer's reference.
 

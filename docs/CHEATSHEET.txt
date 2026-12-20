@@ -195,6 +195,5 @@ DOCUMENTS
   docs/INSTALL.md                 install, models, other machines, updates
   docs/CHEATSHEET.txt             this page
   docs/CHANGELOG.md               what each release changed
-  docs/ROADMAP.md                 what comes next
   docs/CONTRIBUTING.md            how to send a change
   docs/REFERENCE.md               maintainer's guide, weekly advisory check

@@ -2,6 +2,8 @@
 
 ## v1.120
 
+- The repository no longer ships a roadmap or requires a roadmap
+  update for a release. Planned fixes stay on their issues.
 - The weekly check compares the pinned engine and voice releases with
   the affected versions in each advisory. A match fails the run, as
   does a report that needs review and came out after the pinned
