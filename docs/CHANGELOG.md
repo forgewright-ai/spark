@@ -1,14 +1,17 @@
 # Changelog
 
+## v1.121
+
+- Setup shows four steps, download sizes and time left. Its check
+  lists only what needs you. Setup and awaken show each default in
+  brackets. Use `setup --yes --no-demo` and three `awaken --answer`
+  options to run without a terminal.
+
 ## v1.120
 
 - The release manifest lists the SHA-256 hash of every file in the
   signed tree. The offline check verifies the signature and all three
   downloads, including those hashes (#192).
-- Setup shows four steps, download sizes and time left. Its check
-  lists only what needs you. Setup and awaken show each default in
-  brackets. Use `setup --yes --no-demo` and three `awaken --answer`
-  options to run without a terminal.
 - The repository no longer ships a roadmap or requires a roadmap
   update for a release. Planned fixes stay on their issues.
 - The weekly check compares the pinned engine and voice releases with
