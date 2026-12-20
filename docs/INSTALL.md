@@ -951,6 +951,22 @@ the same under Bugs.
 8. `1 record in thread ID could not be read -- skipped`: part of that
    thread is damaged on disk. The rest of it reads, and new turns land.
 
+### Check a release offline
+
+Save `get`, `sbom.cdx.json` and `release-manifest.json` in one
+directory. Use a trusted spark checkout that already has the signed tag
+and its full tree. Use an `allowed-signers` file you already trust
+from a prior release. Replace the tag, directory and file below.
+
+```sh
+python3 .github/release-assets.py verify vX.Y DIR --allowed-signers FILE
+```
+
+The command checks the tag signature and compares all three downloads
+with the files it rebuilds. It never runs the downloaded installer.
+Earlier manifests (schema 1) cover the installer and software inventory.
+Schema 2 adds a SHA-256 hash for each file in the signed tree.
+
 ## 8. What an attacker can and cannot do
 
 The page binds loopback by default. Sharing it requires HTTPS. The raw
@@ -996,6 +1012,12 @@ Do not expose it just to share the page.
 names what spark uses, with the notice. `spark stats --sends` shows
 acknowledged model request body bytes from recorded turns, by
 destination and day. Other network traffic is not counted.
+
+The weekly `advisories` check on GitHub reads the engine and voice
+versions in the repository. A match with a published advisory fails
+the run. So does an advisory that needs review if it came out after
+the pinned commit. The summary lists both groups separately.
+The check opens no issues and leaves the versions in place.
 
 ## How it fits together
 

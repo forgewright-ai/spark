@@ -1,6 +1,5 @@
-# Weekly upstream notices for the downloaded native runtime pins. A supported
-# exact version mapping takes precedence over publication date. Otherwise keep
-# the date notice and report the unknowns for human review. Never bump a pin.
+# Compare the two downloaded runtimes with published affected ranges.
+# Report in the run summary only. Check both even when one is affected.
 name: advisories
 on:
   schedule:
@@ -12,9 +11,6 @@ jobs:
   review:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      issues: write
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -29,19 +25,3 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/advisories.py "$RUNTIME"
-      - name: Open one review issue per pin, unless already open
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          pin=$(cat pin)
-          [ -s body.md ] || { echo "no review issue needed for $RUNTIME $pin; see the run summary"; exit 0; }
-          title="$RUNTIME advisory review for $pin"
-          old_title="$RUNTIME advisory after $pin"
-          for search in "$title" "$old_title"; do
-            gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-              --search "\"$search\" in:title" --json title > open.json
-            if jq -e --arg t "$search" 'any(.[]; .title == $t)' open.json >/dev/null; then
-              echo "a review issue is already open for $RUNTIME $pin"; exit 0
-            fi
-          done
-          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file body.md
