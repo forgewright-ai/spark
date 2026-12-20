@@ -629,7 +629,6 @@ docs/           every document but the 4 at the root. With a release (the
                 reference), INSTALL.md (every step and every key),
                 CHEATSHEET.txt (one page, 80 columns, what `lp` prints),
                 CHANGELOG.md (release.yml reads its top section as the notes),
-                ROADMAP.md (what comes after the current release, in order),
                 CONTRIBUTING.md (how a change lands, and the voice). The first
                 hour and the apps are sections of README.md
 ```
@@ -2972,11 +2971,14 @@ One grammar for every verb. A verb that breaks a rule is a bug.
 
 ## Adding things
 
+Before adding a new verb, make `spark read` show its first line sooner
+and measure grounding for every model `auto` can pick.
+
 - **A doc.** The project site (spark.forgewright.ai) is the docs
   rendered outside this tree, at the newest signed release tag, never
   main:
   `docs/INSTALL.md`, `docs/CHEATSHEET.txt`, `models.env`,
-  `docs/CHANGELOG.md`, `docs/ROADMAP.md`, `docs/CONTRIBUTING.md`,
+  `docs/CHANGELOG.md`, `docs/CONTRIBUTING.md`,
   and `CREDITS.md`. A change here reaches it with the
   next release, nothing to do, and nothing in this tree builds or
   publishes it (Releasing, step 3). Its look is this tree's: its build
@@ -3516,9 +3518,7 @@ ssh-keygen (openssh). `get` asks for both before it clones.
    the section only once the tag exists, because it renders the newest
    release tag.
    `tests/docs_test.py` refuses a heading more than one release ahead
-   of that tag. While the next release is open, the owner can leave
-   `docs/ROADMAP.md` at the last released minor. Once the new tag
-   exists, the roadmap must name its minor.
+   of that tag.
    Commit: the pre-commit hook runs the fast gate. Land it with `sh
    tests/land.sh`. That pushes the commit to a `try/` branch, waits for
    `ci.yml`, and on green moves `main` forward to the same commit. On

@@ -5,6 +5,8 @@
 - The release manifest lists the SHA-256 hash of every file in the
   signed tree. The offline check verifies the signature and all three
   downloads, including those hashes (#192).
+- The repository no longer ships a roadmap or requires a roadmap
+  update for a release. Planned fixes stay on their issues.
 
 ## v1.119.3
 
