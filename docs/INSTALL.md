@@ -220,24 +220,29 @@ newest signed release and runs `spark setup`. It never runs `sudo`.
 
 `get` prints a short notice first: the license, no warranty, and that
 a model can be wrong, so read a command before you run it.
-At a terminal `spark setup` then asks `go on? yes/NO:` before it
+At a terminal `spark setup` then asks `* go on? [no]:` before it
 changes anything. Run by itself, `spark setup` shows the notice once,
 then asks. `spark ver --credits` shows the notice again.
 
-`spark setup`:
+Setup shows each step, from `step 1 of 4` to `step 4 of 4`.
+Each question shows what Enter chooses in brackets.
 
-1. Asks this machine's name, your name and the model. The model marked
-   `*` is the one `auto` picks here.
-2. Asks whether spark should read aloud in a clear voice, for low
-   vision. The default is no.
-3. Asks for `sudo` once, only when a step needs root, and names the
-   step. On Linux that is a package: `libgomp1` on Debian and openSUSE,
-   `libgomp` on Void and Fedora, and the Vulkan drivers with a GPU.
-4. Downloads the engine and the model, and checks both by sha256.
-5. Writes a token, adds one line to your rc file and starts the
-   services: the engine, the page's server and a check every 5 minutes.
-   On Void it writes one root service with `sudo`, once.
-6. Asks one test question and prints the speed.
+1. Choose the machine's name, your name, the model, the keys and
+   whether to read aloud for low vision. The clear voice starts off.
+   The model marked `*` is the one `auto` picks here.
+2. Save your choices. If you need an account, spark makes one.
+3. Set up spark. On Linux, a package or a system service may need
+   `sudo`. You see the size before each engine, model or voice
+   download, then how much is done and the time left. Each download
+   is checked by sha256. Setup adds a line to your rc file and
+   starts the services. On Void it writes one root service.
+   It asks a test question and prints the speed.
+4. Check the machine. Each item that needs you gets one line.
+   Run the command on that line for details.
+
+For a script, `spark setup --yes --no-demo` takes the defaults and
+skips the test question and closing hint. It keeps the account token
+private. Use `spark user token --new` if you need a new one.
 
 You can run `spark setup` again at any time. `spark setup -h` lists its
 options.
@@ -447,6 +452,15 @@ changes until you run it. It asks for a temperament: plain, warm,
 playful or terse. The model writes a personality and picks a face.
 Where a player is, it offers a voice: keep it, hear another or have
 none. `Ctrl-C` leaves the machine as it was.
+
+You can give all three answers without a terminal. For example,
+
+```sh
+spark awaken --answer temperament=warm --answer pace=auto --answer voice=off
+```
+
+The pace is `auto`, `off` or 5 to 200 characters a second. Choose
+`voice=on` to download a voice without playing a sample.
 
 After awaken, spark has a face and uses a few colours. The face waits
 while a reply is on its way, and what moves beside it says what spark
@@ -679,9 +693,10 @@ peer, not a forwarded header, is what the page sees.
 Another spark that does not trust the issuer pins the certificate:
 `spark client https://HOST:8081 --pin FINGERPRINT`, with the
 fingerprint `spark serve --login` prints there. `--ca FILE` trusts the
-issuer instead. On macOS, Python reads no root from the keychain, so an
-office root needs `--ca FILE` even when Safari trusts it. On Fedora and
-openSUSE, open 8082 too in own mode: the root is served there.
+issuer instead, for that one host. On macOS, Python reads no root from
+the keychain, so an office root needs `--ca FILE` even when Safari
+trusts it. On Fedora and openSUSE, open 8082 too in own mode: the root
+is served there.
 
 Another OS user on this Linux machine: run `spark serve share on` and
 `sudo gpasswd -a NAME spark`. That user logs in again and runs the
@@ -738,14 +753,15 @@ Linux:
 - On a Vulkan build you join the `render` group. Log out of every
   session and in again.
 - `spark do --sandbox` needs bubblewrap. With 0.11 or newer, as in
-  Debian 13 and Arch, the project is an overlay. With 0.8 to 0.10, as
-  in Debian 12 and Ubuntu 24.04, it is copied into the run and bound
-  over itself. On Ubuntu, AppArmor may keep a plain user from a new
-  namespace, and `spark check sandbox` names the switch. A step has no
-  network, and the homes and `/tmp` are hidden. The rest of the system
-  stays readable. A seccomp filter refuses the syscalls no build needs,
-  ptrace, mount and a new namespace among them. So a step that
-  sandboxes itself, such as a browser's own sandbox, fails inside.
+  Debian 13, Arch and an updated Debian 12, the project is an overlay.
+  With 0.8 to 0.10, as in Ubuntu 24.04 and an older Debian 12, it is
+  copied into the run and bound over itself. On Ubuntu, AppArmor may
+  keep a plain user from a new namespace, and `spark check sandbox`
+  names the switch. A step has no network, and the homes and `/tmp` are
+  hidden. The rest of the system stays readable. A seccomp filter
+  refuses the syscalls no build needs, ptrace, mount and a new
+  namespace among them. So a step that sandboxes itself, such as a
+  browser's own sandbox, fails inside.
 - Services: `systemctl --user status spark-serve spark-forge
   spark-check.timer` and `journalctl --user -u spark-serve -n 50`.
 - `spark serve boot on` runs the services without a login, turns off
@@ -937,6 +953,22 @@ the same under Bugs.
 8. `1 record in thread ID could not be read -- skipped`: part of that
    thread is damaged on disk. The rest of it reads, and new turns land.
 
+### Check a release offline
+
+Save `get`, `sbom.cdx.json` and `release-manifest.json` in one
+directory. Use a trusted spark checkout that already has the signed tag
+and its full tree. Use an `allowed-signers` file you already trust
+from a prior release. Replace the tag, directory and file below.
+
+```sh
+python3 .github/release-assets.py verify vX.Y DIR --allowed-signers FILE
+```
+
+The command checks the tag signature and compares all three downloads
+with the files it rebuilds. It never runs the downloaded installer.
+Earlier manifests (schema 1) cover the installer and software inventory.
+Schema 2 adds a SHA-256 hash for each file in the signed tree.
+
 ## 8. What an attacker can and cannot do
 
 The page binds loopback by default. Sharing it requires HTTPS. The raw
@@ -982,6 +1014,12 @@ Do not expose it just to share the page.
 names what spark uses, with the notice. `spark stats --sends` shows
 acknowledged model request body bytes from recorded turns, by
 destination and day. Other network traffic is not counted.
+
+The weekly `advisories` check on GitHub reads the engine and voice
+versions in the repository. A match with a published advisory fails
+the run. So does an advisory that needs review if it came out after
+the pinned commit. The summary lists both groups separately.
+The check opens no issues and leaves the versions in place.
 
 ## How it fits together
 

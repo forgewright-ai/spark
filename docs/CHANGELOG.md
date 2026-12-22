@@ -1,5 +1,52 @@
 # Changelog
 
+## v1.122
+
+- The battery warning at the prompt no longer names a level: it could
+  be hours old, and said 18% on a battery at 4%.
+- A certificate authority saved with `spark client URL --ca` or `--pin`
+  is trusted for that host alone. It was trusted for every https
+  address.
+- `--pin` with the page's own fingerprint keeps that one certificate.
+  With its root's fingerprint it saves the root, for that host only.
+- For several hosts under one authority, set `SPARK_CA_FILE` in
+  `spark.env`. `spark client URL --ca` trusts one host, and also makes
+  URL the machine you use.
+- When no model answers because a server's certificate is not trusted
+  here, spark says so and names what to do. It asked "is it up?".
+- `spark model add` asks a download's size with `SPARK_CA_FILE` too.
+  The download itself runs through curl, which does not read it.
+- A step that `spark steps` refuses says why in plain words, with the
+  tool's title. It says when a tool itself cannot be used.
+- A voice download that fails or is damaged names the command that
+  tries again.
+
+## v1.121
+
+- Setup shows four steps, download sizes and time left. Its check
+  lists only what needs you. Setup and awaken show each default in
+  brackets. Use `setup --yes --no-demo` and three `awaken --answer`
+  options to run without a terminal.
+
+## v1.120
+
+- The release manifest lists the SHA-256 hash of every file in the
+  signed tree. The offline check verifies the signature and all three
+  downloads, including those hashes (#192).
+- The repository no longer ships a roadmap or requires a roadmap
+  update for a release. Planned fixes stay on their issues.
+- The weekly check compares the pinned engine and voice releases with
+  the affected versions in each advisory. A match fails the run, as
+  does a report that needs review and came out after the pinned
+  commit. Both appear in the summary. The check opens no issue (#191).
+
+## v1.119.3
+
+- S3: `spark model add` also served the model it added, and a download
+  that failed or was cut short left the choice on a missing file; add
+  now only adds the row, and the old choice stays until the file is
+  whole (#169)
+
 ## v1.119.2
 
 - S4: setup's list of keys named what a key replaced by the shell's own

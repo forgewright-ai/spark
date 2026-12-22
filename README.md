@@ -109,7 +109,11 @@ spark chat                      talk with the model
 - `spark serve on`: use this machine's model from a browser or another
   machine. [Read about network access](#on-this-machine) before sharing.
 - `spark voice on`: spark reads aloud.
-- `spark awaken`: give spark a personality and a look.
+- `spark setup --yes --no-demo` sets up spark without asking you
+  questions or sending the first example to the model.
+- `spark awaken` gives spark a personality and a look. To give the
+  three answers without a terminal, repeat `--answer KEY=VALUE` for
+  temperament, pace and voice. See `spark awaken -h`.
 - `spark check`: is spark ok, and what to fix. Your prompt says when
   something breaks. Its engine check reads spark's own running engine.
   `spark status` is the full report.
@@ -199,7 +203,6 @@ Tasks:
 - [Install guide](docs/INSTALL.md): requirements, models and updates.
 - [Cheatsheet](docs/CHEATSHEET.txt): commands at a glance.
 - [Changelog](docs/CHANGELOG.md): changes in each release.
-- [Roadmap](docs/ROADMAP.md): planned work.
 - [Contributing](docs/CONTRIBUTING.md): how to send a change.
 - [Reference](docs/REFERENCE.md): the maintainer's reference.
 
@@ -282,9 +285,15 @@ github.com, and your model from huggingface.co. The engine, the voice
 and the model are checked by sha256. Your package manager installs the
 basics and checks for updates. There is no telemetry.
 
+On GitHub, a weekly check compares the engine and voice versions in
+the repository with published security advisories. It reads nothing
+from your machine.
+
 A release is signed. A first install checks it against the key inside
 `get`. Each update checks against the key already installed, and only
 moves forward. A clone on `main` is not checked.
+Before running `get`, you can check the installer, software inventory
+and file hashes [offline](docs/INSTALL.md#check-a-release-offline).
 
 ## On this machine
 

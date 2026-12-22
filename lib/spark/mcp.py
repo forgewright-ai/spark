@@ -55,15 +55,16 @@ MCP_ENV = os.environ.get("SPARK_MCP_ENV") or os.path.join(CONFIG_DIR, "mcp.env")
 TOOLS_FILE = os.path.join(STATE_DIR, "mcp-tools")   # what `spark mcp` last listed: the prompt line's and do's tools
 VALUES_FILE = os.path.join(STATE_DIR, "mcp-values")  # their purposes and their arguments' values: the prompt line's
 
-KEY = re.compile(r"^MCP_SERVER_([A-Z][A-Z0-9_]{0,31})$")
-NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")              # a server's name, as typed: its key's part, lower case
-TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")         # a tool's name, or it is not offered
-TITLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ,.'/_-]{0,79}$")   # a title a brief may carry, or it is not offered
-ARG_WORD = re.compile(r"^[a-z][a-z0-9_]{0,31}$")          # an argument's name a step may carry
-ENUM_WORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")   # a choice a brief may name; any other enum reads TEXT
+# \Z and never $: $ also matches before a last newline
+KEY = re.compile(r"^MCP_SERVER_([A-Z][A-Z0-9_]{0,31})\Z")
+NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}\Z")              # a server's name, as typed: its key's part, lower case
+TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")         # a tool's name, or it is not offered
+TITLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ,.'/_-]{0,79}\Z")   # a title a brief may carry, or it is not offered
+ARG_WORD = re.compile(r"^[a-z][a-z0-9_]{0,31}\Z")          # an argument's name a step may carry
+ENUM_WORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}\Z")   # a choice a brief may name; any other enum reads TEXT
 # a tool's purpose the line carries: its description's first sentence,
 # PURPOSE_WORDS words at most, in this shape or none
-PURPOSE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ,.'/_:+#%-]{0,99}$")
+PURPOSE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ,.'/_:+#%-]{0,99}\Z")
 TRUST_SUFFIX = "_TRUST"
 # The pin records the program's sha256, its resolved path and argument
 # vector (hashed), and each tool's flag -- r reads, d may destroy, -
@@ -1434,8 +1435,8 @@ def value_lines(t, vals):
     return out
 
 
-_ARG = re.compile(r"^[a-z][a-z0-9_]{0,31}=(?:N|TEXT|yes\|no|A,B|[A-Za-z0-9_.|-]{1,120})$")
-_LINE = re.compile(r"^([a-z][a-z0-9_]{0,31})\t([a-z][a-z0-9_]{0,63})\t(t?r?y?|-)\t([^\t]{1,200})\t([^\t]{1,80})$")
+_ARG = re.compile(r"^[a-z][a-z0-9_]{0,31}=(?:N|TEXT|yes\|no|A,B|[A-Za-z0-9_.|-]{1,120})\Z")
+_LINE = re.compile(r"^([a-z][a-z0-9_]{0,31})\t([a-z][a-z0-9_]{0,63})\t(t?r?y?|-)\t([^\t]{1,200})\t([^\t]{1,80})\Z")
 
 
 def tool_lines(path=None, on_list=True):
@@ -1481,9 +1482,9 @@ def write_tools(lines):
     os.replace(tmp, TOOLS_FILE)
 
 
-_PURPOSE_LINE = re.compile(r"^([a-z][a-z0-9_]{0,31})\t([a-z][a-z0-9_]{0,63})\t\.\t([^\t]{1,100})$")
+_PURPOSE_LINE = re.compile(r"^([a-z][a-z0-9_]{0,31})\t([a-z][a-z0-9_]{0,63})\t\.\t([^\t]{1,100})\Z")
 _VALUE_LINE = re.compile(r"^([a-z][a-z0-9_]{0,31})\t([a-z][a-z0-9_]{0,63})\t([a-z][a-z0-9_]{0,31})"
-                         r"\t([^\t]{1,%d})\t([^\t]{1,%d})$" % (VALUE_MAX, VALUE_MAX))
+                         r"\t([^\t]{1,%d})\t([^\t]{1,%d})\Z" % (VALUE_MAX, VALUE_MAX))
 
 
 def tool_values(path=None, on_list=True):
@@ -1534,7 +1535,7 @@ def write_values(lines):
 # shape is no tool line's, so tool_lines drops it, and it starts with the
 # server's name, so _merge_tools replaces it with the tools. A server's
 # program that changes (a desktop updated, more tools) makes it stale.
-_STAMP = re.compile(r"^([a-z][a-z0-9_]{0,31})\t#\t([0-9a-f]{16})$")
+_STAMP = re.compile(r"^([a-z][a-z0-9_]{0,31})\t#\t([0-9a-f]{16})\Z")
 
 
 def stamp(sp, shas=None):
@@ -2033,7 +2034,7 @@ def cmd_add(words):
     name, argv = words[0], words[1:]
     if not NAME.match(name) or name.endswith((TRUST_SUFFIX.lower(), PIN_SUFFIX.lower())):
         return _refuse("a name is a letter, then letters, digits or _ (32 at most), not ending in _trust or _pin")
-    bad = [w for w in argv if not re.match(r"^[^\s;`$()|&<>\"']+$", w)]
+    bad = [w for w in argv if not re.match(r"^[^\s;`$()|&<>\"']+\Z", w)]
     if bad:
         return _refuse("%s cannot ride in the list: no quotes, spaces or ;`$()|&<>" % short(bad[0], 40))
     why = program_problem(argv[0])

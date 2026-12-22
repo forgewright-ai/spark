@@ -179,7 +179,7 @@ def set_keys(_file=None, _quiet=False, _seed=None, **kv):
     return True
 
 
-def apply(rows, stream=False, *, settings_saved=False):
+def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_quiet=False):
     """Run bootstrap.sh and show the rows that matter for this change.
     stream=True at a terminal hands bootstrap the terminal unfiltered, so
     a model download shows curl's progress bar live; captured output (a
@@ -195,12 +195,21 @@ def apply(rows, stream=False, *, settings_saved=False):
     live = stream and sys.stdout.isatty()
     prefix = "! settings saved, but " if settings_saved else "! "
     try:
-        p = subprocess.run(cmd) if live else subprocess.run(cmd, capture_output=True, text=True)
+        if setup_tmp:
+            # Setup watches this private scratch directory and runs the
+            # check itself once its server and voice are ready.
+            p = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, TMPDIR=setup_tmp))
+        else:
+            p = subprocess.run(cmd) if live else subprocess.run(cmd, capture_output=True, text=True)
     except OSError:
         # A launch or I/O error does not establish whether setup ran.
         say(prefix + "setup could not run to completion; changes may be partly applied")
         return 1
-    if not live:
+    if setup_tmp:
+        for line in p.stdout.splitlines():
+            if not setup_quiet and line.startswith("todo "):
+                say(line)
+    elif not live:
         if rows:
             pattern = r"^(ok|would|skip|todo)\s+(%s)\b" % "|".join(rows)
             for line in p.stdout.splitlines():
@@ -212,10 +221,14 @@ def apply(rows, stream=False, *, settings_saved=False):
                     say(line)
     if p.returncode != 0:
         detail = "setup failed; changes may be partly applied" if settings_saved else "setup failed"
-        say(prefix + detail + (" (see above)" if live else ":\n" + (p.stderr or p.stdout)[-800:]))
+        if setup_quiet:
+            say(prefix + detail + " -- spark check")
+        else:
+            say(prefix + detail + (" (see above)" if live else ":\n" + (p.stderr or p.stdout)[-800:]))
         return 1
-    from . import check
-    check.refresh()
+    if not setup_tmp:
+        from . import check
+        check.refresh()
     return 0
 
 
@@ -489,7 +502,7 @@ def _trust(url, ca_file, pin):
         return 0
     pc = tls.peer_certificate(url)
     if pc and tls.same_pin(pc[0], pin):
-        tls.save_trust(host, ssl.DER_cert_to_PEM_cert(pc[0]))
+        tls.save_trust(host, ssl.DER_cert_to_PEM_cert(pc[0]), pin=True)
         tls.HANDLER.refresh()
         say("* trust    the page's certificate is pinned for %s" % host)
         return 0

@@ -24,6 +24,8 @@ from . import text as textmod
 from . import tls
 
 HEALTH_TIMEOUT = 2.0
+CERT_TIMEOUT = 1.5              # the one look at a certificate after every server failed
+CERT_COLS = 76                  # of 80: a cut at a word, and its mark, keep what stands before it
 CACHE_TTL = 60
 
 # What answers: a raw llama-server (forge False, bearer = api-token) or a
@@ -237,8 +239,8 @@ class _OriginRedirect(urllib.request.HTTPRedirectHandler):
 # Installed once, on the opener every urlopen in the process uses (cli
 # imports wire). A public request without a bearer keeps urllib's
 # own rules. The trust handler is spark's https:
-# the system store plus SPARK_CA_FILE and the roots saved for a host,
-# and a pinned connection where a host's saved file is a leaf (tls.py).
+# the system store plus SPARK_CA_FILE, a saved root for its own host
+# alone, and a pinned connection for a pinned host (tls.py).
 urllib.request.install_opener(urllib.request.build_opener(_OriginRedirect(), tls.HANDLER))
 # Local Forge conversations and tokens must not reach an environment/system proxy.
 _LOCAL_FORGE = urllib.request.build_opener(urllib.request.ProxyHandler({}), _OriginRedirect())
@@ -766,8 +768,56 @@ def drop_cache():
         pass
 
 
-def no_brain_hint(cfg):
-    """One honest line: how to get a brain on this machine."""
+def _cert_hint(cfg, url):
+    """The one line for an https server whose certificate this machine
+    does not trust, '' for any other failure. Asked once, after every
+    candidate failed; the thread bounds the whole of it, a slow name
+    lookup and a server that trickles its answer included. `spark line`
+    cuts a hint at 80 columns: what to do comes whole in the first
+    CERT_COLS, a long host shortened, and the reason last."""
+    if not url.lower().startswith("https://"):
+        return ""
+    said = []
+    th = threading.Thread(target=lambda: said.append(tls.verify_error(url, CERT_TIMEOUT, cert_only=True)), daemon=True)
+    th.start()
+    th.join(CERT_TIMEOUT)
+    why = said[0] if said else ""
+    if not why:
+        return ""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    name, dated = "mismatch" in why, "expired" in why or "not yet valid" in why
+    pin = tls.pin_file(host) if why == tls.NOT_PINNED else ""
+    if not cfg.base_url and same_origin(url, cfg.peer_ai_url):
+        # a pin holds whatever the name and the dates say; a root does not
+        other = name or dated or (why == tls.NOT_PINNED and not pin)
+        rest = " FINGERPRINT" + ("" if other else ", or --ca FILE") + " (%s)" % why
+        whole = "untrusted certificate -- spark client %s --pin" % cfg.peer_ai_url.rstrip("/")
+        if len(whole) <= CERT_COLS:
+            return whole + rest
+        remedy = "spark client URL --pin"
+    elif why == tls.NOT_PINNED:
+        # a pin outranks SPARK_CA_FILE, so that file would change nothing
+        if not pin:
+            return "untrusted certificate at %s (%s)" % (host, why)
+        remedy, rest = "if it was renewed there", ", remove %s (%s)" % (pin.replace(os.path.expanduser("~"), "~"), why)
+    elif name:
+        remedy, rest = "use a name it carries", " (%s)" % why
+    elif dated:
+        remedy, rest = "renew it there, or set the clock here", " (%s)" % why
+    else:
+        remedy, rest = "set SPARK_CA_FILE in spark.env", " to its root (%s)" % why
+    lead = "untrusted certificate at %s -- "
+    room = CERT_COLS - len(lead % "") - len(remedy)
+    return lead % (host if len(host) <= room else host[:room - 3] + "...") + remedy + rest
+
+
+def no_brain_hint(cfg, look=True):
+    """One honest line: how to get a brain on this machine. The page's
+    server passes look=False: no request of its reader's waits on a look
+    at a certificate, or reads a path of this machine."""
+    hint = _cert_hint(cfg, cfg.base_url or cfg.prefer_url) if look else ""
+    if hint:
+        return hint
     if cfg.base_url:
         return "no answer from SPARK_BASE_URL %s" % cfg.base_url
     if cfg.prefer_url:

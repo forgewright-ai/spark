@@ -760,8 +760,8 @@ def mark(run, state):
 def linux_mode(v):
     """The Linux mode for a bwrap version string: "linux", the project an
     overlay (bwrap BWRAP_MIN or newer), else "copy", the project copied
-    into the run and bound over itself (Debian 12's 0.8, Ubuntu 24.04's
-    0.9)."""
+    into the run and bound over itself (Ubuntu 24.04's 0.9, an older
+    Debian 12's 0.8; an updated one has 0.12, the overlay)."""
     try:
         have = tuple(int(x) for x in (v or "0").split(".")[:2])
     except ValueError:

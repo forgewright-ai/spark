@@ -14,7 +14,7 @@ RUNTIMES = {
 }
 MATCH = "Pinned release listed as affected"
 OUTSIDE = "Pinned release outside all listed affected versions"
-UNKNOWN = "Applicability unknown; human review needed"
+UNKNOWN = "Applicability unknown"
 SHA = r"[0-9a-f]{40}"
 BUILD = r"b[1-9][0-9]{0,8}"
 TRIPLET = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
@@ -73,60 +73,81 @@ def resolve_pin(repo, pin, api):
 
 
 def affected(runtime, pin, spec):
-    """True/False for mapped native syntax only, None for an unresolved range."""
-    if not isinstance(spec, str):
+    """Compare one native exact version or interval. Leave other syntax unresolved."""
+    if not isinstance(spec, str) or len(spec) > 128:
         return None
     if runtime == "llama.cpp":
-        # Build IDs are not SemVer. Do not interpret other build tags or
-        # intervals without an upstream mapping for them.
-        return True if re.fullmatch(BUILD, pin) and spec == "= " + pin else None
-    if not re.fullmatch("v" + TRIPLET, pin):
+        # Only compare upstream bNNN builds with other bNNN builds.
+        tag = bound = BUILD
+    else:
+        tag, bound = "v" + TRIPLET, "v?" + TRIPLET
+    if not re.fullmatch(tag, pin):
         return None
-    version = tuple(map(int, pin[1:].split(".")))
-    # sherpa's release tag is vX.Y.Z; publishers may omit the v. No
-    # prereleases, aliases, wildcards or ecosystem-specific interpretations.
-    limit = "(v?" + TRIPLET + ")"
-    exact = re.fullmatch("= " + limit, spec)
+
+    def number(value):
+        return tuple(map(int, value.lstrip("bv").split(".")))
+
+    version = number(pin)
+    limit = "(" + bound + ")"
+    spec = spec.strip(" ")
+    exact = re.fullmatch(r"(?:==? *)?" + limit, spec)
     if exact:
-        return exact[1].removeprefix("v") == pin[1:]
-    ranged = re.fullmatch(r"(>=|>) " + limit + r"(?:, (<=|<) " + limit + r")?", spec)
-    upper = re.fullmatch(r"(<=|<) " + limit, spec)
+        return number(exact[1]) == version
+    ranged = re.fullmatch(r"(>=|>) *" + limit + r"(?: *, *(<=|<) *" + limit + r")?", spec)
+    upper = re.fullmatch(r"(<=|<) *" + limit, spec)
     if not (ranged or upper):
         return None
     lower_op, lower_ver, upper_op, upper_ver = (
         ranged.groups() if ranged else (None, None, *upper.groups())
     )
-    lo = tuple(map(int, lower_ver.removeprefix("v").split("."))) if lower_ver else None
-    hi = tuple(map(int, upper_ver.removeprefix("v").split("."))) if upper_ver else None
+    lo = number(lower_ver) if lower_ver else None
+    hi = number(upper_ver) if upper_ver else None
     if lo and hi and (lo > hi or (lo == hi and (lower_op == ">" or upper_op == "<"))):
         return None
     after_lower = lo is None or (version >= lo if lower_op == ">=" else version > lo)
-    before_upper = (version <= hi if upper_op == "<=" else version < hi) if hi else True
+    before_upper = hi is None or (version <= hi if upper_op == "<=" else version < hi)
     return after_lower and before_upper
 
 
+def native_package(runtime, package):
+    # Some upstream entries put the project name in the ecosystem field
+    # alone. Never infer a native package from an unrelated binding.
+    if not isinstance(package, dict):
+        return False
+    names = (runtime, RUNTIMES[runtime][0])
+    name, ecosystem = package.get("name"), package.get("ecosystem")
+    if name in names:
+        return ecosystem in (None, "", "other", *names)
+    return name in (None, "") and ecosystem in names
+
+
 def triage(runtime, pin, commit, rows):
+    """Return the verdict and only ranges that parsed and matched the pin."""
     if not commit or not isinstance(rows, list) or not rows:
-        return UNKNOWN
-    repo = RUNTIMES[runtime][0]
-    verdicts = []
-    patched_here = False
+        return UNKNOWN, []
+    matches = []
+    unknown = patched_here = False
     for row in rows:
-        package = row.get("package") if isinstance(row, dict) else None
-        if (not isinstance(package, dict) or package.get("ecosystem") != "other"
-                or package.get("name") not in (runtime, repo)):
-            verdicts.append(None)
+        if not isinstance(row, dict) or not native_package(runtime, row.get("package")):
+            unknown = True
             continue
-        result = affected(runtime, pin, row.get("vulnerable_version_range"))
+        spec = row.get("vulnerable_version_range")
+        result = affected(runtime, pin, spec)
+        if result:
+            matches.append(spec)
+        elif result is None:
+            unknown = True
+        # A contradictory fix claim needs review. A list of exact fixes
+        # and a single interval are both common in patched_versions.
         patch = row.get("patched_versions")
-        # A patch claim never creates a verdict. A direct contradiction
-        # must not produce an "affected" or "outside" conclusion.
-        if isinstance(patch, str):
-            patched_here |= any(affected(runtime, pin, "= " + v.strip()) is True for v in patch.split(","))
-        verdicts.append(result)
-    if True in verdicts:
-        return UNKNOWN if patched_here else MATCH
-    return OUTSIDE if all(v is False for v in verdicts) else UNKNOWN
+        if isinstance(patch, str) and patch:
+            fixed = affected(runtime, pin, patch)
+            if fixed is None:
+                fixed = any(affected(runtime, pin, "= " + v.strip()) for v in patch.split(","))
+            patched_here |= fixed
+    if matches:
+        return (UNKNOWN, []) if patched_here else (MATCH, matches)
+    return (UNKNOWN if unknown else OUTSIDE), []
 
 
 def run(runtime, api=gh_json):
@@ -136,42 +157,50 @@ def run(runtime, api=gh_json):
         commit, cutoff = resolve_pin(repo, pin, api)
     except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError):
         commit, cutoff = None, None
-    base = "https://github.com/%s/security/advisories" % repo
     pages = api("repos/%s/security-advisories?state=published" % repo, "--paginate")
     if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
         raise ValueError("upstream advisory response was not a complete paginated list")
-    heading = ["## %s `%s`" % (runtime, pin), "",
-               "Upstream tag commit: `%s`." % commit if commit else "Upstream tag mapping unavailable.",
-               "Date-only fallback cutoff: %s." % (cutoff.isoformat() if cutoff else "unavailable"),
-               "A missing match is not a claim that the release is fixed.", ""]
-    summary, issue = [], []
+    matches, review = [], []
+    recent_review = False
+    outside = 0
     for page in pages:
         for advisory in page:
             ident = advisory.get("ghsa_id", "") if isinstance(advisory, dict) else ""
             if not isinstance(ident, str) or not re.fullmatch(r"GHSA-(?:[a-z0-9]{4}-){2}[a-z0-9]{4}", ident):
                 raise ValueError("upstream returned an advisory without a recognizable ID")
-            verdict = triage(runtime, pin, commit, advisory.get("vulnerabilities"))
-            published = utc_date(advisory.get("published_at"))
-            row = "- [%s](%s/%s): %s" % (ident, base, ident, verdict)
-            summary.append(row)
-            if verdict == MATCH or (verdict == UNKNOWN and
-                                    (not cutoff or not published or published > cutoff)):
-                issue.append(row)
-    if not summary:
-        summary.append("No published advisories returned by this repository.")
-    Path("pin").write_text(pin + "\n", encoding="utf-8")
-    body = "\n".join(heading + issue + [
-        "", "%s pins %s. Review applicable versions and release notes before changing it." % (filename, key), ""
-    ]) if issue else ""
-    Path("body.md").write_text(body, encoding="utf-8")
-    summary.append("\n%d item(s) eligible for a review issue for this pin." % len(issue))
-    return "\n".join(heading + summary) + "\n"
+            verdict, ranges = triage(runtime, pin, commit, advisory.get("vulnerabilities"))
+            if verdict == MATCH:
+                matches.append("- %s in %s" % (ident, ", ".join("`%s`" % spec for spec in ranges)))
+            elif verdict == UNKNOWN:
+                published = utc_date(advisory.get("published_at"))
+                note = ""
+                if cutoff and published and published > cutoff:
+                    recent_review = True
+                    note = " (published after the pin)"
+                review.append("- %s%s" % (ident, note))
+            else:
+                outside += 1
+
+    report = ["## %s `%s`" % (runtime, pin), "",
+              "Upstream tag commit `%s`." % commit if commit else "Upstream tag mapping unavailable.",
+              "", "### Affected (%d)" % len(matches), "", *matches]
+    if not matches and not outside and not review:
+        report.append("No published advisories returned by this repository.")
+    if review:
+        report.extend(["", "### Needs review (%d)" % len(review), "", *review])
+    report.extend(["", "%d outside the listed ranges." % outside, ""])
+    return "\n".join(report), bool(matches) or recent_review or not commit
 
 
-if __name__ == "__main__":
-    report = run(sys.argv[1])
+def main(runtime, api=gh_json):
+    report, failed = run(runtime, api)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
             summary.write(report)
     else:
         print(report, end="")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))

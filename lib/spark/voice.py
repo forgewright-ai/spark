@@ -324,15 +324,11 @@ def _mb(n):
 
 # ------------------------------------------------------------------ fetch
 def _download(url, dest):
-    """curl into dest, https only, redirects included: the bar at a
-    terminal (grammar rule 6), quiet otherwise. True when curl says so."""
+    """curl into dest, https only. The byte count is shown by fetch."""
     if not shutil.which("curl"):
         raise VoiceError("no curl on PATH, so nothing can be downloaded")
-    tty = sys.stderr.isatty()
-    cmd = ["curl", "-fL" if tty else "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+    cmd = ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
            "-o", dest, url]
-    if tty:
-        cmd.insert(2, "--progress-bar")
     return subprocess.run(cmd).returncode == 0
 
 
@@ -489,10 +485,11 @@ def _install(part, part_file):
         f.write(part["sha"] + "\n")
 
 
-def fetch(cfg=None, p=None, out=say):
+def fetch(cfg=None, p=None, out=say, *, again):
     """Download what is missing, each part checked (size, then sha256)
     before it is unpacked, and installed atomically. The names fetched;
-    VoiceError on the first that fails, its partial file removed."""
+    VoiceError on the first that fails, its partial file removed. `again`
+    is the command the person ran: the one that tries again."""
     if not IS_MAC and is_musl():
         raise VoiceError("the voice needs glibc, and this machine runs musl")
     todo = missing(p)
@@ -504,19 +501,20 @@ def fetch(cfg=None, p=None, out=say):
     d = voice_dir()
     os.makedirs(d, mode=0o755, exist_ok=True)
     done = []
+    from . import progress
     for k, part in enumerate(todo, 1):
-        partial = os.path.join(d, "." + part["name"] + ".part")
-        out("downloading the voice (%d of %d, %d MB)" % (k, len(todo), _mb(part["size"])))
-        try:
-            if not _download(part["url"], partial):
-                raise VoiceError("the download failed -- try again")
+        label = "voice (%d of %d)" % (k, len(todo))
+        with tempfile.TemporaryDirectory(dir=d) as scratch:
+            partial = os.path.join(scratch, "part")
+            item = progress.Download(label, part["size"], lambda: progress.size(partial), out)
+            with progress.watch([item]):
+                if not _download(part["url"], partial):
+                    raise VoiceError("the download failed -- %s tries again" % again)
             why = verify(partial, part["size"], part["sha"])
             if why:
-                raise VoiceError("the download %s -- nothing kept, try again" % why)
+                raise VoiceError("the download %s -- %s tries again" % (why, again))
             _install(part, partial)
-        finally:
-            if os.path.exists(partial):
-                os.remove(partial)
+            item.finish()
         done.append(part["name"])
     return done
 
@@ -2359,13 +2357,19 @@ def _no_apply():
     return bool(os.environ.get("SPARK_NO_APPLY"))
 
 
-def _fetch_said(cfg):
-    """fetch() with the size said first; True when the engine is here."""
+def _fetch_said(cfg, again=None):
+    """fetch() with the size said first; True when the engine is here.
+    With no `again` (spark update calls it so) the command that tries
+    again is the one that set the voice as it is."""
+    if again is None:
+        again = "spark voice on"
+        if mode(cfg) == "clear":
+            again = "spark voice clear --anyway" if anyway() else "spark voice clear"
     gone = missing()
     if not gone:
         return True
     try:
-        fetch(cfg)
+        fetch(cfg, again=again)
     except VoiceError as e:
         say("%s voice -- %s" % (MARK, e))
         return False
@@ -2421,7 +2425,7 @@ def cmd_voice(args):
             from . import awaken, words
             r = write_recipe(mint(words.temper(), awaken._seed(cfg)))
             say("* its voice: %s" % describe(r))
-        if not _no_apply() and not _fetch_said(cfg):
+        if not _no_apply() and not _fetch_said(cfg, "spark voice on"):
             return 1
         was = mode(cfg) == "on"
         _set(SPARK_VOICE="on")
@@ -2434,7 +2438,7 @@ def cmd_voice(args):
         if reader and not forced:
             say("%s voice -- %s is reading -- spark voice clear --anyway reads too" % (MARK, reader))
             return 1
-        if not _no_apply() and not _fetch_said(cfg):
+        if not _no_apply() and not _fetch_said(cfg, " ".join(["spark voice clear"] + rest)):
             return 1
         was = mode(cfg) == "clear" and anyway() == forced
         _set(SPARK_VOICE="clear")
@@ -2568,13 +2572,15 @@ def audition(cfg, temper, seed, ask, out=say):
     speaker of the temperament; after the last there is none). What is
     missing of the engine is downloaded first, its size said and asked.
     The recipe kept, or None; nothing is written here."""
+    from . import question
     gone = missing()
     if gone:
-        a = ask("a voice of its own too, %d MB to download? yes/NO: " % _mb(sum(x["size"] for x in gone)))
+        size = _mb(sum(x["size"] for x in gone))
+        a = question("download a voice of its own (%d MB)" % size, "no", ask).lower()
         if a not in ("y", "yes"):
             return None
         try:
-            fetch(cfg, out=out)
+            fetch(cfg, out=out, again="spark voice on")
         except VoiceError as e:
             out("! the voice did not download: %s" % e)
             return None
@@ -2589,7 +2595,8 @@ def audition(cfg, temper, seed, ask, out=say):
         except VoiceError as e:
             out("! %s" % e)
             return None
-        a = ask("its voice: %s. keep it? (keep, again, none): " % describe(r))
+        out("* its voice is %s" % describe(r))
+        a = question("keep it (keep, again, none)", "none", ask).lower()
         if a in ("keep", "k", "yes", "y"):
             return r
         if a not in ("again", "a"):

@@ -27,7 +27,7 @@
 # Nothing is written until the end, and then each file atomically: Ctrl-C
 # at any question leaves the machine as it was (exit 130), but for a
 # voice part already downloaded and verified, which the next run keeps.
-# Running it again runs the birth again. It needs a terminal;
+# Running it again runs the birth again. Without the three answers it needs a terminal.
 # SPARK_AWAKEN_TTY names a file of answers instead, one a line (the
 # tests' seam).
 
@@ -37,7 +37,7 @@ import socket
 import sys
 import time
 
-from . import MARK, SPARK_ENV, config, look, say, wire
+from . import HOME, MARK, SPARK_ENV, bounded, config, look, question, say, wire
 from . import text as textmod
 from . import words as wordsmod
 
@@ -47,6 +47,12 @@ USAGE = """%s awaken -- give this machine a personality and a look
                                 personality and picks a face; then the
                                 reply pace and a voice. Run it again to
                                 start over.
+
+  spark awaken --answer KEY=VALUE
+    give all three answers, once each, without a terminal
+    temperament=plain, warm, playful or terse
+    pace=auto, off or 5 to 200 characters a second
+    voice=on or off (on keeps an existing clear voice, no sample)
 
   A soul file of your own is kept.
 """ % MARK
@@ -91,38 +97,50 @@ def _brief(temper, k):
 
 
 # ---------------------------------------------------------------- the asking
-class _Ask:
-    """The questions' input: the terminal, or SPARK_AWAKEN_TTY's lines."""
+def _reader():
+    """Only the test seam supplies a reader. The usual reader is input."""
+    path = os.environ.get("SPARK_AWAKEN_TTY")
+    if not path:
+        return None
+    if os.path.dirname(path) != HOME or os.path.basename(path) != "answers":
+        raise ValueError
+    with bounded.regular(path, nofollow=True) as f:
+        st = os.fstat(f.fileno())
+        raw = f.read(4097)
+    if st.st_uid != os.getuid() or st.st_mode & 0o077 or len(raw) > 4096:
+        raise ValueError
+    lines = iter(raw.decode("utf-8").splitlines())
 
-    def __init__(self):
-        self.lines = None
-        path = os.environ.get("SPARK_AWAKEN_TTY")
-        if path:
-            try:
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    self.lines = f.read().splitlines()
-            except OSError:
-                self.lines = []
+    def read(prompt):
+        say(prompt)
+        return next(lines, "")
 
-    def __call__(self, prompt):
-        if self.lines is not None:
-            sys.stdout.write(prompt)
-            ans = self.lines.pop(0) if self.lines else ""
-            sys.stdout.write(ans + "\n")
-            sys.stdout.flush()
-            return ans.strip().lower()
-        try:
-            return input(prompt).strip().lower()
-        except EOFError:
-            say("")
-            return ""
+    return read
+
+
+def _answers(args):
+    """All or none, checked before a model call or a write."""
+    from . import reveal
+    if len(args) != 6 or args[::2] != ["--answer"] * 3:
+        return None
+    values = {}
+    for pair in args[1::2]:
+        if len(pair) > 24:
+            return None
+        key, _, value = pair.partition("=")
+        values[key] = value
+    if values.get("temperament") not in wordsmod.TEMPERS or values.get("voice") not in ("on", "off"):
+        return None
+    pace = values.get("pace", "")
+    if pace not in ("auto", "off") and not (re.fullmatch(r"[1-9][0-9]{0,2}", pace)
+                                            and reveal.CPS_MIN <= int(pace) <= reveal.CPS_MAX):
+        return None
+    return values
 
 
 def ask_temper(ask):
     for _ in range(2):
-        a = ask("temperament [plain]  (plain, warm, playful, terse): ")
-        if not a:
-            return "plain"
+        a = question("temperament (plain, warm, playful, terse)", "plain", ask).lower()
         if a in wordsmod.TEMPERS:
             return a
     return "plain"
@@ -260,7 +278,7 @@ def pace(s, cfg, temper, ask):
     auto = cps = reveal.auto_cps(cfg)
     for _ in range(12):
         _play(text, cps)
-        a = ask("like this pace? (yes, faster, slower, off): ")
+        a = question("like this pace (yes, faster, slower, off)", "unchanged", ask).lower()
         if a in ("yes", "y"):
             return "auto" if cps == auto else str(cps)
         if a == "off":
@@ -269,7 +287,7 @@ def pace(s, cfg, temper, ask):
             step = 1.25 if a == "faster" else 0.75
             cps = max(reveal.CPS_MIN, min(reveal.CPS_MAX, int(round(cps * step))))
             continue
-        if not a:
+        if a == "unchanged":
             return None
     return None
 
@@ -282,7 +300,7 @@ def offer_voice(cfg, temper, ask=None):
     from . import voice
     if os.environ.get("SPARK_NO_APPLY") or not voice.player(cfg):
         return None
-    kept = voice.audition(cfg, temper, _seed(cfg), ask or _Ask())
+    kept = voice.audition(cfg, temper, _seed(cfg), ask)
     if kept:
         say("* its voice: %s" % voice.describe(kept))
         if voice.mode(cfg) == "clear":
@@ -313,9 +331,9 @@ def _wrapped(t, width=70):
     return ["  " + x for x in out]
 
 
-def run(cfg, ask):
-    from . import soul
-    temper = ask_temper(ask)
+def run(cfg, ask, answers=None):
+    from . import soul, voice
+    temper = answers["temperament"] if answers else ask_temper(ask)
     k = wordsmod.kit()
     s, hint = _wake(cfg)
     reply = {}
@@ -334,12 +352,24 @@ def run(cfg, ask):
         for row in _wrapped(personality):
             say(row)
     say("")
-    pace_word = None
-    if s is None:
-        say("! no model to show the pace -- spark reveal sets it later")
+    if answers:
+        pace_word = answers["pace"]
+        kept = None
+        if answers["voice"] == "on":
+            if not os.environ.get("SPARK_NO_APPLY"):
+                try:
+                    voice.fetch(cfg, again="spark awaken")
+                except voice.VoiceError as e:
+                    say("! %s" % e)
+                    return 1
+            kept = voice.mint(temper, _seed(cfg))
     else:
-        pace_word = pace(s, cfg, temper, ask)
-    kept = offer_voice(cfg, temper, ask)
+        pace_word = None
+        if s is None:
+            say("! no model to show the pace -- spark reveal sets it later")
+        else:
+            pace_word = pace(s, cfg, temper, ask)
+        kept = offer_voice(cfg, temper, ask)
     # the end: every file at once, each atomically
     wordsmod.write_faces(fs, temper)
     if not own:
@@ -348,11 +378,14 @@ def run(cfg, ask):
     keys = {"SPARK_LOOK": "auto"}
     if pace_word:
         keys["SPARK_REVEAL"] = pace_word
+    if answers and answers["voice"] == "off":
+        keys["SPARK_VOICE"] = "off"
     if kept:
-        from . import voice
         voice.write_recipe(kept)
         if voice.mode(cfg) != "clear":      # a clear voice is a person's need: it stays
             keys["SPARK_VOICE"] = "on"
+        elif answers:
+            say("* the clear voice stays on -- spark voice on uses this one")
     site.set_keys(_file=SPARK_ENV, _quiet=True, **keys)
     look.render(config.load(), awake_now=True)
     say("* awake -- the look is on auto")
@@ -366,15 +399,21 @@ def main(args):
     if args and args[0] in ("-h", "--help", "help"):
         say(USAGE.rstrip())
         return 0
-    if args:
-        say("%s awaken -- it takes no words: spark awaken -h says what it does" % MARK)
+    answers = _answers(args) if args else None
+    if args and not answers:
+        say("%s awaken -- give temperament, pace and voice once each with --answer KEY=VALUE" % MARK)
         return 2
-    if not os.environ.get("SPARK_AWAKEN_TTY") and not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not answers and not os.environ.get("SPARK_AWAKEN_TTY") and not (sys.stdin.isatty() and sys.stdout.isatty()):
         say("%s awaken -- it asks questions, so it needs a terminal" % MARK)
         return 2
     try:
+        try:
+            reader = None if answers else _reader()
+        except (OSError, ValueError):
+            say("%s awaken -- invalid answer file" % MARK)
+            return 2
         with look.assume_awake():
-            return run(config.load(), _Ask())
+            return run(config.load(), reader, answers)
     except KeyboardInterrupt:
         say("")
         return 130

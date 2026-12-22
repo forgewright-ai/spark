@@ -314,6 +314,11 @@ if command -v ssh-keygen >/dev/null 2>&1; then
     mkdir -p "$A" "$T/ambient/spark"
     git -C "$REPO" archive HEAD get bin lib engine.env models.env voice.env distro .github/workflows \
         | tar -xf - -C "$A"
+    # Outside the SBOM inputs, including binary data and a link. Hash the
+    # stored link text, never the file it happens to name on disk.
+    mkdir "$A/docs"
+    printf 'release\000notes\n' > "$A/docs/with spaces"
+    ln -s 'docs/with spaces' "$A/notes"
     git -C "$A" init -q -b main
     git -C "$A" add -A
     GIT_AUTHOR_DATE=2001-02-03T04:05:06Z GIT_COMMITTER_DATE=2001-02-03T04:05:06Z \
@@ -332,29 +337,43 @@ if command -v ssh-keygen >/dev/null 2>&1; then
     cmp -s "$T/tree-get" "$T/bundle/get" \
         && ok "release assets: get uses the exact signed tree's bytes" || bad "release assets: get bytes"
 
-    if python3 - "$T/bundle" "$base" "$tag_object" <<'PY'
+    if python3 - "$T/bundle" "$base" "$tag_object" "$A" <<'PY'
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 
-bundle, commit, tag_object = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+bundle, commit, tag_object, repo = sys.argv[1:]
+bundle = Path(bundle)
 manifest = json.loads((bundle / "release-manifest.json").read_bytes())
 assert manifest["source"] == {"tag": "v9.9", "tag_object": tag_object, "commit": commit}
 assert manifest["inventory"] == "declared"
 assert manifest["sha256"] == {name: hashlib.sha256((bundle / name).read_bytes()).hexdigest()
                               for name in ("get", "sbom.cdx.json")}
+paths = subprocess.check_output(["git", "-C", repo, "ls-files", "-z"]).decode().split("\0")[:-1]
+hashes = manifest["tree_sha256"]
+assert manifest["schema"] == 2 and set(hashes) == set(paths)
+for name in paths:
+    path = Path(repo) / name
+    data = str(path.readlink()).encode() if path.is_symlink() else path.read_bytes()
+    assert hashes[name] == hashlib.sha256(data).hexdigest(), name
+assert hashes["get"] == manifest["sha256"]["get"]
+assert hashes["docs/with spaces"] == hashlib.sha256(b"release\0notes\n").hexdigest()
+assert hashes["notes"] == hashlib.sha256(b"docs/with spaces").hexdigest()
 bom = json.loads((bundle / "sbom.cdx.json").read_bytes())
 assert bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.5"
 assert bom["metadata"]["timestamp"] == "2001-02-03T04:05:06Z"
 assert bom["metadata"]["component"]["version"] == "9.9"
 assert {"name": "spark:inventory", "value": "declared"} in bom["metadata"]["properties"]
 PY
-    then ok "release assets: manifest binds both hashes and the tag object to a declared SBOM"
+    then ok "release assets: manifest covers the signed tree, links, installer and declared SBOM"
     else bad "release assets: manifest metadata"; fi
 
     printf '\nworktree-only bytes\n' >> "$A/get"
     printf 'not a model table in the working tree\n' > "$A/models.env"
+    rm "$A/docs/with spaces"
+    printf 'not tracked\n' > "$A/untracked"
     printf 'not a model table in the home directory\n' > "$T/ambient/spark/models.env"
     XDG_CONFIG_HOME="$T/ambient" TZ=Pacific/Honolulu SPARK_REPO="$T/ambient" \
         asset build v9.9 "$T/rebuilt" --allowed-signers "$T/asset-signers" >/dev/null
@@ -370,9 +389,48 @@ PY
         || bad "release assets: local export attributes changed assets"
     asset verify v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" >/dev/null \
         && ok "release assets: offline verification accepts the trusted signed tag" || bad "release assets: verification"
+
+    # Reproduce the original manifest format independently of the builder.
+    mkdir "$T/legacy"
+    cp "$T/bundle/get" "$T/bundle/sbom.cdx.json" "$T/legacy/"
+    python3 - "$T/legacy" "$base" "$tag_object" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+source = {"tag": "v9.9", "tag_object": sys.argv[3], "commit": sys.argv[2]}
+digests = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+           for name in ("get", "sbom.cdx.json")}
+legacy = {"schema": 1, "source": source, "inventory": "declared", "sha256": digests}
+(root / "release-manifest.json").write_text(json.dumps(legacy, indent=2) + "\n")
+PY
+    asset verify v9.9 "$T/legacy" --allowed-signers "$T/asset-signers" >/dev/null \
+        && ok "release assets: offline verification accepts a signed schema 1 bundle" || bad "release assets: schema 1"
+    printf ' ' >> "$T/legacy/release-manifest.json"
+    rc=0; out=$(asset verify v9.9 "$T/legacy" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'release-manifest.json does not match' \
+        && ok "release assets: a changed schema 1 manifest is refused" || bad "release assets: changed schema 1: $out"
+
     rc=0; out=$(asset verify v9.9 "$T/bundle" --allowed-signers "$T/other-signers" 2>&1) || rc=$?
     [ "$rc" -eq 1 ] && echo "$out" | grep -q 'not trusted by the supplied SSH allowlist' \
         && ok "release assets: an unrelated SSH allowlist is refused" || bad "release assets: wrong key: $out"
+
+    git -C "$A" cat-file tag "$tag_object" | sed 's/^asset fixture$/changed fixture/' > "$T/changed-tag"
+    changed=$(git -C "$A" hash-object -w -t tag "$T/changed-tag")
+    git -C "$A" update-ref refs/tags/v9.9 "$changed" "$tag_object"
+    rc=0; out=$(asset verify v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'not trusted by the supplied SSH allowlist' \
+        && ok "release assets: a modified tag with the original signature is refused" || bad "release assets: changed tag: $out"
+    git -C "$A" update-ref refs/tags/v9.9 "$tag_object" "$changed"
+
+    sed 's/"docs\/with spaces": "[0-9a-f]*"/"docs\/with spaces": "changed"/' \
+        "$T/rebuilt/release-manifest.json" > "$T/bundle/release-manifest.json"
+    rc=0; out=$(asset verify v9.9 "$T/bundle" --allowed-signers "$T/asset-signers" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q 'release-manifest.json does not match' \
+        && ok "release assets: a changed tree hash is refused" || bad "release assets: changed tree hash: $out"
+    cp "$T/rebuilt/release-manifest.json" "$T/bundle/release-manifest.json"
 
     for name in get sbom.cdx.json release-manifest.json; do
         printf 'different bytes\n' >> "$T/bundle/$name"

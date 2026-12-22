@@ -56,7 +56,7 @@ FONTS = {"atkinson-hyperlegible-next-latin-ext.woff2": "7dae0c6c66af1aec82e09618
          "monaspace-neon-700.woff2": "37f1c50c462e51d871d52c36b190628e94c379c7157e07e04e1e2f943f07f54f",
          "monaspace-xenon-400.woff2": "eb34d971e2bf956230ba2e5bd621af7310d4c739057ae7df7b8a38ca95b03cf6",
          "monaspace-xenon-700.woff2": "c156f532e8ca566d5f5e6854cac1fdb1f614127b2f8b5d6a6d62aa7b29282c14"}
-CORE_IN_DOCS = ("INSTALL.md", "CHEATSHEET.txt", "CHANGELOG.md", "ROADMAP.md", "CONTRIBUTING.md", "REFERENCE.md")
+CORE_IN_DOCS = ("INSTALL.md", "CHEATSHEET.txt", "CHANGELOG.md", "CONTRIBUTING.md", "REFERENCE.md")
 DOCS_DIR = CORE_IN_DOCS
 CUSTOMER_DOCS = ("README.md", "docs/INSTALL.md", "docs/CHEATSHEET.txt")
 ALL_DOCS = ROOT_DOCS + tuple("docs/" + f for f in DOCS_DIR) + ("site.env.example",)
@@ -70,7 +70,7 @@ CAPS_OK = {
     "FILE", "HOME", "ADDR", "PORT", "USER", "HOST", "MODEL", "THEME", "SITE", "SPARK", "XDG",
     "PID", "EOF", "UTF", "POSIX", "GRUB", "EFI", "DRM", "AMD", "NVIDIA", "CUDA", "OK", "FAIL",
     "WARN", "NA", "TTY", "VT", "QR", "PR", "CI", "ID", "OS", "LICENSE", "README", "CREDITS",
-    "CLAUDE", "AGENTS", "REFERENCE", "INSTALL", "CHEATSHEET", "CHANGELOG", "ROADMAP", "CONTRIBUTING", "TOUR",
+    "CLAUDE", "AGENTS", "REFERENCE", "INSTALL", "CHEATSHEET", "CHANGELOG", "CONTRIBUTING", "TOUR",
     "APPS", "IDEAS", "TROUBLESHOOTING", "DOCUMENTS", "MIT", "ISC", "BSD", "CC", "GPL", "LGPL",
     "MPL", "RFC", "ChaCha20", "AEAD", "HMAC", "CSRF", "SSE", "MB", "GB", "KB", "TB", "DNS", "IP",
     "IPV4", "IPV6", "RSA", "ED25519", "SHA256", "ROUTES", "SENDS", "MODES", "PREFERRED", "VERBS",
@@ -945,7 +945,7 @@ def main():
     # the docs rendered outside this tree (docs/REFERENCE.md, "A doc") draw code
     # spans, bold, bare URLs and doc names, and nothing else: a markdown
     # link or an emphasis there shows as typed
-    for doc in ("docs/INSTALL.md", "docs/CHANGELOG.md", "docs/ROADMAP.md", "docs/CONTRIBUTING.md", "CREDITS.md"):
+    for doc in ("docs/INSTALL.md", "docs/CHANGELOG.md", "docs/CONTRIBUTING.md", "CREDITS.md"):
         hits = re.findall(r"\]\(|(?<![*\w])\*[A-Za-z][^*\n]*\*(?![*\w])", prose(read(doc)))
         check(not hits, "%s uses no markdown link or emphasis, which the page shows as typed%s"
               % (doc, ": " + ", ".join(h[:40] for h in hits[:3]) if hits else ""))
@@ -1037,32 +1037,24 @@ def main():
     spelled = "zero one two three four five six seven eight nine ten eleven twelve".split()
     if n_sc < len(spelled):
         rx = re.compile(r"\b(%s) (?:failures|scenarios)\b" % "|".join(spelled), re.I)
-        for doc in ("docs/ROADMAP.md", "docs/CHANGELOG.md", "README.md", "docs/INSTALL.md", "docs/REFERENCE.md", "AGENTS.md"):
+        for doc in ("docs/CHANGELOG.md", "README.md", "docs/INSTALL.md", "docs/REFERENCE.md", "AGENTS.md"):
             for m in rx.finditer(read(doc)):
                 check(m.group(1).lower() == spelled[n_sc],
                       "%s: '%s' is chaos.py's count (%s)" % (doc, m.group(0), spelled[n_sc]))
-    # a contract written down and not built says so in three places: its
-    # module, the roadmap and docs/REFERENCE.md. Check the claims, not the prose --
-    # and check that nothing quietly started dispatching to it
-    verbs = read(os.path.join("bin", "spark"))
-    roadmap, claude = read("docs/ROADMAP.md"), read("docs/REFERENCE.md")
-    reserved = 0
+    # A reserved contract lives in its module and the reference.
+    # The dispatcher must not expose it until the verb is built.
+    claude = read("docs/REFERENCE.md")
     for f in sorted(os.listdir(os.path.join("lib", "spark"))):
         head = read(os.path.join("lib", "spark", f))[:600] if f.endswith(".py") else ""
         if "NOT BUILT" not in head:
             continue
-        reserved += 1
         name = f[:-3]
         m = re.search(r"contract (\d+)", head)
         n = m.group(1) if m else "?"
-        check('"%s":' % name not in verbs,
+        check('"%s":' % name not in cli,
               "bin/spark does not dispatch %s (contract %s is not built)" % (name, n))
-        check(re.search(r"(?m)^## Contract %s: spark %s$" % (n, name), roadmap) is not None,
-              "docs/ROADMAP.md has '## Contract %s: spark %s'" % (n, name))
         check(re.search(r"(?m)^%s\. `spark %s` -- reserved, not built" % (n, name), claude) is not None,
               "docs/REFERENCE.md reserves contract %s for spark %s" % (n, name))
-    # reserved may be zero once the last one is built; the loop still guards
-    # any that remain (a module marked NOT BUILT that quietly gets dispatched)
     # contract 8: a signed line is `spark <verb> -- <one line>`, and the
     # verb it names has to be one that exists. Renaming a verb leaves these
     # behind -- `spark stop -- stopped` outlived `spark stop` by a whole
@@ -1078,10 +1070,6 @@ def main():
                 stale.append("%s: '%s'" % (f, m.group(1)))
     check(not stale, "every signed line names a verb that exists%s"
           % ("" if not stale else " (found %s)" % ", ".join(stale[:3])))
-    # the roadmap starts where the changelog's top section is
-    top = re.search(r"^## v(\d+\.\d+)(?:\.\d+)?$", read("docs/CHANGELOG.md"), re.M).group(1)
-    m = re.search(r"What comes after v(\d+\.\d+)", read("docs/ROADMAP.md"))
-    check(m is not None and m.group(1) == top, "docs/ROADMAP.md: 'What comes after v%s' names docs/CHANGELOG.md's top section" % top)
     # the gated row lists: docs/REFERENCE.md states their counts, and names the
     # client's rows one by one
     src = read(os.path.join("lib", "spark", "check.py"))
@@ -1114,6 +1102,7 @@ def main():
     except (OSError, subprocess.CalledProcessError):
         tag = ""
     top = re.search(r"^## v(\d+)\.(\d+)(?:\.(\d+))?$", read("docs/CHANGELOG.md"), re.M)
+    check(top is not None, "docs/CHANGELOG.md has a release heading")
     if tag and top and re.match(r"^\d+\.\d+(?:\.\d+)?$", tag):
         head = (int(top.group(1)), int(top.group(2)), int(top.group(3) or 0))
         t = [int(x) for x in tag.split(".")] + [0]
@@ -1178,11 +1167,11 @@ def main():
     check(in_readme == set(DOCS_DIR) and in_cheat == set(DOCS_DIR),
           "README's Documents and the CHEATSHEET's DOCUMENTS name every file in docs/ (%s)" % ", ".join(DOCS_DIR))
     # a moved doc is named only by its new path: INSTALL.md, CHEATSHEET.txt,
-    # CHANGELOG.md, ROADMAP.md and CONTRIBUTING.md live in docs/ since v1.38,
+    # CHANGELOG.md and CONTRIBUTING.md live in docs/ since v1.38,
     # so a bare name (or ~/.spark/CHEATSHEET.txt) is a broken pointer. The
     # CHANGELOG is history; docs/REFERENCE.md's Layout block names files by their
     # bare name under the docs/ entry, as every entry there does
-    old = re.compile(r"(?<!docs/)(?<![\w.-])(INSTALL\.md|CHEATSHEET\.txt|CHANGELOG\.md|ROADMAP\.md|CONTRIBUTING\.md)\b")
+    old = re.compile(r"(?<!docs/)(?<![\w.-])(INSTALL\.md|CHEATSHEET\.txt|CHANGELOG\.md|CONTRIBUTING\.md)\b")
     scan = list(live) + ["bin/spark"] + sorted(os.path.join("lib", "spark", f) for f in os.listdir(libdir) if f.endswith(".py"))
     for d, _, fs in os.walk(os.path.join(ROOT, "templates")):
         scan += [os.path.relpath(os.path.join(d, f), ROOT) for f in fs]
@@ -1203,7 +1192,7 @@ def main():
     for gone in ("www", "user guide"):
         check(not os.path.exists(os.path.join(ROOT, gone)), "%s does not exist" % gone)
     # the lists that are gone stay gone
-    for doc in ROOT_DOCS + ("docs/INSTALL.md", "docs/CHEATSHEET.txt", "docs/CONTRIBUTING.md", "docs/ROADMAP.md", "site.env.example"):
+    for doc in ROOT_DOCS + ("docs/INSTALL.md", "docs/CHEATSHEET.txt", "docs/CONTRIBUTING.md", "site.env.example"):
         check(not re.search(r"embers\.env|community\.env|\bcurated\b|PKG_QA|PKG_EDITOR|micro-aspell|\bbootconfig\b|SITE_SHELL|PKG_SHELL|PKG_CLI", read(doc)),
               "%s: no retired list word" % doc)
     # v1.62: the machine's look left core -- no doc but the CHANGELOG

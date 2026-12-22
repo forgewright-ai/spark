@@ -20,7 +20,7 @@ import os
 import sys
 import time
 
-from . import MARK, config, mcp, persona, say, session, wire
+from . import MARK, config, debug, mcp, persona, say, session, wire
 from . import text as textmod
 
 STEPS_MAX = 8               # steps one reply may hold
@@ -218,6 +218,30 @@ def _preflight(args):
     return finish(None if tools else "no_plannable_tools")
 
 
+def _misfit(tool, args):
+    """'' when `args` fit the tool, else why not, for a person: the tool's
+    title and what is wrong, no tool name and no argument's. The exact
+    reason is a debug line."""
+    title = tool.title if tool.title and tool.title != tool.name else "a step"
+    why = mcp.mcp_schema.problem(tool.schema, root=True)
+    if why:
+        debug("steps: %s: %s" % (tool.name, mcp.short(why, 120)))
+        return "%s cannot be used -- it asks for something spark does not support" % title
+    why = "the arguments are no object" if args is None else mcp.validate(tool.schema, args)
+    if not why:
+        return ""
+    debug("steps: %s: %s" % (tool.name, why))
+    if args is None:
+        plain = "its values did not read"
+    elif any(k not in tool.schema["properties"] for k in args):
+        plain = "it was given something it does not take"
+    elif any(k not in args for k in mcp.required(tool.schema)):
+        plain = "something it needs is missing"
+    else:
+        plain = "a value it was given does not fit"
+    return "%s did not fit -- %s" % (title, plain)
+
+
 def check(tools, reply):
     """(steps, refused): a whole valid plan or no steps. A rejected part
     must not leave an executable subset of the person's request."""
@@ -236,11 +260,12 @@ def check(tools, reply):
         t = by.get(s["name"])
         args = s.get("arguments") if isinstance(s.get("arguments"), dict) else None
         if t is None:
-            refused.append("%s is not a tool offered" % mcp.short(s["name"], 64))
+            debug("steps: %s is not a tool offered" % mcp.short(s["name"], 64))
+            refused.append("a step asked for something not offered here")
             continue
-        why = "the arguments are no object" if args is None else mcp.validate(t.schema, args)
+        why = _misfit(t, args)
         if why:
-            refused.append("%s: %s" % (t.name, why))
+            refused.append(why)
             continue
         kept.append({"name": t.name, "arguments": args})
     return ([] if refused else kept), refused

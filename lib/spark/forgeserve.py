@@ -526,7 +526,7 @@ class Upstream:
             raise wire.BrainError("loading", wire.LOADING)
         if st == "auth":
             raise wire.BrainError("auth", "the engine refused this machine's token")
-        raise wire.BrainError("down", wire.no_brain_hint(self.cfg))
+        raise wire.BrainError("down", wire.no_brain_hint(self.cfg, look=False))
 
     def require(self):
         """The url to proxy to, or BrainError."""

@@ -4456,6 +4456,46 @@ def model_selection_cases(t):
                          "model selection: an explicit override does not serve the same file twice")
 
 
+def model_choice_kept_cases(t):
+    """#169: a choice whose download dies, fails or is cut by Ctrl-C keeps
+    the old choice in site.env, so the engine never starts on a missing
+    file. Setup is stood in for: apply fails or is interrupted."""
+    with tempfile.TemporaryDirectory(prefix="spark-model-kept-") as tmp:
+        conf = os.path.join(tmp, ".config", "spark")
+        models = os.path.join(tmp, "weights")
+        os.makedirs(conf)
+        os.makedirs(models)
+        with open(os.path.join(models, "kept.gguf"), "wb") as f:
+            f.write(b"scratch fixture")
+        with open(os.path.join(conf, "models.env"), "w") as f:
+            for key, fname in (("KEPT", "kept.gguf"), ("FRESH", "fresh.gguf")):
+                f.write('MODEL_%s="%s https://example.invalid/%s 1 %s 1"\nMODEL_%s_LICENSE="MIT https://x"\n'
+                        % (key, fname, fname, "0" * 64, key))
+        site_env = os.path.join(conf, "site.env")
+        script = os.path.join(tmp, "choose.py")
+        with open(script, "w") as f:
+            f.write("import sys\nsys.path.insert(0, %r)\nfrom spark import model\n"
+                    "def setup(*a, **k):\n"
+                    "    if sys.argv[3] == 'int':\n        raise KeyboardInterrupt\n"
+                    "    return 1\n"
+                    "model.apply = setup\n"
+                    "sys.exit(model.cmd_model([sys.argv[2]]) if sys.argv[1] == 'line' "
+                    "else model.cmd_ember([sys.argv[2]]))\n" % os.path.join(REPO, "lib"))
+        env = {"HOME": tmp, "PATH": os.defpath, "SPARK_MODELS_DIR": models, "SPARK_NO_REFRESH": "1",
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        for role, key in (("line", "SITE_AI_MODEL"), ("chat", "SITE_EMBER_MODEL")):
+            for how in ("fail", "int"):
+                with open(site_env, "w") as f:
+                    f.write("SITE_AI_MODEL=kept\nSITE_EMBER_MODEL=kept\n")
+                p = subprocess.run([sys.executable, script, role, "fresh", how], env=env, cwd=tmp,
+                                   text=True, capture_output=True, timeout=30)
+                text = open(site_env).read()
+                t.ok(p.returncode != 0 and "%s=kept\n" % key in text and "fresh" not in text,
+                     "spark model%s NAME: a download that %s keeps %s as it was"
+                     % (" --chat" if role == "chat" else "", "fails" if how == "fail" else "is cut by Ctrl-C", key),
+                     "%d: %s%s%s" % (p.returncode, p.stdout, p.stderr, text))
+
+
 # a llama-server the user runs, as a process of its own: the command line
 # reads `python3 DIR/llama-server --port N`, so ps shows what spark looks
 # for. One model with no alias, /props with its context size, no
@@ -4929,6 +4969,12 @@ def own_engine_cases(t):
              out + err)
         t.ok("ok     account      " in out and re.search(r"^\* ok$", out, re.M) and os.path.isdir(home2 + "/.local/state/spark/users"),
              "setup --engine URL: this machine's own store is made, and the first question is answered", out)
+        open(log2, "w").close()
+        rc, out, err = spark("setup", "--engine", url2, "--no-demo", extra=e2)
+        t.ok(rc == 0 and "how many files" not in out and "open a new shell" not in out
+             and "spark awaken" not in out and url2 not in out and not any("completions" in line for line in seen(log2))
+             and re.findall(r"step (\d) of 4", out) == list("1234"),
+             "setup: an engine with --no-demo still gets four steps and no example request")
         # the account's token never reaches the user's server: the kind
         # is recorded by setup itself, and with no record a probe says
         tok2 = re.search(r"^token=(.*)$", open(home2 + "/.local/state/spark/account").read(), re.M).group(1)
@@ -4970,7 +5016,7 @@ def own_engine_cases(t):
                spark("", "", exe=ask, extra=dict(e5, SPARK_PORT="9"))[1]]
         got.append(spark("", "", exe=ask, extra=dict(e5, SPARK_ENGINE_DIR=theirs))[1])
         t.ok("* a llama-server of yours answers at %s" % url2 in got[0]
-             and got[0].splitlines()[-1] == "join %s ['   use it, and download no model? [Y/n]: ']" % url2,
+             and got[0].splitlines()[-1] == "join %s ['* use it, and download no model? [yes]: ']" % url2,
              "setup at a terminal: a server of the user's on SPARK_PORT is offered once, Enter takes it", got[0])
         t.ok(got.pop().splitlines()[-1].startswith("join %s [" % url2),
              "setup at a terminal: a system llama-server in spark's engine dir is still the user's, and is offered", repr(got))
@@ -6909,6 +6955,184 @@ def living_core_cases(t):
     t.ok(got.count(b"chat>") >= 2 and status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
          "living: Ctrl-C at chat> clears the line and gives a fresh prompt; /q ends the chat", repr(got[-200:]))
     _shutil.rmtree(tmp, ignore_errors=True)
+def first_run_cases(t):
+    """First-run prompts have one renderer, including the voice audition."""
+    import ast
+    import inspect
+    from spark import setup, awaken, voice, check
+
+    def other_forms(source):
+        calls = (n.func for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call))
+        return [f.lineno for f in calls if getattr(f, "id", getattr(f, "attr", "")) in
+                ("input", "confirm", "ask", "readline", "getpass")]
+
+    for fn in (setup, awaken, voice.audition):
+        other = other_forms(inspect.getsource(fn))
+        t.ok(not other, "%s sends every first-run prompt through question" % fn.__name__, repr(other))
+    t.ok(other_forms("input('extra')\nask('extra')\nmodule.confirm('extra')") == [1, 2, 3],
+         "first run: a second question form fails the suite")
+    from spark import question, progress
+    seen = []
+    t.ok(question("go on", "no", seen.append) == "no" and seen == ["* go on? [no]: "],
+         "first run: the one question shows what Enter chooses", repr(seen))
+    rows = [check.ok("fine"), check.warn("not running", "spark serve"),
+            check.na("absent"), check.fail("no\nspace", "spark check disk")]
+    for r, name in zip(rows, ("tools", "ai", "voice", "disk")):
+        r.name = name
+    t.ok(check.first_run_summary(rows) == ["! check the model -- spark check ai",
+                                           "! check disk space -- spark check disk"]
+         and check.first_run_summary(rows[::2]) == [],
+         "first run: one plain line per warning or failure and silence for healthy rows")
+    from unittest.mock import patch
+    from spark import engine
+    t.ok(engine.pinned_version() == progress.RELEASE and set(progress.ENGINE_BYTES) == {f for f, _ in engine.FLAVOURS.values()},
+         "first run: each engine size belongs to the current release")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "part")
+        lines = []
+        item = progress.Download("model", 4096, lambda: progress.size(path), lines.append)
+        with patch.object(progress.time, "monotonic", return_value=1):
+            with progress.watch([item]):
+                t.ok(lines == ["* downloading model (4 KiB)"] and not os.path.exists(path),
+                     "first run: announce the size before the first byte", repr(lines))
+                with open(path, "wb") as f:
+                    f.truncate(2048)
+                item.sample(4)
+                t.ok(lines[-1] == "* model -- 2 KiB of 4 KiB done, 3 s left",
+                     "first run: the line shows measured bytes and time left", repr(lines))
+        t.ok(len(lines) == 2, "first run: no completed line for an interrupted transfer", repr(lines))
+        os.remove(path)
+        os.symlink(os.path.join(REPO, "README.md"), path)
+        t.ok(progress.size(path) == 0, "first run: never measure through a symlink")
+
+    import contextlib
+    import io
+    from types import SimpleNamespace
+    from spark import site, config
+    titles = getattr(check, "FIRST_RUN_SUBJECTS", {})
+    t.ok(set(titles) == {s.name for s in check.SPECS},
+         "first run: every check has a plain description")
+    t.ok([titles[k] for k in ("hooks", "ledger", "privacy", "cost")] ==
+         ["the checks before a commit", "saved decisions", "access to private files and addresses", "check duration"],
+         "first run: names describe the checks behind the rows")
+    rows[1].name, rows[1].value = "failure", "no shell has it yet"
+    rows[3].name = "pending"
+    t.ok(check.first_run_summary(rows) == ["! open a new shell to see help after a command fails -- exec $SHELL",
+                                           "! check available system updates -- spark check pending"],
+         "first run: explain the new shell and pending updates in words")
+    log = []
+    plan = ["would  linger       enable (sudo)", "would  supervisor   install (sudo)",
+            "would  packages     install: example (sudo)"]
+    with patch.object(setup, "say", log.append), patch.object(setup.subprocess, "run",
+            side_effect=lambda *a, **k: log.append("sudo") or SimpleNamespace(returncode=0)):
+        setup._sudo(plan, False)
+    t.ok(log and log[-1] == "sudo" and log[0] == "* sudo is needed for linger, supervisor, packages"
+         and "example" in log[1],
+         "first run: every privilege is explained before sudo", repr(log))
+    with tempfile.TemporaryDirectory() as d:
+        plan = ["would  engine       install llama.cpp %s macos-arm64" % progress.RELEASE,
+                "would  model        download first (4 MB)", "would  ember        download second (2 MB)"]
+        models = [("first", "first.gguf", "", 4096), ("second", "second.gguf", "", 2048)]
+        cfg = SimpleNamespace(models_dir=d)
+        log = io.StringIO()
+        watching, before = [], []
+        watch = progress.watch
+
+        def observe(items):
+            watching.extend(items)
+            return watch(items)
+
+        def apply(rows, **kwargs):
+            tmp = kwargs["setup_tmp"]
+            os.mkdir(os.path.join(tmp, "work"))
+            paths = [os.path.join(tmp, "work", "llama.tgz"), os.path.join(d, "first.gguf.part"),
+                     os.path.join(d, "second.gguf.part")]
+            before.extend(log.getvalue().splitlines())
+            for i, path in enumerate(paths):
+                for item in watching:
+                    item.sample(60 * (i + 1))
+                with open(path, "wb") as f:
+                    f.truncate(watching[i].total // 2)
+                watching[i].sample(60 * (i + 1) + 2)
+                os.remove(path)
+            return 0
+
+        opts = setup._parse(["--yes", "--no-demo", "--no-serve"])
+        with patch.object(setup.wire, "forge_health", return_value="down"):
+            try:
+                setup._engine_probe(cfg, "fixture-address", False)
+                quiet = False
+            except setup.Abort as e:
+                quiet = e.code == 2 and "fixture-address" not in str(e)
+            t.ok(quiet, "setup: --no-demo leaves a failed engine address out of the log")
+        diagnostics = io.StringIO()
+        with patch.dict(os.environ, SPARK_NO_APPLY=""), patch.object(site.subprocess, "run",
+                return_value=SimpleNamespace(stdout="todo   supervisor   fixture-path", stderr="fixture-log", returncode=1)), \
+                contextlib.redirect_stdout(diagnostics):
+            failed = site.apply([], setup_tmp=d, setup_quiet=True)
+        t.ok(failed == 1 and "spark check" in diagnostics.getvalue() and "fixture" not in diagnostics.getvalue(),
+             "setup: --no-demo keeps raw bootstrap diagnostics private")
+        diagnostics = io.StringIO()
+        with patch.object(setup, "_serve", side_effect=lambda c: print("fixture-address") or 1), \
+                contextlib.redirect_stdout(diagnostics):
+            failed = setup._start(cfg, False)
+        t.ok(failed == 1 and "spark check serve" in diagnostics.getvalue() and "fixture" not in diagnostics.getvalue(),
+             "setup: --no-demo gives a remedy without server details")
+        with patch.dict(os.environ, SPARK_NO_APPLY="", SPARK_NO_REFRESH="1"), \
+                patch.object(setup, "_plan", return_value=plan), patch.object(config, "model_tables", return_value=models), \
+                patch.object(site, "apply", apply), patch.object(progress, "watch", observe), \
+                patch.object(check, "run_rows", return_value=rows), patch.object(voice, "cmd_voice", return_value=1), \
+                patch.object(progress.time, "monotonic", return_value=0), contextlib.redirect_stdout(log):
+            rc = setup._finish(cfg, opts, True, local=True)
+        lines = log.getvalue()
+        t.ok(before[-3:] == ["* downloading engine (15.7 MiB)", "* downloading first (4 KiB)",
+                            "* downloading second (2 KiB)"],
+             "setup: sizes for engine and both models precede bootstrap", repr(before))
+        t.ok(lines.count("done, 2 s left") == 3 and lines.count("done, 0 s left") == 3
+             and "second -- 1 KiB of 2 KiB done" in lines,
+             "setup: later downloads have their own clock and all three finish", lines)
+        t.ok(rc == 1 and "check available system updates" in lines,
+             "setup: a failed clear voice returns failure and the final check still runs")
+    with tempfile.TemporaryDirectory() as d:
+        shared = os.path.join(d, "address")
+        with patch.object(setup, "SHARE_URL", shared):
+            for kind in ("link", "too long"):
+                if kind == "link":
+                    os.symlink(SPARK, shared)
+                else:
+                    with open(shared, "w") as f:
+                        f.write("x" * 2050)
+                try:
+                    setup._join("box", "me", opts, True)
+                    refused = False
+                except setup.Abort as e:
+                    refused = e.code == 2
+                t.ok(refused, "setup: refuses a shared address that is a %s" % kind)
+                os.remove(shared)
+        with patch.object(setup, "question", side_effect=AssertionError("unexpected question")):
+            try:
+                setup._ask("model", "x" * 129, False)
+                refused = False
+            except setup.Abort as e:
+                refused = e.code == 2
+            t.ok(refused, "setup: a bad default cannot ask forever on EOF")
+        script = [sys.executable, SPARK, "setup", "--yes", "--no-serve", "--model", "auto"]
+        env = dict(os.environ, HOME=d, XDG_CONFIG_HOME=d + "/.config", XDG_STATE_HOME=d + "/.local/state",
+                   XDG_DATA_HOME=d + "/.local/share", SPARK_NO_APPLY="1", SPARK_NO_REFRESH="1")
+        p = subprocess.run(script + ["--user", "--no-demo"], env=env, capture_output=True, text=True, timeout=30)
+        t.ok(p.returncode == 2 and not os.path.exists(d + "/.config/spark/site.env"),
+             "setup: a missing user value cannot consume --no-demo")
+        for turn in ("first", "second"):
+            p = subprocess.run(script + ["--name", "fixturebox", "--user", "fixtureuser", "--no-demo"],
+                               env=env, capture_output=True, text=True, timeout=30)
+            account = os.path.join(env["XDG_STATE_HOME"], "spark", "account")
+            with open(account) as f:
+                token = next(line[6:].strip() for line in f if line.startswith("token="))
+            t.ok(p.returncode == 0 and token and not any(word in p.stdout + p.stderr for word in
+                 ("fixturebox", "fixtureuser", token, "how many files", "spark awaken")),
+                 "setup: --no-demo keeps the %s run private" % turn)
+
+
 def living_awaken_cases(t):
     """v1.59 awaken: the door to the living layer. No model means the
     shipped personality; a garbage birth is refused and the shipped
@@ -7066,6 +7290,7 @@ def living_awaken_cases(t):
             path = e["HOME"] + "/answers"
             with open(path, "w") as f:
                 f.write(answers)
+            os.chmod(path, 0o600)
             e["SPARK_AWAKEN_TTY"] = path
         p = subprocess.run([sys.executable, SPARK] + list(args), capture_output=True, text=True, env=e, timeout=60)
         return p.returncode, p.stdout, p.stderr
@@ -7085,12 +7310,45 @@ def living_awaken_cases(t):
         rc, out, _ = run(env, "awaken")
         t.ok(rc == 2 and out.startswith("spark awaken -- ") and not os.path.exists(cfgd + "/faces"),
              "awaken: no terminal is one signed line, exit 2, nothing written", out)
+        driven = home_env(root + "/driven", env["SPARK_BASE_URL"])
+        folder = driven["XDG_CONFIG_HOME"] + "/spark"
+        flags = ["--answer", "temperament=warm", "--answer", "pace=32", "--answer", "voice=off"]
+        for label, bad in (("missing", flags[:-2]), ("duplicate", flags[:4] + flags[:2]),
+                           ("unknown", flags[:-1] + ["sound=on"]), ("voice", flags[:-1] + ["voice=maybe"]),
+                           ("pace", flags[:3] + ["pace=201"] + flags[4:]),
+                           ("temperament", ["--answer", "temperament=other"] + flags[2:])):
+            rc, out, _ = run(driven, "awaken", *bad)
+            t.ok(rc == 2 and len(out.splitlines()) == 1 and not os.listdir(folder),
+                 "awaken: invalid %s answer changes nothing" % label, out)
+        rc, out, _ = run(driven, "awaken", *flags)
+        settings = read(folder + "/spark.env")
+        t.ok(rc == 0 and "? [" not in out and "TEMPER=warm" in read(folder + "/faces")
+             and "SPARK_REVEAL=32" in settings and "SPARK_VOICE=off" in settings,
+             "awaken: all three answers without a terminal or a sample", out)
+        rc, out, _ = run(driven, "awaken", *flags[:-1], "voice=on", extra={"SPARK_NO_APPLY": "1"})
+        t.ok(rc == 0 and "SPARK_VOICE=on" in read(folder + "/spark.env") and "? [" not in out,
+             "awaken: a voice can be chosen without playback", out)
+        with open(folder + "/spark.env", "w") as settings:
+            settings.write("SPARK_VOICE=clear\n")
+        rc, out, _ = run(driven, "awaken", *flags[:-1], "voice=on", extra={"SPARK_NO_APPLY": "1"})
+        t.ok(rc == 0 and "SPARK_VOICE=clear" in read(folder + "/spark.env") and "clear voice stays" in out,
+             "awaken: a voice chosen by flag preserves the clear voice")
+        answers = home + "/answers"
+        os.symlink(SPARK, answers)
+        rc, out, _ = run(env, "awaken", extra={"SPARK_AWAKEN_TTY": answers})
+        t.ok(rc == 2 and not os.path.exists(cfgd + "/faces") and "invalid answer file" in out,
+             "awaken: the test reader rejects links before reading")
+        os.remove(answers)
+        rc, out, _ = run(env, "awaken", answers="x" * 4097)
+        t.ok(rc == 2 and not os.path.exists(cfgd + "/faces") and "xxx" not in out,
+             "awaken: oversized answer files are rejected without echo")
         rc, out, _ = run(env, "words", "greet")
         t.ok(rc == 0 and out == "", "words greet: silent on a machine that was never awakened", repr(out))
         rc, out, err = run(env, "awaken", answers="wistful\nwarm\n")
         warm = _words.personality("warm")
         wf, ff, pf = cfgd + "/words", cfgd + "/faces", cfgd + "/personality"
-        t.ok(rc == 0 and "not answering" in out and out.count("temperament [plain]") == 2
+        t.ok("wistful" not in out, "awaken: test input is never echoed")
+        t.ok(rc == 0 and "not answering" in out and out.count("temperament (plain, warm, playful, terse)? [plain]") == 2
              and "* awake -- the look is on auto" in out and "(^.^)" not in out and "I am awake" not in out,
              "awaken with no model: asked again once, said so, the closing line", out + err)
         t.ok(not os.path.exists(wf) and "TEMPER=warm" in read(ff) and "RATE=28" in read(ff)
@@ -7196,6 +7454,7 @@ def living_awaken_cases(t):
         Birth.mode["slow"] = 4
         with open(home + "/answers", "w") as f:
             f.write("warm\n")
+        os.chmod(home + "/answers", 0o600)
         p = subprocess.Popen([sys.executable, SPARK, "awaken"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env=dict(env, SPARK_AWAKEN_TTY=home + "/answers"))
         time.sleep(1.5)
@@ -7513,16 +7772,15 @@ def living_waits_cases(t):
         os.remove(_su.NOTICED)
         # the no after get showed the lines: the clone's own path, the
         # default one spelled ~/.spark/bin/spark, under 80 columns
-        import spark as _pkg
-        _conf, _repo = _pkg.confirm, _su.REPO
-        _pkg.confirm, _su.REPO = (lambda q: False), os.path.join(_su.HOME, ".spark")
+        _conf, _repo = _su._consent, _su.REPO
+        _su._consent, _su.REPO = (lambda q: False), os.path.join(_su.HOME, ".spark")
         sys.stdout = io.StringIO()
         try:
             went = _su.notice(ask=True, shown=True)
             said = sys.stdout.getvalue()
         finally:
             sys.stdout = out
-            _pkg.confirm, _su.REPO = _conf, _repo
+            _su._consent, _su.REPO = _conf, _repo
         t.ok(went is False and said == "* nothing set up -- ~/.spark/bin/spark setup when you are ready\n"
              and len(said) <= 81 and not os.path.exists(_su.NOTICED),
              "notice: a no after get showed it prints one line naming the clone's spark, nothing marked", said)
@@ -7930,6 +8188,26 @@ def check_history_cases(t):
              and _c.alert_text("git", "x1" * 200) == "git needs you -- spark check git"
              and _c.heal_text("git", 7300) == "git: ok again, after 2 h" and _c.heal_text("git", 3 * day) == "git: ok again, after 3 days",
              "check alert text: alert_text never returns an empty or an over-long text; a heal counts s, min, h, days")
+        # the prompt may say a line hours after its run: the battery's names no level, which would be an old one
+        from spark import bar as _bar
+        real_battery, down = _bar._battery, _c.glyph("down")
+        try:
+            _bar._battery = lambda: "18%" + down
+            low = _c.row_battery(None)
+            _bar._battery = lambda: "64%" + down
+            fine = _c.row_battery(None)
+        finally:
+            _bar._battery = real_battery
+        t.ok(low.status == "warn" and low.value == "18% and discharging" and fine.status == "ok" and fine.value == "64% discharging",
+             "check battery: the row says the level with no arrow in it", str((low.value, fine.value)))
+        fresh()
+        clock.now = t0
+        low.name, low.category = "battery", "CAPABILITY"
+        go([R("battery", "ok")])
+        clock.now = t0 + 1
+        go([low])
+        t.ok(said("battery") == ["%d %d ! alarmed battery battery: low and discharging -- plug it in" % (t0 + 1, t0 + 1)],
+             "check battery: the prompt's line holds no level", str(said("battery")))
         # the texts land in the file as cleaned, and a line someone else wrote badly is dropped on the next read
         fresh()
         clock.now = t0
@@ -8582,7 +8860,10 @@ def mint_pair(exe, d, leaves, constrain):
     """A scratch root constrained to the DNS names in `constrain`, and a
     leaf per entry of `leaves` ({name: (dns names, addresses)}), under d
     with the openssl binary exe: root.crt, root.key, NAME.crt, NAME.key,
-    the keys 0600. What tls_cases, forge_smoke and policy_test serve; a
+    the keys 0600. Beside them page.crt and page.key, one self-signed
+    certificate with the CA bit that a server may present, as `openssl req
+    -x509` makes them: the root may not, its key usage signs certificates
+    alone and LibreSSL refuses it in a handshake. What tls_cases, forge_smoke and policy_test serve; a
     fixture key never lands in the tree."""
     os.makedirs(d, exist_ok=True)
 
@@ -8593,6 +8874,10 @@ def mint_pair(exe, d, leaves, constrain):
          "-keyout", "root.key", "-out", "root.crt", "-subj", "/CN=fixture root",
          "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
          "-addext", "nameConstraints=critical," + ",".join("permitted;DNS:" + n for n in constrain)])
+    run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "398",
+         "-keyout", "page.key", "-out", "page.crt", "-subj", "/CN=fixture page",
+         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,digitalSignature,keyCertSign",
+         "-addext", "subjectAltName=IP:127.0.0.1"])
     for name, (dns, ips) in leaves.items():
         san = ",".join(["DNS:" + n for n in dns] + ["IP:" + i for i in ips])
         run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", name + ".key",
@@ -8622,7 +8907,7 @@ def tls_cases(t):
     import ssl
     import types
     import urllib.request
-    from spark import tls
+    from spark import tls, wire      # wire installs its opener as it is imported: before the one made here
     exe = shutil.which("openssl")
     if not exe:
         t.skip("tls: the readers, the pair and the trust", "no openssl binary here")
@@ -8726,8 +9011,9 @@ def tls_cases(t):
     handler = tls.TrustHandler()
     urllib.request.install_opener(urllib.request.build_opener(handler))
     try:
-        cas, pins = tls.trust_state(cfg)
-        t.ok(cas == [] and pins == {}, "trust_state: nothing saved, nothing served here: empty", (cas, pins))
+        cas, roots, pins = tls.trust_state(cfg)
+        t.ok(cas == [] and roots == {} and pins == {}, "trust_state: nothing saved, nothing served here: empty", str((cas, roots, pins)))
+        typed_trust_cases(t, d)
         err = tls.verify_error(url)
         t.ok(bool(err) and "certificate" in err.lower(), "no trust: verify_error names the refusal", err)
         pc = tls.peer_certificate(url)
@@ -8736,23 +9022,43 @@ def tls_cases(t):
         handler.refresh()
         t.ok(os.stat(tls.TRUST_DIR).st_mode & 0o777 == 0o700 and os.stat(path).st_mode & 0o777 == 0o600, "save_trust: the dir 0700, the file 0600")
         t.ok(tls.verify_error(url) == "", "a saved root verifies the server by address", tls.verify_error(url))
+        cas, roots, pins = tls.trust_state(cfg)
+        t.ok(cas == [] and roots == {"127.0.0.1": path} and pins == {}, "trust_state: a saved root is its own host's", str((cas, roots, pins)))
+        # the same root saved for another host opens nothing here
+        tls.forget_trust("127.0.0.1")
+        tls.save_trust("lab.local", open(root).read())
+        handler.refresh()
+        err = tls.verify_error(url)
+        t.ok(bool(err) and "certificate" in err.lower(), "a root saved for one host is no anchor for another", err)
+        tls.forget_trust("lab.local")
+        # a pin holds one certificate, whatever its CA bit: a root saved
+        # as a pin does not let in what that root signed
+        path = tls.save_trust("127.0.0.1", open(root).read(), pin=True)
+        handler.refresh()
+        cas, roots, pins = tls.trust_state(cfg)
+        t.ok(cas == [] and roots == {} and pins == {"127.0.0.1": hashlib.sha256(tls.read_pem(root)).hexdigest()},
+             "trust_state: a pin with the CA bit is a pin", str((cas, roots, pins)))
+        err = tls.verify_error(url)
+        t.ok(bool(err) and "not the one pinned" in err, "a pinned root lets in no certificate it signed", err)
+        other = tls.save_trust("127.0.0.1", open(root).read())
+        t.ok(not os.path.exists(path) and tls.trust_files() == [other], "save_trust: one file a host, the last one saved", str(tls.trust_files()))
         tls.forget_trust("127.0.0.1")
         tls.save_trust("127.0.0.1", open(leaf).read())
         handler.refresh()
-        cas, pins = tls.trust_state(cfg)
-        t.ok(cas == [] and list(pins) == ["127.0.0.1"], "trust_state: a saved leaf is a pin, not a CA", (cas, pins))
+        cas, roots, pins = tls.trust_state(cfg)
+        t.ok(cas == [] and roots == {} and list(pins) == ["127.0.0.1"], "trust_state: a saved leaf is a pin, not a CA", str((cas, roots, pins)))
         t.ok(tls.verify_error(url) == "", "a saved leaf pins the server", tls.verify_error(url))
         tls.save_trust("127.0.0.1", open(os.path.join(d, "evil.crt")).read())
         handler.refresh()
         err = tls.verify_error(url)
-        t.ok(bool(err) and "not the one pinned" in err, "a pin that does not match refuses the connection", err)
-        tls.forget_trust("127.0.0.1")
+        t.ok(err == tls.NOT_PINNED, "a pin that does not match refuses the connection, in its plain sentence", err)
+        untrusted_cases(t, url, handler, root)
         t.ok(not tls.forget_trust("127.0.0.1"), "forget_trust: nothing to forget the second time")
         # the machine that serves trusts its own pair: local pins (the
         # handler reads the process's config, so the pair goes through
         # the environment here, as a unit's would)
         cfg.forge_cert, cfg.forge_key = leaf, key
-        cas, pins = tls.trust_state(cfg)
+        cas, _, pins = tls.trust_state(cfg)
         t.ok(pins.get("127.0.0.1") == hashlib.sha256(tls.read_pem(leaf)).hexdigest() and "lab.local" in pins and "localhost" in pins,
              "local_pins: the served pair pins the page's own names", sorted(pins))
         cfg.forge_cert = cfg.forge_key = ""
@@ -8818,12 +9124,218 @@ def tls_cases(t):
         ls2.close()
         o = subprocess.run([exe, "verify", "-CAfile", p["root"], os.path.join(d, "evil.crt")], capture_output=True, text=True)
         t.ok(o.returncode != 0, "a leaf for another name is refused under a constrained root (openssl verify)", o.stdout + o.stderr)
-        cas, pins = tls.trust_state(cfg)
+        cas, _, pins = tls.trust_state(cfg)
         t.ok(cas == [p["root"]], "trust_state: the own root is a CA of this machine's", cas)
     finally:
         urllib.request.install_opener(opener_before)
         tls.TRUST_DIR, tls.OWN_DIR = saved
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def tls_server(cert, key, answer):
+    """(url, close, errors) of a loopback TLS server that sends `answer`
+    to every request: for a certificate that never changes. `errors` holds
+    what went wrong on its side."""
+    import socket
+    from spark import tls
+    ctx = tls.server_context(cert, key)
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(5)
+    errors = []
+
+    def serve():
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            try:
+                c.settimeout(5)
+                with ctx.wrap_socket(c, server_side=True) as s:
+                    s.recv(4096)
+                    s.sendall(answer)
+            except OSError as e:        # a refused handshake is the point of some of these
+                errors.append(repr(e))
+    threading.Thread(target=serve, daemon=True).start()
+    return "https://127.0.0.1:%d" % ls.getsockname()[1], ls.close, errors
+
+
+def handshake_said(url, errors):
+    """One handshake with tls_server's url and no trust asked, as a line
+    for a failed test: this python's TLS library, what the client got and
+    what the server said. tls.peer_certificate reads any failure as None."""
+    import socket
+    import ssl
+    import urllib.parse
+    from spark import tls
+    parts = urllib.parse.urlsplit(url)
+    try:
+        with socket.create_connection((parts.hostname, parts.port), timeout=5) as c, \
+                tls._unverified().wrap_socket(c, server_hostname=parts.hostname) as s:
+            got = "a handshake, %s" % s.version()
+    except (OSError, ValueError) as e:
+        got = repr(e)
+    time.sleep(0.2)                     # the server's side of it lands
+    return "%s; client: %s; server: %s" % (ssl.OPENSSL_VERSION, got, errors)
+
+
+def untrusted_cases(t, url, handler, root):
+    """What a person reads when the server at `url` answers with a
+    certificate this machine does not trust: the certificate is named, and
+    a remedy for the setting that named the server. tls_cases calls it with
+    its live server and its scratch trust dir, a wrong pin saved there."""
+    import socket
+    import types
+    from unittest.mock import patch
+    from spark import tls, wire
+
+    def cfg(**kv):
+        return types.SimpleNamespace(**dict({"base_url": "", "prefer_url": "", "peer_ai_url": "", "client": False}, **kv))
+    base, prefer = cfg(base_url=url), cfg(prefer_url=url)
+    peer = cfg(prefer_url=url, peer_ai_url=url, client=True)
+    head = "untrusted certificate at 127.0.0.1 -- "
+    pinned = " (%s)" % tls.NOT_PINNED
+    client_way = "untrusted certificate -- spark client %s --pin FINGERPRINT" % url
+    # these need the whole handshake: a stalled runner is no failure
+    roomy = patch.object(wire, "CERT_TIMEOUT", 20)
+    roomy.start()
+    try:
+        # a pin outranks SPARK_CA_FILE: the remedy is the file that holds it
+        hint = wire.no_brain_hint(base)
+        t.ok(hint == head + "if it was renewed there, remove %s" % tls.trust_path("127.0.0.1") + pinned,
+             "no brain, SPARK_BASE_URL under another pin: names the pin's file", hint)
+        hint = wire.no_brain_hint(peer)
+        t.ok(hint == client_way + ", or --ca FILE" + pinned, "no brain, the client's machine under another pin: spark client pins again", hint)
+        # a root saved for the host is not the pin when this machine's own pair is
+        tls.save_trust("127.0.0.1", open(root).read())
+        with patch.object(tls, "verify_error", return_value=tls.NOT_PINNED):
+            hint, way = wire.no_brain_hint(base), wire.no_brain_hint(peer)
+        t.ok(hint == head[:-4] + pinned and way == client_way + pinned,
+             "no brain, this machine's own pair the pin: no file is named to remove, and --ca is no way out", str((hint, way)))
+        tls.forget_trust("127.0.0.1")
+        handler.refresh()
+        for what, c, want in (("SPARK_BASE_URL", base, head + "set SPARK_CA_FILE in spark.env to its root ("),
+                              ("SPARK_PREFER_URL", prefer, head + "set SPARK_CA_FILE in spark.env to its root ("),
+                              ("SITE_PEER_AI_URL", peer, client_way + ", or --ca FILE (")):
+            hint = wire.no_brain_hint(c)
+            t.ok(hint.startswith(want) and "is it up" not in hint, "no brain, %s with an untrusted certificate" % what, hint)
+    finally:
+        roomy.stop()
+    mismatch = "Hostname mismatch, certificate is not valid for 'expired.lan'"
+    for why, want in (("certificate has expired", "renew it there"), ("certificate is not yet valid", "renew it there"), (mismatch, "use a name it carries")):
+        with patch.object(tls, "verify_error", return_value=why):
+            hint, way = wire.no_brain_hint(base), wire.no_brain_hint(peer)
+        t.ok(hint.startswith(head + want) and why in hint, "no brain: SPARK_CA_FILE is not the remedy for: %s" % why, hint)
+        t.ok(way == client_way + " (%s)" % why, "no brain, a client: --pin alone for: %s" % why, way)
+    # what `spark line` keeps of a hint at 80 columns is what to do
+    from spark import cli
+    self_signed = "self-signed certificate in certificate chain"
+    with patch.object(tls, "verify_error", return_value=self_signed):
+        for host in ("studio.lan-1.io", "a-much-longer-name.of-a-machine.example.com"):
+            u = "https://%s:8081" % host
+            shown = cli._one_line(wire.no_brain_hint(cfg(prefer_url=u, peer_ai_url=u, client=True)))
+            want = "spark client %s --pin" % (u if len(host) == 15 else "URL")
+            t.ok(want in shown and len(shown) <= 80, "80 columns, a client of a host of %d characters: %s" % (len(host), want), shown)
+            for name in ("base_url", "prefer_url"):
+                shown = cli._one_line(wire.no_brain_hint(cfg(**{name: u})))
+                t.ok("SPARK_CA_FILE in spark.env" in shown and host[:8] in shown and len(shown) <= 80,
+                     "80 columns, %s of a host of %d characters: SPARK_CA_FILE in spark.env" % (name, len(host)), shown)
+        hint = wire.no_brain_hint(cfg(prefer_url="https://Studio.lan:8081", peer_ai_url="https://studio.LAN:8081", client=True))
+        t.ok("spark client https://studio.LAN:8081 --pin" in hint, "no brain: the letter case of a host makes no other machine", hint)
+    # the page's server says the plain line, and asks nothing
+    from spark import forgeserve
+    up = forgeserve.Upstream(cfg(base_url=url), "http://127.0.0.1:9")
+    with patch.object(tls, "verify_error", return_value=self_signed) as asked, patch.object(up, "probe", return_value=("", "", "down")):
+        try:
+            up.brain()
+            hint = ""
+        except wire.BrainError as e:
+            hint = e.hint
+    t.ok(hint == "no answer from SPARK_BASE_URL %s" % url and not asked.called, "the page's server: the plain line, no look at a certificate", hint)
+    # the whole way, as a person meets it
+    home = tempfile.mkdtemp(prefix="spark-untrusted-")
+    env = {"HOME": home, "PATH": os.environ["PATH"], "SPARK_NO_REFRESH": "1", "SPARK_PORT": "9", "SPARK_API_KEY": "t", "LANG": "C.UTF-8"}
+    try:
+        for extra, want in (({"SPARK_BASE_URL": url}, head + "set SPARK_CA_FILE in spark.env"),
+                            ({"SPARK_PREFER_URL": url}, head + "set SPARK_CA_FILE in spark.env"),
+                            ({"SITE_PEER_AI_URL": url, "SITE_AI_MODEL": "none"}, "untrusted certificate -- spark client %s --pin" % url)):
+            p = subprocess.run([sys.executable, SPARK, "line"], input="list files", env=dict(env, **extra), cwd=home,
+                               capture_output=True, text=True, timeout=30)
+            t.ok(p.returncode == 1 and want in p.stdout and max(map(len, p.stdout.splitlines())) <= 80,
+                 "spark line, %s: the certificate and what to do, in 80 columns" % list(extra)[0], p.stdout + p.stderr)
+        p = subprocess.run([sys.executable, SPARK, "line"], input="list files", cwd=home, capture_output=True, text=True, timeout=30,
+                           env=dict(env, SPARK_BASE_URL=url, SPARK_CA_FILE=root))
+        t.ok("certificate" not in p.stdout, "and the remedy it names works: SPARK_CA_FILE opens the server", p.stdout + p.stderr)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    # a server that is trusted, down, slow or plain is never called untrusted
+    tls.save_trust("127.0.0.1", open(root).read())
+    handler.refresh()
+    with patch.object(tls, "verify_error") as asked, patch.object(wire, "_write_cache"), patch.object(wire, "note_peer"):
+        t.ok(wire.resolve_brain(base, fresh=True).url == url and not asked.called, "a server that answers is never asked about its certificate")
+    tls.forget_trust("127.0.0.1")
+    handler.refresh()
+    with patch.object(tls, "verify_error", side_effect=lambda *a, **k: time.sleep(8)):
+        t0 = time.time()
+        hint = wire.no_brain_hint(base)
+        t.ok(hint.startswith("no answer from SPARK_BASE_URL") and time.time() - t0 < wire.CERT_TIMEOUT + 1.5,
+             "no brain: the look at the certificate is bounded", "%.1f s: %s" % (time.time() - t0, hint))
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(5)
+
+    def plain():
+        while True:
+            try:
+                c, _ = ls.accept()
+                c.recv(1024)
+                c.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+                c.close()
+            except OSError:
+                return
+    threading.Thread(target=plain, daemon=True).start()
+    try:
+        hint = wire.no_brain_hint(cfg(base_url="https://127.0.0.1:%d" % ls.getsockname()[1]))
+        t.ok(hint.startswith("no answer from SPARK_BASE_URL"), "no brain: a server with no TLS is not called untrusted", hint)
+    finally:
+        ls.close()
+
+
+def typed_trust_cases(t, d):
+    """Two callers of the trust, each on a live server with a pair of d:
+    model add's size request reads SPARK_CA_FILE, and --pin of a page
+    whose own certificate is a CA keeps that one certificate, never a root
+    to verify with. Inside tls_cases' scratch trust dir."""
+    import contextlib
+    import io
+    from unittest.mock import patch
+    from spark import model, site, tls
+    leaf, key, root, page, page_key = (os.path.join(d, f) for f in ("leaf.crt", "leaf.key", "root.crt", "page.crt", "page.key"))
+    moved = b"HTTP/1.0 302 Found\r\nLocation: https://127.0.0.1:9/x\r\nx-linked-size: 42\r\nContent-Length: 0\r\n\r\n"
+    url, close, errors = tls_server(leaf, key, moved)
+    try:
+        _, why = model._head(url, follow=False)
+        t.ok("CERTIFICATE_VERIFY_FAILED" in (why or ""), "model add's size request: an untrusted server is refused", why)
+        with patch.dict(os.environ, SPARK_CA_FILE=root):
+            headers, why = model._head(url, follow=False)
+        t.ok(why is None and headers.get("x-linked-size") == "42", "model add's size request: SPARK_CA_FILE opens it, the redirect's own headers read",
+             "" if why is None else "%s; %s" % (why, handshake_said(url, errors)))
+    finally:
+        close()
+    t.ok(tls.read_cert(page)["ca"], "the fixture's page certificate carries the CA bit")
+    url, close, errors = tls_server(page, page_key, b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            rc = site._trust(url, None, tls.normal_pin(tls.read_cert(page)["sha256"]))
+        kept = [os.path.basename(p) for p in tls.trust_files()]
+        t.ok(rc == 0 and kept == ["127.0.0.1.pin"],
+             "client --pin: a page's own CA:TRUE certificate is kept as a pin, not as a root", "" if rc == 0 and kept == ["127.0.0.1.pin"] else str((rc, said.getvalue(), kept, handshake_said(url, errors))))
+    finally:
+        tls.forget_trust("127.0.0.1")
+        tls.HANDLER.refresh()
+        close()
 
 
 PARTS = ("line", "read", "machine", "tree")   # the body's four parts: see main()
@@ -13464,8 +13976,10 @@ def main():
              "spark model add --sha256: the user file gets a 5-field row, name tiny-model", outb + errb + user_env)
         t.ok('MODEL_TINY_MODEL_LICENSE="MIT https://x"' in user_env,
              "spark model add: the license lands too", user_env)
-        t.ok("SITE_AI_MODEL=tiny-model\n" in open(home + "/.config/spark/site.env").read(),
-             "spark model add delegates to cmd_model([name]): site.env picks it", outb)
+        t.ok("SITE_AI_MODEL=tiny-model" not in open(home + "/.config/spark/site.env").read()
+             and "spark model tiny-model" in outb,
+             "spark model add only adds the row (#169): site.env keeps its choice, the line names spark model NAME",
+             outb)
         rc, outc, errc = spark("model", "add", add_url, "--sha256", content_sha, "--license", "MIT https://x",
                                 extra={"SPARK_NO_APPLY": "1"})
         t.ok(rc != 0 and "~/.config/spark/models.env" in outc + errc,
@@ -14229,10 +14743,10 @@ def main():
                     data += chunk
                 elif q.poll() is not None:
                     break
-                if not sent and b"yes/NO: " in data:
+                if not sent and b"* go on? [no]: " in data:
                     os.write(m, answer)
                     sent = True
-                if not keyed and b"add the keys? [Y/n]: " in data:
+                if not keyed and b"add the keys? [yes]: " in data:
                     os.write(m, b"\n")              # the keys question, where this shell gets one
                     keyed = True
             try:
@@ -14247,17 +14761,17 @@ def main():
         if os.path.exists(_noticed):
             os.remove(_noticed)
         rc, out = _setup_tty(b"\n")
-        t.ok(rc == 0 and _nlines + "go on? yes/NO: " in out and out.rstrip().endswith("* nothing changed")
+        t.ok(rc == 0 and _nlines + "* go on? [no]: " in out and out.rstrip().endswith("* nothing changed")
              and "machine's name" not in out and "GB for models" not in out,
              "setup at a terminal: the notice, one question, and Enter is no -- nothing changed, exit 0", out)
         t.ok(not os.path.exists(_site) and not os.path.exists(_noticed),
              "setup declined: no site.env written, the notice not marked shown")
         rc, out = _setup_tty(b"yes\n")
-        t.ok(rc == 0 and out.count("go on? yes/NO: ") == 1 and out.count(_nsu.NOTICE[0]) == 1
+        t.ok(rc == 0 and out.count("* go on? [no]: ") == 1 and out.count(_nsu.NOTICE[0]) == 1
              and "open a new shell" in out and os.path.exists(_site) and os.path.exists(_noticed),
              "setup at a terminal: a yes goes on, writes site.env and marks the notice shown", out)
         rc, out = _setup_tty(b"n\n")
-        t.ok(rc == 0 and "yes/NO" not in out and _nsu.NOTICE[0] not in out and "open a new shell" in out,
+        t.ok(rc == 0 and "go on? [no]:" not in out and _nsu.NOTICE[0] not in out and "open a new shell" in out,
              "setup again: the notice is not printed and nothing is asked", out)
         # get showed the two lines a moment ago (SPARK_NOTICE_SHOWN=1,
         # set on the setup it starts): the question alone; a no names how
@@ -14266,26 +14780,28 @@ def main():
         os.remove(_noticed)
         os.remove(_site)
         rc, out = _setup_tty(b"\n", SPARK_NOTICE_SHOWN="1")
-        t.ok(rc == 0 and out.count("go on? yes/NO: ") == 1 and not any(l in out for l in _nsu.NOTICE)
+        t.ok(rc == 0 and out.count("* go on? [no]: ") == 1 and not any(l in out for l in _nsu.NOTICE)
              and out.rstrip().splitlines()[-1] == "* nothing set up -- %s/bin/spark setup when you are ready" % REPO
              and "nothing changed" not in out and not os.path.exists(_site) and not os.path.exists(_noticed),
              "setup after get, at a terminal: the question alone, and a no says how to come back -- nothing written", out)
         rc, out = _setup_tty(b"yes\n", SPARK_NOTICE_SHOWN="1")
-        t.ok(rc == 0 and out.count("go on? yes/NO: ") == 1 and not any(l in out for l in _nsu.NOTICE)
+        t.ok(rc == 0 and out.count("* go on? [no]: ") == 1 and not any(l in out for l in _nsu.NOTICE)
              and "open a new shell" in out and os.path.exists(_site) and os.path.exists(_noticed),
              "setup after get, at a terminal: a yes goes on and marks the notice shown, the lines not printed again", out)
         os.remove(_noticed)
         os.remove(_site)
         rc, out, err = spark("setup", "--yes", "--no-serve", "--model", "none", extra=dict(off, SPARK_NOTICE_SHOWN="1"))
-        t.ok(rc == 0 and not any(l in out for l in _nsu.NOTICE) and "yes/NO" not in out and "GB for models" in out
+        t.ok(rc == 0 and not any(l in out for l in _nsu.NOTICE) and "go on? [no]:" not in out and "GB for models" in out
              and os.path.exists(_noticed),
              "setup after get, no terminal: nothing printed for the notice, no question, marked shown", out + err)
         os.remove(_noticed)
         os.remove(_site)
         rc, out, err = spark("setup", "--yes", "--no-serve", "--model", "none", extra=off)
-        t.ok(out.count(_nlines) == 1 and "yes/NO" not in out and out.index(_nlines) < out.index("GB for models")
+        t.ok(out.count(_nlines) == 1 and "go on? [no]:" not in out and out.index(_nlines) < out.index("GB for models")
              and os.path.exists(_noticed),
              "setup with no terminal: the notice once, no question, marked shown", out)
+        t.ok(re.findall(r"step (\d) of 4", out) == list("1234"),
+             "setup: all four steps in order even without a model")
         site_env = open(home + "/.config/spark/site.env").read()
         t.ok(rc == 0 and err == "", "spark setup --yes --no-serve --model none exits 0", out + err)
         t.ok(re.search(r"^SITE_NAME=\S", site_env, re.M) and re.search(r"^SITE_USER=\S", site_env, re.M)
@@ -14643,10 +15159,10 @@ def main():
                     if gone_ and not chunk:
                         break
                     got += chunk
-                    if not went and b"go on? yes/NO: " in got:
+                    if not went and b"* go on? [no]: " in got:
                         os.write(m, b"yes\n")       # the notice comes first
                         went = True
-                    if not sent and b"add the keys? [Y/n]: " in got:
+                    if not sent and b"add the keys? [yes]: " in got:
                         os.write(m, answer.encode())
                         sent, sent_at = True, time.time()
                     if stop_at and not cut and stop_at in got:
@@ -14705,13 +15221,13 @@ def main():
         # a no, then setup interrupted at the model question: nothing is
         # written, so the next run asks the model (and the keys) again
         sh4 = os.path.join(home, "setup-cut")
-        rc, out = setup_tty("n\n", sh4, model=(), stop_at=b"model [")
+        rc, out = setup_tty("n\n", sh4, model=(), stop_at=b"model? [")
         t.ok(rc == 130 and "no key added" in out and not os.path.exists(sh4 + "/.config/spark/site.env")
              and not os.path.exists(sh4 + "/.config/spark/keys.env"),
              "setup, a no to the keys then Ctrl-C at the model question: no site.env and no keys.env is left",
              "%r %s" % (rc, out[-300:]))
-        rc, out = setup_tty("n\n", sh4, model=(), stop_at=b"model [")
-        t.ok(rc == 130 and "add the keys? [Y/n]: " in out and "model [" in out,
+        rc, out = setup_tty("n\n", sh4, model=(), stop_at=b"model? [")
+        t.ok(rc == 130 and "add the keys? [yes]: " in out and "model? [" in out,
              "setup again after that: the keys and the model are asked again", "%r %s" % (rc, out[-300:]))
         rc, out = setup_tty("n\n", sh1)
         t.ok(rc == 0 and "add the keys?" not in out and "these keys" not in out
@@ -14720,7 +15236,7 @@ def main():
         sh2 = os.path.join(home, "setup-yes")
         rc, out = setup_tty("\n", sh2)
         rc2, out2 = setup_tty("\n", sh2)
-        t.ok(rc == 0 and "add the keys? [Y/n]: " in out and "no key added" not in out
+        t.ok(rc == 0 and "add the keys? [yes]: " in out and "no key added" not in out
              and kread(sh2 + "/.config/spark/keys.env") == "KEYS=on\n"
              and rc2 == 0 and "add the keys?" not in out2,
              "setup at a terminal: Enter is yes, the keys on; again, not asked", out + out2)
@@ -15764,6 +16280,7 @@ site.cmd_headless([])
         continuing_tag_cases(t)
         model_name_cases(t)
         model_selection_cases(t)
+        model_choice_kept_cases(t)
         server_pids_cases(t)
         ps_width_cases(t)
         client_units_cases(t)
@@ -15771,6 +16288,7 @@ site.cmd_headless([])
         engine_env_cases(t)
         living_core_cases(t)
         chat_awake_cases(t)
+        first_run_cases(t)
         living_awaken_cases(t)
         living_widget_cases(t)
         living_waits_cases(t)
