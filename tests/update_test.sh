@@ -7,7 +7,8 @@
 # unsigned tag, a tag signed by an unknown key, an old signed release
 # under a new name and a signed tag behind HEAD each skipped in one line
 # naming why (never a freeze: the newest tag that passes is taken), an
-# untagged HEAD past every release refused with HEAD unmoved, the signed
+# untagged HEAD past every release refused with HEAD unmoved, a new
+# release key trusted only once an old key's release brings it, the signed
 # row flipping with the tag, --dry-run changing nothing in every case,
 # and a run that moved nothing restarting the units only when the page
 # runs another version.
@@ -296,5 +297,29 @@ rc=0; out=$("$RELSPARK" update 2>&1) || rc=$?
 [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q 'update -- no signed release ahead of this checkout' \
     && ok "past every tag: refused, nothing moved back" || bad "past every tag: rc $rc: $out"
 [ "$(git -C "$T/rel" rev-parse HEAD)" = "$c7" ] && ok "past every tag: HEAD unmoved" || bad "past every tag: HEAD moved"
+
+# 13. a key joins: v1.6, signed by the old key, adds the new key's line,
+#     and v1.7 is signed by the new key. A clone on v1.5 holds the old
+#     file: v1.7 is refused there and v1.6 taken, then v1.7 passes
+ssh-keygen -q -t ed25519 -N '' -f "$T/joined"
+{ cat "$T/allowed-signers"; printf 'spark-release namespaces="git" %s\n' "$(cut -d' ' -f1,2 "$T/joined.pub")"; } > "$T/two-signers"
+blob=$(git -C "$T/origin.git" hash-object -w "$T/two-signers")
+jtree=$(GIT_INDEX_FILE="$T/joined-index" sh -c 'git -C "$1" read-tree "$2" && git -C "$1" update-index --add --cacheinfo "100644,$3,allowed-signers" && git -C "$1" write-tree' sh "$T/origin.git" "$rtree" "$blob")
+j6=$(git -C "$T/origin.git" commit-tree "$jtree" -p "$c6" -m "update_test: v1.6, a key joins")
+j7=$(git -C "$T/origin.git" commit-tree "$jtree" -p "$j6" -m "update_test: v1.7")
+git -C "$T/rel" checkout -q --detach "$c6"
+sign v1.7 "$j7" "$T/joined"
+rc=0; out=$("$RELSPARK" update 2>&1) || rc=$?
+printf '%s\n' "$out" | grep -qF 'v1.7 (not signed by a known key)' && [ "$(at)" = v1.5 ] \
+    && ok "a key joins: its release alone is refused by the old file, HEAD unmoved" || bad "new key, old file: rc $rc, at $(at): $out"
+sign v1.6 "$j6"
+out=$("$RELSPARK" update 2>&1) && ok "a key joins: the old key's release exits 0" || bad "v1.6: rc $? $out"
+printf '%s\n' "$out" | grep -qF 'v1.7 (not signed by a known key)' \
+    && printf '%s\n' "$out" | grep -qF 'update -- v1.6 (signed by spark-release; was v1.5)' \
+    && [ "$(at)" = v1.6 ] && ok "a key joins: moved to v1.6, v1.7 named as skipped" || bad "v1.6: at $(at): $out"
+cmp -s "$T/rel/allowed-signers" "$T/two-signers" && ok "a key joins: the clone now holds both lines" || bad "v1.6: allowed-signers is not the new file"
+out=$("$RELSPARK" update 2>&1) && ok "a key joins: the new key's release exits 0" || bad "v1.7: rc $? $out"
+printf '%s\n' "$out" | grep -qF 'update -- v1.7 (signed by spark-release; was v1.6)' \
+    && [ "$(at)" = v1.7 ] && ok "a key joins: moved to v1.7, signed by the new key" || bad "v1.7: at $(at): $out"
 
 [ "$fail" -eq 0 ] && echo "update_test: all ok" || { echo "update_test: FAILED"; exit 1; }

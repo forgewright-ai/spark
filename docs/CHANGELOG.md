@@ -20,6 +20,8 @@
   tool's title. It says when a tool itself cannot be used.
 - A voice download that fails or is damaged names the command that
   tries again.
+- A third release key signs releases. It is on the machine that will
+  replace the first.
 
 ## v1.121
 
