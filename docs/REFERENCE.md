@@ -595,7 +595,8 @@ tests/          smoke.py (the spine end to end against a stub engine; its
                 job's gate-times ledger kept as an artifact, then a real
                 bootstrap in the rest job; sandbox runs `tests/gate.sh full
                 sandbox` and the `sandbox` row in debian:12 and ubuntu:24.04
-                containers, bwrap 0.8 and 0.9, the copy mode for real;
+                containers, the overlay (bwrap 0.12) and the copy mode
+                (0.9) for real, each row naming the mode it expects;
                 debian, arch, void, fedora
                 and opensuse containers run the one-liner as a new user
                 (void under a runsvdir started for the job: the supervised
@@ -1377,14 +1378,14 @@ and may change freely.
    git config files read-only one by one, the project an overlay whose
    upper dir keeps every write, `--clearenv` and `sandbox.STEP_ENV`. A
    bwrap older than `sandbox.BWRAP_MIN` (0.11, where `--overlay`
-   arrived) has no overlay: Debian 12 ships 0.8 and Ubuntu 24.04 0.9.
-   There the run is the copy mode (`sandbox.linux_mode`, the run's `os`
-   `copy`). The project is copied into the run with its manifest, as
-   macOS's clone is, and bound over itself with `--bind`, so a step's
-   paths are the project's. The review and the apply read the copy
-   against the project as they read the clone. The probe proves the
-   mode it will use, and a refusal under Ubuntu's AppArmor userns
-   switch names the switch and the way round it
+   arrived) has no overlay. Ubuntu 24.04 ships 0.9, and Debian 12 has
+   0.8 until its updates bring 0.12. With no overlay the run is the copy
+   mode (`sandbox.linux_mode`, the run's `os` `copy`). The project is
+   copied into the run with its manifest, as macOS's clone is, and bound
+   over itself with `--bind`, so a step's paths are the project's. The
+   review and the apply read the copy against the project as they read
+   the clone. The probe proves the mode it will use, and a refusal under
+   Ubuntu's AppArmor userns switch names the switch and the way round it
    (`sandbox.APPARMOR_REMEDY`). A Linux step runs under a seccomp filter
    too. `sandbox.SECCOMP` is the deny list, a named line each with its
    reason, 37 syscalls. They are ptrace, bpf, the keyring, perf,
