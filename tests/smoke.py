@@ -8860,7 +8860,10 @@ def mint_pair(exe, d, leaves, constrain):
     """A scratch root constrained to the DNS names in `constrain`, and a
     leaf per entry of `leaves` ({name: (dns names, addresses)}), under d
     with the openssl binary exe: root.crt, root.key, NAME.crt, NAME.key,
-    the keys 0600. What tls_cases, forge_smoke and policy_test serve; a
+    the keys 0600. Beside them page.crt and page.key, one self-signed
+    certificate with the CA bit that a server may present, as `openssl req
+    -x509` makes them: the root may not, its key usage signs certificates
+    alone and LibreSSL refuses it in a handshake. What tls_cases, forge_smoke and policy_test serve; a
     fixture key never lands in the tree."""
     os.makedirs(d, exist_ok=True)
 
@@ -8871,6 +8874,10 @@ def mint_pair(exe, d, leaves, constrain):
          "-keyout", "root.key", "-out", "root.crt", "-subj", "/CN=fixture root",
          "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
          "-addext", "nameConstraints=critical," + ",".join("permitted;DNS:" + n for n in constrain)])
+    run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "398",
+         "-keyout", "page.key", "-out", "page.crt", "-subj", "/CN=fixture page",
+         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,digitalSignature,keyCertSign",
+         "-addext", "subjectAltName=IP:127.0.0.1"])
     for name, (dns, ips) in leaves.items():
         san = ",".join(["DNS:" + n for n in dns] + ["IP:" + i for i in ips])
         run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", name + ".key",
@@ -9126,14 +9133,16 @@ def tls_cases(t):
 
 
 def tls_server(cert, key, answer):
-    """(url, close) of a loopback TLS server that sends `answer` to every
-    request: for a certificate that never changes."""
+    """(url, close, errors) of a loopback TLS server that sends `answer`
+    to every request: for a certificate that never changes. `errors` holds
+    what went wrong on its side."""
     import socket
     from spark import tls
     ctx = tls.server_context(cert, key)
     ls = socket.socket()
     ls.bind(("127.0.0.1", 0))
     ls.listen(5)
+    errors = []
 
     def serve():
         while True:
@@ -9146,10 +9155,29 @@ def tls_server(cert, key, answer):
                 with ctx.wrap_socket(c, server_side=True) as s:
                     s.recv(4096)
                     s.sendall(answer)
-            except OSError:             # a refused handshake is the point of some of these
-                pass
+            except OSError as e:        # a refused handshake is the point of some of these
+                errors.append(repr(e))
     threading.Thread(target=serve, daemon=True).start()
-    return "https://127.0.0.1:%d" % ls.getsockname()[1], ls.close
+    return "https://127.0.0.1:%d" % ls.getsockname()[1], ls.close, errors
+
+
+def handshake_said(url, errors):
+    """One handshake with tls_server's url and no trust asked, as a line
+    for a failed test: this python's TLS library, what the client got and
+    what the server said. tls.peer_certificate reads any failure as None."""
+    import socket
+    import ssl
+    import urllib.parse
+    from spark import tls
+    parts = urllib.parse.urlsplit(url)
+    try:
+        with socket.create_connection((parts.hostname, parts.port), timeout=5) as c, \
+                tls._unverified().wrap_socket(c, server_hostname=parts.hostname) as s:
+            got = "a handshake, %s" % s.version()
+    except (OSError, ValueError) as e:
+        got = repr(e)
+    time.sleep(0.2)                     # the server's side of it lands
+    return "%s; client: %s; server: %s" % (ssl.OPENSSL_VERSION, got, errors)
 
 
 def untrusted_cases(t, url, handler, root):
@@ -9283,24 +9311,27 @@ def typed_trust_cases(t, d):
     import io
     from unittest.mock import patch
     from spark import model, site, tls
-    leaf, key, root, root_key = (os.path.join(d, f) for f in ("leaf.crt", "leaf.key", "root.crt", "root.key"))
+    leaf, key, root, page, page_key = (os.path.join(d, f) for f in ("leaf.crt", "leaf.key", "root.crt", "page.crt", "page.key"))
     moved = b"HTTP/1.0 302 Found\r\nLocation: https://127.0.0.1:9/x\r\nx-linked-size: 42\r\nContent-Length: 0\r\n\r\n"
-    url, close = tls_server(leaf, key, moved)
+    url, close, errors = tls_server(leaf, key, moved)
     try:
         _, why = model._head(url, follow=False)
         t.ok("CERTIFICATE_VERIFY_FAILED" in (why or ""), "model add's size request: an untrusted server is refused", why)
         with patch.dict(os.environ, SPARK_CA_FILE=root):
             headers, why = model._head(url, follow=False)
-        t.ok(why is None and headers.get("x-linked-size") == "42", "model add's size request: SPARK_CA_FILE opens it, the redirect's own headers read", why)
+        t.ok(why is None and headers.get("x-linked-size") == "42", "model add's size request: SPARK_CA_FILE opens it, the redirect's own headers read",
+             "" if why is None else "%s; %s" % (why, handshake_said(url, errors)))
     finally:
         close()
-    url, close = tls_server(root, root_key, b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+    t.ok(tls.read_cert(page)["ca"], "the fixture's page certificate carries the CA bit")
+    url, close, errors = tls_server(page, page_key, b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
     said = io.StringIO()
     try:
         with contextlib.redirect_stdout(said):
-            rc = site._trust(url, None, tls.normal_pin(tls.read_cert(root)["sha256"]))
-        t.ok(rc == 0 and [os.path.basename(p) for p in tls.trust_files()] == ["127.0.0.1.pin"],
-             "client --pin: a page's own CA:TRUE certificate is kept as a pin, not as a root", str((rc, said.getvalue(), tls.trust_files())))
+            rc = site._trust(url, None, tls.normal_pin(tls.read_cert(page)["sha256"]))
+        kept = [os.path.basename(p) for p in tls.trust_files()]
+        t.ok(rc == 0 and kept == ["127.0.0.1.pin"],
+             "client --pin: a page's own CA:TRUE certificate is kept as a pin, not as a root", "" if rc == 0 and kept == ["127.0.0.1.pin"] else str((rc, said.getvalue(), kept, handshake_said(url, errors))))
     finally:
         tls.forget_trust("127.0.0.1")
         tls.HANDLER.refresh()
