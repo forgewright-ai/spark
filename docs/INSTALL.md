@@ -693,9 +693,10 @@ peer, not a forwarded header, is what the page sees.
 Another spark that does not trust the issuer pins the certificate:
 `spark client https://HOST:8081 --pin FINGERPRINT`, with the
 fingerprint `spark serve --login` prints there. `--ca FILE` trusts the
-issuer instead. On macOS, Python reads no root from the keychain, so an
-office root needs `--ca FILE` even when Safari trusts it. On Fedora and
-openSUSE, open 8082 too in own mode: the root is served there.
+issuer instead, for that one host. On macOS, Python reads no root from
+the keychain, so an office root needs `--ca FILE` even when Safari
+trusts it. On Fedora and openSUSE, open 8082 too in own mode: the root
+is served there.
 
 Another OS user on this Linux machine: run `spark serve share on` and
 `sudo gpasswd -a NAME spark`. That user logs in again and runs the
@@ -752,14 +753,15 @@ Linux:
 - On a Vulkan build you join the `render` group. Log out of every
   session and in again.
 - `spark do --sandbox` needs bubblewrap. With 0.11 or newer, as in
-  Debian 13 and Arch, the project is an overlay. With 0.8 to 0.10, as
-  in Debian 12 and Ubuntu 24.04, it is copied into the run and bound
-  over itself. On Ubuntu, AppArmor may keep a plain user from a new
-  namespace, and `spark check sandbox` names the switch. A step has no
-  network, and the homes and `/tmp` are hidden. The rest of the system
-  stays readable. A seccomp filter refuses the syscalls no build needs,
-  ptrace, mount and a new namespace among them. So a step that
-  sandboxes itself, such as a browser's own sandbox, fails inside.
+  Debian 13, Arch and an updated Debian 12, the project is an overlay.
+  With 0.8 to 0.10, as in Ubuntu 24.04 and an older Debian 12, it is
+  copied into the run and bound over itself. On Ubuntu, AppArmor may
+  keep a plain user from a new namespace, and `spark check sandbox`
+  names the switch. A step has no network, and the homes and `/tmp` are
+  hidden. The rest of the system stays readable. A seccomp filter
+  refuses the syscalls no build needs, ptrace, mount and a new
+  namespace among them. So a step that sandboxes itself, such as a
+  browser's own sandbox, fails inside.
 - Services: `systemctl --user status spark-serve spark-forge
   spark-check.timer` and `journalctl --user -u spark-serve -n 50`.
 - `spark serve boot on` runs the services without a login, turns off

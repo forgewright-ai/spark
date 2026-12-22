@@ -502,7 +502,7 @@ def _trust(url, ca_file, pin):
         return 0
     pc = tls.peer_certificate(url)
     if pc and tls.same_pin(pc[0], pin):
-        tls.save_trust(host, ssl.DER_cert_to_PEM_cert(pc[0]))
+        tls.save_trust(host, ssl.DER_cert_to_PEM_cert(pc[0]), pin=True)
         tls.HANDLER.refresh()
         say("* trust    the page's certificate is pinned for %s" % host)
         return 0

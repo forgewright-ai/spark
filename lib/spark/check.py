@@ -1254,8 +1254,11 @@ def row_battery(ctx):
     except ValueError:
         return na(b)
     if b.endswith(glyph("down")) and pct < 20:
-        return warn("%s and discharging" % b, "plug it in")
-    return ok(b.replace(glyph("down"), "% discharging").replace("%%", "%") if glyph("down") in b else b + " on power")
+        r = warn("%d%% and discharging" % pct, "plug it in")
+        # a prompt may say this hours later, so it names no level
+        r.alert = alert_text("battery", "battery: low and discharging -- plug it in")
+        return r
+    return ok("%d%% %s" % (pct, "discharging" if b.endswith(glyph("down")) else "on power"))
 
 
 @row("CAPABILITY", fixture=False, reason="reads the live filesystem")
