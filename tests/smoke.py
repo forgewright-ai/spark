@@ -8188,6 +8188,26 @@ def check_history_cases(t):
              and _c.alert_text("git", "x1" * 200) == "git needs you -- spark check git"
              and _c.heal_text("git", 7300) == "git: ok again, after 2 h" and _c.heal_text("git", 3 * day) == "git: ok again, after 3 days",
              "check alert text: alert_text never returns an empty or an over-long text; a heal counts s, min, h, days")
+        # the prompt may say a line hours after its run: the battery's names no level, which would be an old one
+        from spark import bar as _bar
+        real_battery, down = _bar._battery, _c.glyph("down")
+        try:
+            _bar._battery = lambda: "18%" + down
+            low = _c.row_battery(None)
+            _bar._battery = lambda: "64%" + down
+            fine = _c.row_battery(None)
+        finally:
+            _bar._battery = real_battery
+        t.ok(low.status == "warn" and low.value == "18% and discharging" and fine.status == "ok" and fine.value == "64% discharging",
+             "check battery: the row says the level with no arrow in it", str((low.value, fine.value)))
+        fresh()
+        clock.now = t0
+        low.name, low.category = "battery", "CAPABILITY"
+        go([R("battery", "ok")])
+        clock.now = t0 + 1
+        go([low])
+        t.ok(said("battery") == ["%d %d ! alarmed battery battery: low and discharging -- plug it in" % (t0 + 1, t0 + 1)],
+             "check battery: the prompt's line holds no level", str(said("battery")))
         # the texts land in the file as cleaned, and a line someone else wrote badly is dropped on the next read
         fresh()
         clock.now = t0
@@ -8880,7 +8900,7 @@ def tls_cases(t):
     import ssl
     import types
     import urllib.request
-    from spark import tls
+    from spark import tls, wire      # wire installs its opener as it is imported: before the one made here
     exe = shutil.which("openssl")
     if not exe:
         t.skip("tls: the readers, the pair and the trust", "no openssl binary here")
@@ -8984,8 +9004,9 @@ def tls_cases(t):
     handler = tls.TrustHandler()
     urllib.request.install_opener(urllib.request.build_opener(handler))
     try:
-        cas, pins = tls.trust_state(cfg)
-        t.ok(cas == [] and pins == {}, "trust_state: nothing saved, nothing served here: empty", (cas, pins))
+        cas, roots, pins = tls.trust_state(cfg)
+        t.ok(cas == [] and roots == {} and pins == {}, "trust_state: nothing saved, nothing served here: empty", str((cas, roots, pins)))
+        typed_trust_cases(t, d)
         err = tls.verify_error(url)
         t.ok(bool(err) and "certificate" in err.lower(), "no trust: verify_error names the refusal", err)
         pc = tls.peer_certificate(url)
@@ -8994,23 +9015,43 @@ def tls_cases(t):
         handler.refresh()
         t.ok(os.stat(tls.TRUST_DIR).st_mode & 0o777 == 0o700 and os.stat(path).st_mode & 0o777 == 0o600, "save_trust: the dir 0700, the file 0600")
         t.ok(tls.verify_error(url) == "", "a saved root verifies the server by address", tls.verify_error(url))
+        cas, roots, pins = tls.trust_state(cfg)
+        t.ok(cas == [] and roots == {"127.0.0.1": path} and pins == {}, "trust_state: a saved root is its own host's", str((cas, roots, pins)))
+        # the same root saved for another host opens nothing here
+        tls.forget_trust("127.0.0.1")
+        tls.save_trust("lab.local", open(root).read())
+        handler.refresh()
+        err = tls.verify_error(url)
+        t.ok(bool(err) and "certificate" in err.lower(), "a root saved for one host is no anchor for another", err)
+        tls.forget_trust("lab.local")
+        # a pin holds one certificate, whatever its CA bit: a root saved
+        # as a pin does not let in what that root signed
+        path = tls.save_trust("127.0.0.1", open(root).read(), pin=True)
+        handler.refresh()
+        cas, roots, pins = tls.trust_state(cfg)
+        t.ok(cas == [] and roots == {} and pins == {"127.0.0.1": hashlib.sha256(tls.read_pem(root)).hexdigest()},
+             "trust_state: a pin with the CA bit is a pin", str((cas, roots, pins)))
+        err = tls.verify_error(url)
+        t.ok(bool(err) and "not the one pinned" in err, "a pinned root lets in no certificate it signed", err)
+        other = tls.save_trust("127.0.0.1", open(root).read())
+        t.ok(not os.path.exists(path) and tls.trust_files() == [other], "save_trust: one file a host, the last one saved", str(tls.trust_files()))
         tls.forget_trust("127.0.0.1")
         tls.save_trust("127.0.0.1", open(leaf).read())
         handler.refresh()
-        cas, pins = tls.trust_state(cfg)
-        t.ok(cas == [] and list(pins) == ["127.0.0.1"], "trust_state: a saved leaf is a pin, not a CA", (cas, pins))
+        cas, roots, pins = tls.trust_state(cfg)
+        t.ok(cas == [] and roots == {} and list(pins) == ["127.0.0.1"], "trust_state: a saved leaf is a pin, not a CA", str((cas, roots, pins)))
         t.ok(tls.verify_error(url) == "", "a saved leaf pins the server", tls.verify_error(url))
         tls.save_trust("127.0.0.1", open(os.path.join(d, "evil.crt")).read())
         handler.refresh()
         err = tls.verify_error(url)
-        t.ok(bool(err) and "not the one pinned" in err, "a pin that does not match refuses the connection", err)
-        tls.forget_trust("127.0.0.1")
+        t.ok(err == tls.NOT_PINNED, "a pin that does not match refuses the connection, in its plain sentence", err)
+        untrusted_cases(t, url, handler, root)
         t.ok(not tls.forget_trust("127.0.0.1"), "forget_trust: nothing to forget the second time")
         # the machine that serves trusts its own pair: local pins (the
         # handler reads the process's config, so the pair goes through
         # the environment here, as a unit's would)
         cfg.forge_cert, cfg.forge_key = leaf, key
-        cas, pins = tls.trust_state(cfg)
+        cas, _, pins = tls.trust_state(cfg)
         t.ok(pins.get("127.0.0.1") == hashlib.sha256(tls.read_pem(leaf)).hexdigest() and "lab.local" in pins and "localhost" in pins,
              "local_pins: the served pair pins the page's own names", sorted(pins))
         cfg.forge_cert = cfg.forge_key = ""
@@ -9076,12 +9117,194 @@ def tls_cases(t):
         ls2.close()
         o = subprocess.run([exe, "verify", "-CAfile", p["root"], os.path.join(d, "evil.crt")], capture_output=True, text=True)
         t.ok(o.returncode != 0, "a leaf for another name is refused under a constrained root (openssl verify)", o.stdout + o.stderr)
-        cas, pins = tls.trust_state(cfg)
+        cas, _, pins = tls.trust_state(cfg)
         t.ok(cas == [p["root"]], "trust_state: the own root is a CA of this machine's", cas)
     finally:
         urllib.request.install_opener(opener_before)
         tls.TRUST_DIR, tls.OWN_DIR = saved
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def tls_server(cert, key, answer):
+    """(url, close) of a loopback TLS server that sends `answer` to every
+    request: for a certificate that never changes."""
+    import socket
+    from spark import tls
+    ctx = tls.server_context(cert, key)
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(5)
+
+    def serve():
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            try:
+                c.settimeout(5)
+                with ctx.wrap_socket(c, server_side=True) as s:
+                    s.recv(4096)
+                    s.sendall(answer)
+            except OSError:             # a refused handshake is the point of some of these
+                pass
+    threading.Thread(target=serve, daemon=True).start()
+    return "https://127.0.0.1:%d" % ls.getsockname()[1], ls.close
+
+
+def untrusted_cases(t, url, handler, root):
+    """What a person reads when the server at `url` answers with a
+    certificate this machine does not trust: the certificate is named, and
+    a remedy for the setting that named the server. tls_cases calls it with
+    its live server and its scratch trust dir, a wrong pin saved there."""
+    import socket
+    import types
+    from unittest.mock import patch
+    from spark import tls, wire
+
+    def cfg(**kv):
+        return types.SimpleNamespace(**dict({"base_url": "", "prefer_url": "", "peer_ai_url": "", "client": False}, **kv))
+    base, prefer = cfg(base_url=url), cfg(prefer_url=url)
+    peer = cfg(prefer_url=url, peer_ai_url=url, client=True)
+    head = "untrusted certificate at 127.0.0.1 -- "
+    pinned = " (%s)" % tls.NOT_PINNED
+    client_way = "untrusted certificate -- spark client %s --pin FINGERPRINT" % url
+    # these need the whole handshake: a stalled runner is no failure
+    roomy = patch.object(wire, "CERT_TIMEOUT", 20)
+    roomy.start()
+    try:
+        # a pin outranks SPARK_CA_FILE: the remedy is the file that holds it
+        hint = wire.no_brain_hint(base)
+        t.ok(hint == head + "if it was renewed there, remove %s" % tls.trust_path("127.0.0.1") + pinned,
+             "no brain, SPARK_BASE_URL under another pin: names the pin's file", hint)
+        hint = wire.no_brain_hint(peer)
+        t.ok(hint == client_way + ", or --ca FILE" + pinned, "no brain, the client's machine under another pin: spark client pins again", hint)
+        # a root saved for the host is not the pin when this machine's own pair is
+        tls.save_trust("127.0.0.1", open(root).read())
+        with patch.object(tls, "verify_error", return_value=tls.NOT_PINNED):
+            hint, way = wire.no_brain_hint(base), wire.no_brain_hint(peer)
+        t.ok(hint == head[:-4] + pinned and way == client_way + pinned,
+             "no brain, this machine's own pair the pin: no file is named to remove, and --ca is no way out", str((hint, way)))
+        tls.forget_trust("127.0.0.1")
+        handler.refresh()
+        for what, c, want in (("SPARK_BASE_URL", base, head + "set SPARK_CA_FILE in spark.env to its root ("),
+                              ("SPARK_PREFER_URL", prefer, head + "set SPARK_CA_FILE in spark.env to its root ("),
+                              ("SITE_PEER_AI_URL", peer, client_way + ", or --ca FILE (")):
+            hint = wire.no_brain_hint(c)
+            t.ok(hint.startswith(want) and "is it up" not in hint, "no brain, %s with an untrusted certificate" % what, hint)
+    finally:
+        roomy.stop()
+    mismatch = "Hostname mismatch, certificate is not valid for 'expired.lan'"
+    for why, want in (("certificate has expired", "renew it there"), ("certificate is not yet valid", "renew it there"), (mismatch, "use a name it carries")):
+        with patch.object(tls, "verify_error", return_value=why):
+            hint, way = wire.no_brain_hint(base), wire.no_brain_hint(peer)
+        t.ok(hint.startswith(head + want) and why in hint, "no brain: SPARK_CA_FILE is not the remedy for: %s" % why, hint)
+        t.ok(way == client_way + " (%s)" % why, "no brain, a client: --pin alone for: %s" % why, way)
+    # what `spark line` keeps of a hint at 80 columns is what to do
+    from spark import cli
+    self_signed = "self-signed certificate in certificate chain"
+    with patch.object(tls, "verify_error", return_value=self_signed):
+        for host in ("studio.lan-1.io", "a-much-longer-name.of-a-machine.example.com"):
+            u = "https://%s:8081" % host
+            shown = cli._one_line(wire.no_brain_hint(cfg(prefer_url=u, peer_ai_url=u, client=True)))
+            want = "spark client %s --pin" % (u if len(host) == 15 else "URL")
+            t.ok(want in shown and len(shown) <= 80, "80 columns, a client of a host of %d characters: %s" % (len(host), want), shown)
+            for name in ("base_url", "prefer_url"):
+                shown = cli._one_line(wire.no_brain_hint(cfg(**{name: u})))
+                t.ok("SPARK_CA_FILE in spark.env" in shown and host[:8] in shown and len(shown) <= 80,
+                     "80 columns, %s of a host of %d characters: SPARK_CA_FILE in spark.env" % (name, len(host)), shown)
+        hint = wire.no_brain_hint(cfg(prefer_url="https://Studio.lan:8081", peer_ai_url="https://studio.LAN:8081", client=True))
+        t.ok("spark client https://studio.LAN:8081 --pin" in hint, "no brain: the letter case of a host makes no other machine", hint)
+    # the page's server says the plain line, and asks nothing
+    from spark import forgeserve
+    up = forgeserve.Upstream(cfg(base_url=url), "http://127.0.0.1:9")
+    with patch.object(tls, "verify_error", return_value=self_signed) as asked, patch.object(up, "probe", return_value=("", "", "down")):
+        try:
+            up.brain()
+            hint = ""
+        except wire.BrainError as e:
+            hint = e.hint
+    t.ok(hint == "no answer from SPARK_BASE_URL %s" % url and not asked.called, "the page's server: the plain line, no look at a certificate", hint)
+    # the whole way, as a person meets it
+    home = tempfile.mkdtemp(prefix="spark-untrusted-")
+    env = {"HOME": home, "PATH": os.environ["PATH"], "SPARK_NO_REFRESH": "1", "SPARK_PORT": "9", "SPARK_API_KEY": "t", "LANG": "C.UTF-8"}
+    try:
+        for extra, want in (({"SPARK_BASE_URL": url}, head + "set SPARK_CA_FILE in spark.env"),
+                            ({"SPARK_PREFER_URL": url}, head + "set SPARK_CA_FILE in spark.env"),
+                            ({"SITE_PEER_AI_URL": url, "SITE_AI_MODEL": "none"}, "untrusted certificate -- spark client %s --pin" % url)):
+            p = subprocess.run([sys.executable, SPARK, "line"], input="list files", env=dict(env, **extra), cwd=home,
+                               capture_output=True, text=True, timeout=30)
+            t.ok(p.returncode == 1 and want in p.stdout and max(map(len, p.stdout.splitlines())) <= 80,
+                 "spark line, %s: the certificate and what to do, in 80 columns" % list(extra)[0], p.stdout + p.stderr)
+        p = subprocess.run([sys.executable, SPARK, "line"], input="list files", cwd=home, capture_output=True, text=True, timeout=30,
+                           env=dict(env, SPARK_BASE_URL=url, SPARK_CA_FILE=root))
+        t.ok("certificate" not in p.stdout, "and the remedy it names works: SPARK_CA_FILE opens the server", p.stdout + p.stderr)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    # a server that is trusted, down, slow or plain is never called untrusted
+    tls.save_trust("127.0.0.1", open(root).read())
+    handler.refresh()
+    with patch.object(tls, "verify_error") as asked, patch.object(wire, "_write_cache"), patch.object(wire, "note_peer"):
+        t.ok(wire.resolve_brain(base, fresh=True).url == url and not asked.called, "a server that answers is never asked about its certificate")
+    tls.forget_trust("127.0.0.1")
+    handler.refresh()
+    with patch.object(tls, "verify_error", side_effect=lambda *a, **k: time.sleep(8)):
+        t0 = time.time()
+        hint = wire.no_brain_hint(base)
+        t.ok(hint.startswith("no answer from SPARK_BASE_URL") and time.time() - t0 < wire.CERT_TIMEOUT + 1.5,
+             "no brain: the look at the certificate is bounded", "%.1f s: %s" % (time.time() - t0, hint))
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(5)
+
+    def plain():
+        while True:
+            try:
+                c, _ = ls.accept()
+                c.recv(1024)
+                c.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+                c.close()
+            except OSError:
+                return
+    threading.Thread(target=plain, daemon=True).start()
+    try:
+        hint = wire.no_brain_hint(cfg(base_url="https://127.0.0.1:%d" % ls.getsockname()[1]))
+        t.ok(hint.startswith("no answer from SPARK_BASE_URL"), "no brain: a server with no TLS is not called untrusted", hint)
+    finally:
+        ls.close()
+
+
+def typed_trust_cases(t, d):
+    """Two callers of the trust, each on a live server with a pair of d:
+    model add's size request reads SPARK_CA_FILE, and --pin of a page
+    whose own certificate is a CA keeps that one certificate, never a root
+    to verify with. Inside tls_cases' scratch trust dir."""
+    import contextlib
+    import io
+    from unittest.mock import patch
+    from spark import model, site, tls
+    leaf, key, root, root_key = (os.path.join(d, f) for f in ("leaf.crt", "leaf.key", "root.crt", "root.key"))
+    moved = b"HTTP/1.0 302 Found\r\nLocation: https://127.0.0.1:9/x\r\nx-linked-size: 42\r\nContent-Length: 0\r\n\r\n"
+    url, close = tls_server(leaf, key, moved)
+    try:
+        _, why = model._head(url, follow=False)
+        t.ok("CERTIFICATE_VERIFY_FAILED" in (why or ""), "model add's size request: an untrusted server is refused", why)
+        with patch.dict(os.environ, SPARK_CA_FILE=root):
+            headers, why = model._head(url, follow=False)
+        t.ok(why is None and headers.get("x-linked-size") == "42", "model add's size request: SPARK_CA_FILE opens it, the redirect's own headers read", why)
+    finally:
+        close()
+    url, close = tls_server(root, root_key, b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            rc = site._trust(url, None, tls.normal_pin(tls.read_cert(root)["sha256"]))
+        t.ok(rc == 0 and [os.path.basename(p) for p in tls.trust_files()] == ["127.0.0.1.pin"],
+             "client --pin: a page's own CA:TRUE certificate is kept as a pin, not as a root", str((rc, said.getvalue(), tls.trust_files())))
+    finally:
+        tls.forget_trust("127.0.0.1")
+        tls.HANDLER.refresh()
+        close()
 
 
 PARTS = ("line", "read", "machine", "tree")   # the body's four parts: see main()

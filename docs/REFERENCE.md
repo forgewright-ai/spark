@@ -899,11 +899,14 @@ and may change freely.
      them the page serves https (`spark serve https`, contract 9).
      `SPARK_FORGE_NAME` is the name in the page's HTTPS links; otherwise
      links use the bound address. `SPARK_CA_FILE` is a PEM bundle beside
-     the system store for every TLS connection spark makes. What `spark
+     the system store for every https request spark makes itself. The
+     downloads run through curl, which does not read it. What `spark
      client URL --ca FILE` and `--pin FINGERPRINT` save lives under
-     `~/.config/spark/trust/`, one file a host, 0600: a root verifies
-     that host by name, a leaf pins it. The pair `spark serve https
-     own` mints lives under `~/.local/state/spark/https/`.
+     `~/.config/spark/trust/`, one file a host, 0600. A root
+     verifies that host by name and no other host. `--pin` with the
+     page's own fingerprint keeps that one certificate. With its root's
+     fingerprint it saves the root, for that host only. The pair `spark
+     serve https own` mints lives under `~/.local/state/spark/https/`.
      `SPARK_REVEAL_CPS` is optional: the reveal pace in characters a
      second (`spark reveal`).
      `SPARK_LOOK` is `auto`, `on` or `off`, `off` until `spark awaken`

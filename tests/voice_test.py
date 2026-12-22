@@ -44,6 +44,7 @@ here (SPARK_VOICE_REAL_DIR, else ~/.local/share/spark/voice): the
 structs, one load, two sentences, the language per call, the timings.
 """
 import array
+import contextlib
 import hashlib
 import io
 import json
@@ -59,6 +60,7 @@ import tempfile
 import threading
 import time
 import wave
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPARK = os.path.join(REPO, "bin", "spark")
@@ -400,7 +402,7 @@ def leftovers():
 
 shutil.rmtree(VDIR, ignore_errors=True)
 try:
-    voice.fetch(None, fetch_pins(VOICE_MOUTH=row(GOOD_MOUTH, digest="0" * 64)), out=lambda s: None)
+    voice.fetch(None, fetch_pins(VOICE_MOUTH=row(GOOD_MOUTH, digest="0" * 64)), out=lambda s: None, again="spark voice on")
     refused = ""
 except voice.VoiceError as e:
     refused = str(e)
@@ -411,12 +413,23 @@ check("fetch: the part before it landed whole (runtime, its sha file)",
       voice.installed(voice.parts(fetch_pins())[0]), os.listdir(VDIR))
 said = []
 try:
-    voice.fetch(None, fetch_pins(VOICE_MOUTH=row(GOOD_MOUTH, size=5)), out=said.append)
+    voice.fetch(None, fetch_pins(VOICE_MOUTH=row(GOOD_MOUTH, size=5)), out=said.append, again="spark voice on")
     refused = ""
 except voice.VoiceError as e:
     refused = str(e)
 check("fetch: a size mismatch is refused before the sha256", "the wrong size" in refused and not leftovers(), refused)
 
+fetched_ok = voice._download
+voice._download = lambda url, dest: False
+try:
+    voice.fetch(None, fetch_pins(), out=lambda s: None, again="spark voice on")
+    failed = ""
+except voice.VoiceError as e:
+    failed = str(e)
+voice._download = fetched_ok
+check("fetch: a download that fails or is damaged says what to type",
+      failed == "the download failed -- spark voice on tries again"
+      and refused.startswith("the download is the wrong size (") and refused.endswith(" -- spark voice on tries again"), (failed, refused))
 check("fetch: a bad voice download never shows completion",
       said and not any(line.endswith("done, 0 s left") for line in said), said)
 
@@ -428,7 +441,7 @@ renewed_mouth = [x for x in voice.parts(renewed) if x["name"] == "mouth"][0]
 KEPT = os.path.join(ROOT, "kept-voice")
 shutil.copytree(VDIR, KEPT, symlinks=True)
 shutil.rmtree(VDIR, ignore_errors=True)
-got = voice.fetch(None, renewed, out=lambda s: None)
+got = voice.fetch(None, renewed, out=lambda s: None, again="spark voice on")
 took = "mouth" in got and voice.installed(renewed_mouth) and not leftovers()
 shutil.rmtree(os.path.join(VDIR, "mouth"))
 os.remove(os.path.join(VDIR, "mouth.sha"))
@@ -439,7 +452,7 @@ for off in (whole + b"\0", whole[:-1] + bytes([whole[-1] ^ 1])):
     with open(RENEWED, "wb") as f:
         f.write(off)
     try:
-        voice.fetch(None, renewed, out=lambda s: None)
+        voice.fetch(None, renewed, out=lambda s: None, again="spark voice on")
         whys.append("")
     except voice.VoiceError as e:
         whys.append(str(e))
@@ -457,7 +470,7 @@ for label, members in (
         ("an absolute link", [("kokoro/model.int8.onnx", "file", b"m"), ("kokoro/etc", "sym", "/etc")])):
     bad = tarball("evil.tar.bz2", members)
     try:
-        voice.fetch(None, fetch_pins(VOICE_MOUTH=row(bad)), out=lambda s: None)
+        voice.fetch(None, fetch_pins(VOICE_MOUTH=row(bad)), out=lambda s: None, again="spark voice on")
         refused = ""
     except voice.VoiceError as e:
         refused = str(e)
@@ -562,7 +575,7 @@ shutil.rmtree(TARX, ignore_errors=True)
 
 fetched[:] = []
 said = []
-got = voice.fetch(None, fetch_pins(), out=said.append)
+got = voice.fetch(None, fetch_pins(), out=said.append, again="spark voice on")
 check("fetch: the missing parts come, each said with its size; the one there is not fetched again",
       got == ["mouth", "ears", "vad"] and fetched == ["mouth.tar.bz2", "ears.tar.bz2", "silero_vad.onnx"]
       and [line for line in said if line.startswith("* downloading voice")] ==
@@ -576,28 +589,39 @@ check("fetch: the top directory is stripped, executables kept, links inside kept
       and os.readlink(os.path.join(VDIR, "runtime", "lib", "libx.so")) == "libx.so.1"
       and os.path.isfile(os.path.join(VDIR, "vad", "silero_vad.onnx")), os.listdir(VDIR))
 check("fetch: nothing missing after, nothing left over, a second fetch does nothing",
-      voice.missing(fetch_pins()) == [] and not leftovers() and voice.fetch(None, fetch_pins()) == [], leftovers())
+      voice.missing(fetch_pins()) == [] and not leftovers() and voice.fetch(None, fetch_pins(), again="spark voice on") == [], leftovers())
 # a machine that has v1.70's mouth (the int8 export): its sha file is
 # not the new pin's, so the mouth is missing, fetched again, the old gone
-voice.fetch(None, fetch_pins(VOICE_MOUTH=row(OLD_MOUTH)), out=lambda s: None)
+voice.fetch(None, fetch_pins(VOICE_MOUTH=row(OLD_MOUTH)), out=lambda s: None, again="spark voice on")
 had_int8 = os.path.isfile(os.path.join(VDIR, "mouth", "model.int8.onnx"))
 was = voice._mouth_model(os.path.join(VDIR, "mouth"))
 gone = [p["name"] for p in voice.missing(fetch_pins())]
 fetched[:] = []
-voice.fetch(None, fetch_pins(), out=lambda s: None)
+voice.fetch(None, fetch_pins(), out=lambda s: None, again="spark voice on")
 check("fetch: v1.70's int8 mouth is not the pin; fetched again, the old model gone, nothing left over",
       had_int8 and was == "model.int8.onnx" and gone == ["mouth"] and fetched == ["mouth.tar.bz2"]
       and sorted(os.listdir(os.path.join(VDIR, "mouth"))) == ["model.onnx", "voices.bin"] and not leftovers()
       and voice._mouth_model(os.path.join(VDIR, "mouth")) == "model.onnx", (gone, fetched, leftovers()))
 check("remove: the voice dir goes whole, its bytes counted", voice.remove() > 0 and not os.path.exists(VDIR))
 from spark import update  # noqa: E402
-asked, _fetch_said = [], voice._fetch_said
-voice._fetch_said = lambda c: asked.append(voice.mode(c)) or True
-update._voice_pins(Cfg(SPARK_VOICE="off"))
-update._voice_pins(Cfg(SPARK_VOICE="clear"))
-voice._fetch_said = _fetch_said
+asked = []
+# autospec: a call the real function would refuse is refused here too
+with mock.patch.object(voice, "_fetch_said", autospec=True, side_effect=lambda c, **k: asked.append(voice.mode(c)) or True):
+    update._voice_pins(Cfg(SPARK_VOICE="off"))
+    update._voice_pins(Cfg(SPARK_VOICE="clear"))
 check("spark update: the voice on or clear fetches a part whose pin changed (said first); off, nothing",
       asked == ["clear"], asked)
+# the real one, nothing stood in for but the download: _voice_pins drops
+# every exception, so only what is tried and printed proves the call
+for sets, beside, again in (("clear", False, "spark voice clear"), ("clear", True, "spark voice clear --anyway"),
+                            ("on", False, "spark voice on")):
+    voice._flag(beside)
+    tried, printed = [], io.StringIO()
+    with mock.patch.object(voice, "_download", side_effect=lambda url, dest: tried.append(url)), contextlib.redirect_stdout(printed):
+        update._voice_pins(Cfg(SPARK_VOICE=sets))
+    voice._flag(False)
+    check("spark update: a changed voice part that does not download is tried and said, naming %s" % again,
+          len(tried) == 1 and "the download failed -- %s tries again\n" % again in printed.getvalue(), (tried, printed.getvalue()))
 
 # ------------------------------------------------------------ 3. speaking
 # every text goes through the engine loaded in this process: no tool is
@@ -1070,6 +1094,29 @@ rc, out = awaken("plain\n\n")
 check("awaken with no engine: the size asked first (yes/NO), Enter is no, nothing fetched",
       rc == 0 and "MB)? [no]" in out and not os.path.exists(VDIR) and voice.read_recipe() is None,
       out[-600:])
+
+# a download that fails, or lands damaged, from every caller: the command
+# named is the one that was run, since another may refuse in that state
+GUIDED = ("awaken", "--answer", "temperament=plain", "--answer", "pace=off", "--answer", "voice=on")
+for how, body, why in (("fails", "exit 22\n", "failed"),
+                       ("is damaged", 'while [ "$1" != -o ]; do shift; done\necho junk > "$2"\n', "is the wrong size (")):
+    stub("curl", "#!/bin/sh\n" + body)
+    for args, again in ((("voice", "clear"), "spark voice clear"),
+                        (("voice", "clear", "--anyway"), "spark voice clear --anyway"),
+                        (("voice", "on"), "spark voice on"), (GUIDED, "spark awaken")):
+        env = dict(os.environ, SPARK_BASE_URL="http://127.0.0.1:9", SPARK_API_KEY="t", SPARK_TIMEOUT="3", **FAKE_ENV)
+        env.pop("SPARK_NO_APPLY", None)
+        p = subprocess.run([PY, SPARK] + list(args), capture_output=True, text=True, env=env, timeout=120)
+        line = next((l for l in p.stdout.splitlines() if "the download " + why in l), "")
+        check("%s: a download that %s names %s" % (" ".join(args[:3]), how, again),
+              p.returncode == 1 and line.endswith(" -- %s tries again" % again), p.stdout[-600:] + p.stderr[-300:])
+    rc, out = awaken("plain\nyes\n")
+    check("awaken's voice offer: a download that %s names spark voice on" % how,
+          rc == 0 and "the voice did not download: the download " + why in out and " -- spark voice on tries again\n" in out, out[-600:])
+os.remove(os.path.join(STUBS, "curl"))
+if os.path.exists(voice.RECIPE_FILE):
+    os.remove(voice.RECIPE_FILE)
+shutil.rmtree(VDIR, ignore_errors=True)
 
 # ---------------------------------------------------- 15. the surfaces
 STUBF = os.path.join(ROOT, "spoken")

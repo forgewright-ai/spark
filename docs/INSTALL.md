@@ -693,9 +693,10 @@ peer, not a forwarded header, is what the page sees.
 Another spark that does not trust the issuer pins the certificate:
 `spark client https://HOST:8081 --pin FINGERPRINT`, with the
 fingerprint `spark serve --login` prints there. `--ca FILE` trusts the
-issuer instead. On macOS, Python reads no root from the keychain, so an
-office root needs `--ca FILE` even when Safari trusts it. On Fedora and
-openSUSE, open 8082 too in own mode: the root is served there.
+issuer instead, for that one host. On macOS, Python reads no root from
+the keychain, so an office root needs `--ca FILE` even when Safari
+trusts it. On Fedora and openSUSE, open 8082 too in own mode: the root
+is served there.
 
 Another OS user on this Linux machine: run `spark serve share on` and
 `sudo gpasswd -a NAME spark`. That user logs in again and runs the

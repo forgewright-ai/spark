@@ -276,37 +276,56 @@ class Served:
 
 # -------------------------------------------------------------- the trust
 def trust_files():
-    """The files under TRUST_DIR, newest last: one a host, named by it."""
+    """The files under TRUST_DIR, sorted: one a host, named by it."""
     try:
-        return sorted(os.path.join(TRUST_DIR, f) for f in os.listdir(TRUST_DIR) if f.endswith(".pem"))
+        return sorted(os.path.join(TRUST_DIR, f) for f in os.listdir(TRUST_DIR) if f.endswith((".pem", ".pin")))
     except OSError:
         return []
 
 
-def trust_path(host):
-    return os.path.join(TRUST_DIR, host.lower().replace("/", "_") + ".pem")
+def trust_path(host, pin=False):
+    return os.path.join(TRUST_DIR, host.lower().replace("/", "_") + (".pin" if pin else ".pem"))
 
 
-def save_trust(host, pem_text):
+def pin_file(host):
+    """The saved file that pins `host`, '' when none does: a saved root
+    is no pin, and this machine's own pair pins with no file here."""
+    for path in (trust_path(host, True), trust_path(host)):
+        try:
+            if not read_der(read_pem(path))["ca"] or path.endswith(".pin"):
+                return path
+        except TlsError:
+            pass
+    return ""
+
+
+def save_trust(host, pem_text, pin=False):
     """Write a host's trust file (0600 under a 0700 directory) and return
-    its path. The text is a certificate: a root to verify with, or a
-    leaf to pin."""
+    its path. The text is a certificate: a root to verify that host with
+    or a leaf to pin (HOST.pem, its CA bit says which), or with `pin` the
+    one certificate the host may present, whatever its CA bit (HOST.pin)."""
     pem_to_der(pem_text, host)
     os.makedirs(TRUST_DIR, mode=0o700, exist_ok=True)
     os.chmod(TRUST_DIR, 0o700)
-    path = trust_path(host)
+    path = trust_path(host, pin)
     fd = vault.open_private(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(pem_text if pem_text.endswith("\n") else pem_text + "\n")
+    _remove(trust_path(host, not pin))
     return path
 
 
-def forget_trust(host):
+def _remove(path):
     try:
-        os.remove(trust_path(host))
+        os.remove(path)
         return True
     except OSError:
         return False
+
+
+def forget_trust(host):
+    gone = [_remove(trust_path(host, pin)) for pin in (False, True)]
+    return any(gone)
 
 
 def local_pins(cfg):
@@ -331,12 +350,12 @@ def local_pins(cfg):
 
 
 def trust_state(cfg):
-    """(the CA files to verify with, {host: pin}). The CA files:
-    SPARK_CA_FILE, the own root when one was minted here, and every
-    saved file that is a CA. The pins: the page's own pair for this
-    machine's names, then the saved leaves by host (a saved file
-    wins)."""
-    cas, pins = [], dict(local_pins(cfg))
+    """(the CA files for every host, {host: its own CA file}, {host: pin}).
+    The CA files for every host: SPARK_CA_FILE, and the own root when one
+    was minted here. A saved root verifies the host it was saved for and
+    no other. The pins: the page's own pair for this machine's names,
+    then the saved pins and leaves by host (a saved file wins)."""
+    cas, roots, pins = [], {}, dict(local_pins(cfg))
     if cfg.ca_file:
         cas.append(cfg.ca_file)
     own = own_paths()["root"]
@@ -349,11 +368,12 @@ def trust_state(cfg):
         except TlsError as e:
             debug("tls: %s ignored: %s" % (path, e))
             continue
-        if info["ca"]:
-            cas.append(path)
+        host = os.path.basename(path)[:-4]
+        if info["ca"] and path.endswith(".pem"):
+            roots[host] = path
         else:
-            pins[os.path.basename(path)[:-4]] = hashlib.sha256(der).hexdigest()
-    return cas, pins
+            pins[host] = hashlib.sha256(der).hexdigest()
+    return cas, roots, pins
 
 
 def client_context(ca_files=()):
@@ -377,6 +397,9 @@ def _unverified():
     return ctx
 
 
+NOT_PINNED = "the server's certificate is not the one pinned here"
+
+
 class _PinnedConnection(http.client.HTTPSConnection):
     """An HTTPS connection to one pinned host: the handshake runs without
     the store, then the peer's certificate must be the pinned one, byte
@@ -393,14 +416,16 @@ class _PinnedConnection(http.client.HTTPSConnection):
         der = self.sock.getpeercert(True) or b""
         if hashlib.sha256(der).hexdigest() != self._pin:
             self.close()
-            raise ssl.SSLCertVerificationError("the server's certificate is not the one pinned here -- spark client URL --pin again after comparing")
+            # (number, text): with the text alone str() is a tuple's repr
+            raise ssl.SSLCertVerificationError(1, NOT_PINNED)
 
 
 class TrustHandler(urllib.request.HTTPSHandler):
     """urllib's HTTPS handler with spark's trust: the system store plus
-    SPARK_CA_FILE and the saved roots for every host; a pinned connection
-    for a host whose saved file is a leaf. Read once per process, on the
-    first https request, so importing the wire costs nothing."""
+    SPARK_CA_FILE for every host; the saved root beside them for the one
+    host it was saved for; a pinned connection for a pinned host. Read
+    once per process, on the first https request, so importing the wire
+    costs nothing."""
 
     def __init__(self):
         # a bare context, never used: https_open passes its own. With none,
@@ -408,17 +433,20 @@ class TrustHandler(urllib.request.HTTPSHandler):
         # system's CAs, 20 ms and more at every spawn, since HANDLER is made
         # at import
         super().__init__(context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
-        self._ctx, self._pins = None, None
+        self._ctx, self._cas, self._roots, self._pins = None, [], {}, {}
+        self._host_ctx = {}         # a saved root's host: its context, built once
 
     def _load(self):
         if self._ctx is not None:
             return
         try:
             from . import config
-            cas, pins = trust_state(config.load())
+            self._cas, self._roots, self._pins = trust_state(config.load())
         except Exception:                         # noqa: BLE001 -- a config error is the verb's to say, not the wire's
-            cas, pins = [], {}
-        self._ctx, self._pins = client_context(cas), pins
+            self._cas, self._roots, self._pins = [], {}, {}
+        # _ctx last: another thread takes it as the sign that all is read
+        self._host_ctx = {}
+        self._ctx = client_context(self._cas)
 
     def refresh(self):
         self._ctx = None
@@ -429,7 +457,9 @@ class TrustHandler(urllib.request.HTTPSHandler):
         pin = self._pins.get(host)
         if pin:
             return self.do_open(lambda *a, **k: _PinnedConnection(pin, *a, **k), req)
-        return self.do_open(http.client.HTTPSConnection, req, context=self._ctx)
+        if host in self._roots and host not in self._host_ctx:
+            self._host_ctx[host] = client_context(self._cas + [self._roots[host]])
+        return self.do_open(http.client.HTTPSConnection, req, context=self._host_ctx.get(host, self._ctx))
 
 
 HANDLER = TrustHandler()
@@ -456,11 +486,12 @@ def peer_certificate(url, timeout=5.0):
         return der, {"not_after": 0, "not_before": 0, "dns": [], "ips": [], "ca": False}
 
 
-def verify_error(url, timeout=5.0):
+def verify_error(url, timeout=5.0, cert_only=False):
     """'' when this machine's trust accepts the server at url (whatever
     it answers), the one-line reason when it does not (an untrusted
     issuer, a wrong name, a pin that does not match, no TLS), and None
-    when nothing answers there at all."""
+    when nothing answers there at all. With `cert_only` a server that
+    speaks no TLS is None too: its certificate is not what is wrong."""
     try:
         with urllib.request.urlopen(urllib.request.Request(url.rstrip("/") + "/api/health"), timeout=timeout):
             return ""
@@ -473,9 +504,9 @@ def verify_error(url, timeout=5.0):
         if isinstance(reason, ssl.SSLCertVerificationError):
             return getattr(reason, "verify_message", "") or str(reason)
         if isinstance(reason, ssl.SSLError):
-            return str(reason)
+            return None if cert_only else str(reason)
         return None
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
 
 

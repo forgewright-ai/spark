@@ -389,7 +389,8 @@ def _head(url, extra_headers=None, follow=True):
     the CDN it points at knows neither). error is a one-line reason, or
     None."""
     req = Request(url, method="HEAD", headers=dict(extra_headers or {}, **{"User-Agent": "spark"}))
-    opener = urlopen if follow else build_opener(_NoRedirect()).open
+    from . import tls
+    opener = urlopen if follow else build_opener(_NoRedirect(), tls.TrustHandler()).open
     try:
         with opener(req, timeout=20) as resp:
             return resp.headers, None

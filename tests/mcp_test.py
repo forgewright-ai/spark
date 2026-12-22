@@ -871,6 +871,50 @@ for invalid in ({"name": "out_level", "arguments": {"level": 200}},
           (kept, refused))
 kept, refused = steps.check(plan_tools, {"answer": "which output do you mean?", "steps": [mute_call]})
 check("steps: a clarification cannot carry a partial action", not kept and bool(refused), (kept, refused))
+# a person reads a refusal: the tool's title and what is wrong, never the
+# tool's name or an argument's
+def refusal(args, title="out use NAME", required=("name",), **root):
+    """steps.check's one refusal of a call to out_use with `args`."""
+    schema = dict({"type": "object", "required": list(required), "properties": {
+        "name": {"type": "string", "maxLength": 5}, "level": {"type": "integer", "minimum": 0, "maximum": 100},
+        "side": {"type": "string", "enum": ["left", "right"]}, "tint": {"type": "string", "pattern": "^[a-z]+$"},
+        "unit": {"type": "string", "const": "dB"}}}, **root)
+    tool = steps.PlanningTool.from_mcp({"name": "out_use", "title": title, "inputSchema": schema})
+    kept, refused = steps.check([tool], {"answer": "", "steps": [{"name": "out_use", "arguments": args}]})
+    return refused[0] if not kept and len(refused) == 1 else (kept, refused)
+
+
+UNFIT = "out use NAME did not fit -- a value it was given does not fit"
+for what, args, want in (
+        ("an unknown argument", {"name": "a", "loud": True}, "out use NAME did not fit -- it was given something it does not take"),
+        ("a missing one", {}, "out use NAME did not fit -- something it needs is missing"),
+        ("no object", [], "out use NAME did not fit -- its values did not read"),
+        ("the range", {"name": "a", "level": 700}, UNFIT), ("the enum", {"name": "a", "side": "up"}, UNFIT),
+        ("the const", {"name": "a", "unit": "W"}, UNFIT), ("the pattern", {"name": "a", "tint": "A1"}, UNFIT),
+        ("the length", {"name": "abcdef"}, UNFIT), ("a control character", {"name": "a\x07"}, UNFIT),
+        ("the type", {"name": 3}, UNFIT)):
+    got = refusal(args)
+    check("steps: a refusal in plain words: %s" % what, got == want, got)
+got = refusal({"name": "a"}, minProperties=2)
+check("steps: a refusal in plain words: a combination", got == UNFIT, got)
+UNUSABLE = "out use NAME cannot be used -- it asks for something spark does not support"
+got = refusal({"name": "a"}, anyOf=[{"required": ["name"]}])
+check("steps: a schema spark does not support, a root anyOf: the tool's side, not the values'", got == UNUSABLE, got)
+got = refusal({"name": "a"}, properties={"name": {"type": "string", "nullable": True}})
+check("steps: a schema spark does not support, nullable on a property", got == UNUSABLE, got)
+got = [refusal({}, title=x) for x in ("", "out_use")]
+check("steps: no title, or the tool's own name as one, reads a step",
+      got == ["a step did not fit -- something it needs is missing"] * 2, got)
+loud = steps.PlanningTool.from_mcp({"name": "out_use", "title": "out use NAME", "inputSchema": {"type": "object"}})
+for what, shape, word in (("title", mcp.TITLE, "out use"), ("tool", mcp.TOOL_NAME, "out_use"), ("server", mcp.NAME, "out"),
+                          ("argument", mcp.ARG_WORD, "level"), ("choice", mcp.ENUM_WORD, "left"),
+                          ("purpose", mcp.PURPOSE, "Mute it"), ("key", mcp.KEY, "MCP_SERVER_OUT")):
+    check("shapes: a %s is matched whole, a last newline is no part of it" % what,
+          shape.match(word) and not shape.match(word + "\n"), word)
+check("tool_of: a title that ends in a newline is not offered",
+      mcp.tool_of("s", {"name": "out_use", "title": "out use\n", "inputSchema": {"type": "object"}}, True) is None, "")
+kept, refused = steps.check([loud], {"answer": "", "steps": [{"name": "out_gone", "arguments": {}}]})
+check("steps: a tool nobody offered is not named", not kept and refused == ["a step asked for something not offered here"], refused)
 kept, refused = steps.check(plan_tools, {"answer": "", "steps": [mute_call, level_call]})
 check("steps: a complete compound plan keeps both typed calls", kept == [mute_call, level_call] and not refused,
       (kept, refused))
