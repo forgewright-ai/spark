@@ -1754,7 +1754,21 @@ and may change freely.
    that showed its warning. A new shell reads the standing file once,
    so it shows a standing warning once. A failure line or the proof
    line goes first, and the warning waits one prompt. `spark off` is
-   silent, and the lines wait for `spark on`.
+   silent, and the lines wait for `spark on`. A low battery is the
+   desktop's to say. In a terminal of a local graphical session a
+   widget passes over the `battery` line, the warning and the heal,
+   and says the rows behind it. That is a shell with `WAYLAND_DISPLAY`
+   or `DISPLAY` set, or any on macOS, and neither `SSH_CONNECTION` nor
+   `SSH_TTY`. On a text console and over ssh, X forwarding included,
+   the prompt warns. The file is the same for every pane, and the
+   `battery` row of `spark check` says it everywhere. A new tmux
+   pane takes its variables from the tmux server. Before tmux 3.7, a
+   pane made on a console stays silent when the server was started at a
+   Wayland desktop. A pane made at the desktop still warns when the
+   server was started over ssh. A pane made at the desktop stays silent
+   when you attach over ssh later. A bare window manager with no battery
+   warning of its own gets none from the prompt either; `spark check`
+   still says it.
 7. `spark check` exits 0 when no row is `fail`, else 1. A `CAPABILITY`
    row never fails. Bare, it prints only the rows that need you, `warn`
    and `fail`, each with its remedy, then the totals line. No header, no

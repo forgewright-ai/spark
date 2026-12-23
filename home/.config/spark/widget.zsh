@@ -56,7 +56,8 @@
 # each pane -- `! serve: nothing answers -- spark serve on` -- and once
 # more when it heals, where the warning was shown. Awake or not; the
 # face only where it is on. A failure line goes first and the warning
-# waits one prompt; `spark off` keeps it for after `spark on`. The file
+# waits one prompt; `spark off` keeps it for after `spark on`. A low
+# battery is the desktop's to say where there is one. The file
 # is read line by line when it changes, never sourced, and no pane
 # writes it.
 
@@ -247,6 +248,16 @@ _spark_look_read
 # line shows only for a row in the list, and takes it off: a pane that
 # never showed the warning says no heal. One line a prompt, through
 # _spark_note: the width, the height and the face are the row's own.
+# The battery's own warning is the desktop's: in a terminal of a local
+# graphical session its line, warning or heal, is passed over, never
+# shown, never waited for and never marked seen. Read at each line, from
+# variables alone: ssh first, since X forwarding sets DISPLAY there too.
+# macOS sets no display variable and always warns. In tmux the variables
+# can be another session's: docs/REFERENCE.md, contract 6.
+_spark_desktop() {
+    [[ -z ${SSH_CONNECTION:-}${SSH_TTY:-} ]] || return 1
+    [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} || ${OSTYPE:-} == darwin* ]]
+}
 typeset -g _spark_al_due=1 _spark_al_rows=' '
 typeset -gi _spark_al_seen=0
 _spark_alert() {
@@ -259,6 +270,7 @@ _spark_alert() {
             [[ $s == [1-9]* && -z ${s//[0-9]/} && ${#s} -le 12 ]] || continue
             [[ -n $row && -z ${row//[a-z]/} && ${#row} -le 32 ]] || continue
             [[ -n $text && ${#text} -le 200 && $text != *[[:cntrl:]]* && $text != *[![:ascii:]]* ]] || continue
+            [[ $row == battery ]] && _spark_desktop && continue   # the desktop says it
             # a day old or more: never said (check.ALERT_HOURS); a client
             # has no check timer to drop the line
             [[ -n $e && -z ${e//[0-9]/} && ${#e} -le 12 && -n $EPOCHSECONDS ]] &&
