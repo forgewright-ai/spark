@@ -248,8 +248,8 @@ _spark_look_read
 # graphical session its line, warning or heal, is passed over, never
 # shown, never waited for and never marked seen. Read at each line, from
 # variables alone: ssh first, since X forwarding sets DISPLAY there too.
-# macOS sets no display variable and always warns. A tmux pane keeps the
-# environment it was made with, so it answers for where it was made.
+# macOS sets no display variable and always warns. In tmux the variables
+# can be another session's: docs/REFERENCE.md, contract 6.
 _spark_desktop() {
     [[ -z ${SSH_CONNECTION:-}${SSH_TTY:-} ]] || return 1
     [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} || ${OSTYPE:-} == darwin* ]]

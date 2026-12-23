@@ -856,10 +856,12 @@ def alert_row(shell, widget, tmp, env, ok):
     env.pop("SPARK_HEIGHT", None)
     prompt = "AL> "
 
-    def put(path, text):
+    def put(path, text, fresh=False):
         # a second later than the shell's marker, whatever the clock's
-        # grain; whole and by a rename, 0600
-        time.sleep(1.1)
+        # grain; whole and by a rename, 0600. `fresh`: no shell is up,
+        # and a new one reads the file whatever its age
+        if not fresh:
+            time.sleep(1.1)
         data = text if isinstance(text, bytes) else text.encode()
         with open(path + ".tmp", "wb") as f:
             f.write(data)
@@ -1058,24 +1060,30 @@ def alert_row(shell, widget, tmp, env, ok):
         sh.send("exit\r")
         sh.read(0.5)
         sh.close()
-    put(look, "AWAKE=no\nMOTION=off\nCOLOUR=off\nWORDS=off\nHEIGHT=1\n")
-    battery_row(alert, prompt, put, start, enter, said, ok)
+    put(look, "AWAKE=no\nMOTION=off\nCOLOUR=off\nWORDS=off\nHEIGHT=1\n", fresh=True)
+    battery_row(tmp, alert, prompt, put, start, enter, said, ok)
     time.sleep(0.3)
     ok(not os.listdir(os.path.join(sd, "widgets")), "alert: markers removed on exit")
 
 
-def battery_row(alert, prompt, put, start, enter, said, ok):
+def battery_row(tmp, alert, prompt, put, start, enter, said, ok):
     """v1.123: one low battery warning, not two. In a terminal of a local
     graphical session the desktop says it, so the prompt passes over the
     battery's line, warning and heal, and still says the row behind it,
     reads the file once and says what comes later. On a console and over
-    ssh, X forwarding included, the prompt warns. The tools are
-    alert_row's own. OSTYPE is set by hand, so both systems' answers are
-    proved on either."""
+    ssh, X forwarding included, the prompt warns. A shell each for the
+    desktop, the console and ssh; the other sets of variables are put to
+    _spark_desktop in one shell. The tools are alert_row's own. OSTYPE is
+    set by hand, so both systems' answers are proved on either."""
     low = "battery: low and discharging -- plug it in"
     down = "serve: nothing answers -- spark serve on"
+    healed = "battery: ok again, after 9 min"
     ssh = "192.0.2.7 50000 192.0.2.8 22"
-    linux, mac = "OSTYPE=linux-gnu; ", "OSTYPE=darwin23; "
+
+    def fresh(n, extra):
+        """a new shell, the battery's line in front of another row's"""
+        put(alert, alert_line(n, "!", "battery", low) + alert_line(n, "!", "serve", down), fresh=True)
+        return start("\\n" + prompt, extra, "OSTYPE=linux-gnu; ")
 
     def due(sh):
         """whether the next prompt would read the file again"""
@@ -1086,51 +1094,51 @@ def battery_row(alert, prompt, put, start, enter, said, ok):
         sh.read(0.5)
         sh.close()
 
-    for n, (where, first, extra) in enumerate((("Wayland", linux, {"WAYLAND_DISPLAY": "wayland-1"}),
-                                               ("X11", linux, {"DISPLAY": ":0"}),
-                                               ("macOS", mac, {}))):
-        n = 200 + 20 * n
-        put(alert, alert_line(n, "!", "battery", low) + alert_line(n, "!", "serve", down))
-        sh, seen = start("\\n" + prompt, extra, first)
-        try:
-            ok(low not in seen and said(seen, "! " + down),
-               "battery, %s: not said, and the row behind it is, at the first prompt" % where, seen[-300:])
-            ok(not due(sh), "battery, %s: the file is not read again" % where)
-            if where != "Wayland":
-                continue
-            put(alert, alert_line(n + 1, "*", "battery", "battery: ok again, after 9 min")
-                + alert_line(n + 1, "*", "serve", "serve: ok again, after 3 min"))
-            seen = enter(sh)
-            ok("battery: ok again" not in seen and said(seen, "* serve: ok again, after 3 min"),
-               "battery, Wayland: its heal is not said, another row's is", seen[-300:])
-            put(alert, alert_line(n + 2, "!", "battery", low))
-            seen = enter(sh)
-            ok(low not in seen and not due(sh), "battery, Wayland: alone in the file, silent and read once", seen[-300:])
-            put(alert, alert_line(n + 3, "!", "battery", low) + alert_line(n + 3, "!", "disk", "disk: full -- spark clear"))
-            seen = enter(sh)
-            ok(low not in seen and said(seen, "! disk: full -- spark clear"),
-               "battery, Wayland: a row that turns worse in the same run is said at once", seen[-300:])
-        finally:
-            end(sh)
+    sh, seen = fresh(200, {"WAYLAND_DISPLAY": "wayland-1"})
+    try:
+        ok(low not in seen and said(seen, "! " + down),
+           "battery, desktop: not said, and the row behind it is, at the first prompt", seen[-300:])
+        ok(not due(sh), "battery, desktop: the file is not read again")
+        put(alert, alert_line(201, "*", "battery", healed) + alert_line(201, "*", "serve", "serve: ok again, after 3 min"))
+        seen = enter(sh)
+        ok(healed not in seen and said(seen, "* serve: ok again, after 3 min"),
+           "battery, desktop: its heal is not said, another row's is", seen[-300:])
+        put(alert, alert_line(202, "!", "battery", low))
+        seen = enter(sh)
+        ok(low not in seen and not due(sh), "battery, desktop: alone in the file, silent and read once", seen[-300:])
+        put(alert, alert_line(203, "!", "battery", low) + alert_line(203, "!", "disk", "disk: full -- spark clear"))
+        seen = enter(sh)
+        ok(low not in seen and said(seen, "! disk: full -- spark clear"),
+           "battery, desktop: a row that turns worse in the same run is said at once", seen[-300:])
+    finally:
+        end(sh)
 
-    for n, (where, first, extra) in enumerate((("console", linux, {}),
-                                               ("ssh", linux, {"SSH_CONNECTION": ssh}),
-                                               ("ssh with DISPLAY", linux, {"SSH_CONNECTION": ssh, "DISPLAY": "localhost:10.0"}),
-                                               ("SSH_TTY with WAYLAND_DISPLAY", linux,
-                                                {"SSH_TTY": "/dev/pts/9", "WAYLAND_DISPLAY": "wayland-1"}),
-                                               ("macOS over ssh", mac, {"SSH_CONNECTION": ssh}))):
-        n = 300 + 20 * n
-        put(alert, alert_line(n, "!", "battery", low) + alert_line(n, "!", "serve", down))
-        sh, seen = start("\\n" + prompt, extra, first)
+    for n, where, extra in ((220, "console", {}),
+                            (240, "ssh with DISPLAY", {"SSH_CONNECTION": ssh, "DISPLAY": "localhost:10.0"})):
+        sh, seen = fresh(n, extra)
         try:
             ok(said(seen, "! " + low) and down not in seen, "battery, %s: the prompt warns" % where, seen[-300:])
             seen = enter(sh)
             ok(said(seen, "! " + down), "battery, %s: the row behind it at the next prompt" % where, seen[-300:])
             if where != "console":
                 continue
-            put(alert, alert_line(n + 1, "*", "battery", "battery: ok again, after 9 min"))
+            put(alert, alert_line(n + 1, "*", "battery", healed))
             seen = enter(sh)
-            ok(said(seen, "* battery: ok again, after 9 min"), "battery, console: and its heal", seen[-300:])
+            ok(said(seen, "* " + healed), "battery, console: and its heal", seen[-300:])
+            # every set of variables, each in a subshell of this shell
+            linux, mac = "OSTYPE=linux-gnu", "OSTYPE=darwin23"
+            wayland, x11, conn, tty = "WAYLAND_DISPLAY=wayland-1", "DISPLAY=:0", "SSH_CONNECTION='%s'" % ssh, "SSH_TTY=/dev/pts/9"
+            sets = [(True, s) for s in ((linux, wayland), (linux, x11), (linux, wayland, x11), (mac,))]
+            sets += [(False, s) for s in ((linux,), (linux, conn), (linux, tty), (linux, conn, x11), (linux, tty, x11),
+                                          (linux, conn, wayland), (linux, tty, wayland), (mac, conn), (mac, tty))]
+            asks = os.path.join(tmp, "desktop-sets")
+            with open(asks, "w") as f:
+                for i, (_, s) in enumerate(sets):
+                    f.write("( %s; _spark_desktop; echo \"SET%d=[$?]\" )\n" % ("; ".join(s), i))
+            seen = enter(sh, ". " + asks)
+            for i, (desktop, s) in enumerate(sets):
+                ok("SET%d=[%d]" % (i, 0 if desktop else 1) in seen,
+                   "battery: %s is %s" % (" ".join(s), "a desktop" if desktop else "no desktop"), seen[-400:])
         finally:
             end(sh)
 
