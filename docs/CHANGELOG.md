@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.123
+
+- One low battery warning, not two. In a terminal on a desktop the
+  prompt leaves it to the desktop. On a text console and over ssh the
+  prompt still warns, and `spark check` says it everywhere.
+- Whoever skipped v1.122 runs `spark update` twice: the first run
+  brings the new release key, the second this release.
+
 ## v1.122
 
 - The battery warning at the prompt no longer names a level: it could

@@ -35,7 +35,8 @@
 # check row that turned worse is said at the next prompt, once in each
 # pane, and its heal only where the warning was shown; a failure line
 # goes first, `spark off` is silent, a line that is not clean is
-# dropped, the look file is still read; an answer to a paste is
+# dropped, the look file is still read; a low battery is the desktop's
+# to say where there is one (v1.123); an answer to a paste is
 # pleased; and in zsh Ctrl-C at a prompt leaves no resting face.
 #
 #   widget_pty.py bash home/.config/spark/widget.bash
@@ -865,14 +866,14 @@ def alert_row(shell, widget, tmp, env, ok):
         os.chmod(path + ".tmp", 0o600)
         os.replace(path + ".tmp", path)
 
-    def start(ps, extra=None):
+    def start(ps, extra=None, first=""):
         e = dict(env, **(extra or {}))
         if shell == "bash":
             sh = Shell(["bash", "--norc", "--noprofile", "-i"], e, os.path.join(tmp, "work"))
-            sh.send("PS1='%s'; source %s; echo SOURCED\n" % (ps, widget))
+            sh.send("%sPS1='%s'; source %s; echo SOURCED\n" % (first, ps, widget))
         else:
             sh = Shell(["zsh", "-f", "-i"], e, os.path.join(tmp, "work"))
-            sh.send("PROMPT=$'%s'; source %s; echo SOURCED\n" % (ps, widget))
+            sh.send("%sPROMPT=$'%s'; source %s; echo SOURCED\n" % (first, ps, widget))
         since = sh.mark()
         sh.expect("SOURCED\r\n")
         sh.expect(prompt)
@@ -1057,8 +1058,81 @@ def alert_row(shell, widget, tmp, env, ok):
         sh.send("exit\r")
         sh.read(0.5)
         sh.close()
+    put(look, "AWAKE=no\nMOTION=off\nCOLOUR=off\nWORDS=off\nHEIGHT=1\n")
+    battery_row(alert, prompt, put, start, enter, said, ok)
     time.sleep(0.3)
     ok(not os.listdir(os.path.join(sd, "widgets")), "alert: markers removed on exit")
+
+
+def battery_row(alert, prompt, put, start, enter, said, ok):
+    """v1.123: one low battery warning, not two. In a terminal of a local
+    graphical session the desktop says it, so the prompt passes over the
+    battery's line, warning and heal, and still says the row behind it,
+    reads the file once and says what comes later. On a console and over
+    ssh, X forwarding included, the prompt warns. The tools are
+    alert_row's own. OSTYPE is set by hand, so both systems' answers are
+    proved on either."""
+    low = "battery: low and discharging -- plug it in"
+    down = "serve: nothing answers -- spark serve on"
+    ssh = "192.0.2.7 50000 192.0.2.8 22"
+    linux, mac = "OSTYPE=linux-gnu; ", "OSTYPE=darwin23; "
+
+    def due(sh):
+        """whether the next prompt would read the file again"""
+        return "DUE=[]" not in enter(sh, "echo \"DUE=[$_spark_al_due]\"")
+
+    def end(sh):
+        sh.send("\x15exit\r")
+        sh.read(0.5)
+        sh.close()
+
+    for n, (where, first, extra) in enumerate((("Wayland", linux, {"WAYLAND_DISPLAY": "wayland-1"}),
+                                               ("X11", linux, {"DISPLAY": ":0"}),
+                                               ("macOS", mac, {}))):
+        n = 200 + 20 * n
+        put(alert, alert_line(n, "!", "battery", low) + alert_line(n, "!", "serve", down))
+        sh, seen = start("\\n" + prompt, extra, first)
+        try:
+            ok(low not in seen and said(seen, "! " + down),
+               "battery, %s: not said, and the row behind it is, at the first prompt" % where, seen[-300:])
+            ok(not due(sh), "battery, %s: the file is not read again" % where)
+            if where != "Wayland":
+                continue
+            put(alert, alert_line(n + 1, "*", "battery", "battery: ok again, after 9 min")
+                + alert_line(n + 1, "*", "serve", "serve: ok again, after 3 min"))
+            seen = enter(sh)
+            ok("battery: ok again" not in seen and said(seen, "* serve: ok again, after 3 min"),
+               "battery, Wayland: its heal is not said, another row's is", seen[-300:])
+            put(alert, alert_line(n + 2, "!", "battery", low))
+            seen = enter(sh)
+            ok(low not in seen and not due(sh), "battery, Wayland: alone in the file, silent and read once", seen[-300:])
+            put(alert, alert_line(n + 3, "!", "battery", low) + alert_line(n + 3, "!", "disk", "disk: full -- spark clear"))
+            seen = enter(sh)
+            ok(low not in seen and said(seen, "! disk: full -- spark clear"),
+               "battery, Wayland: a row that turns worse in the same run is said at once", seen[-300:])
+        finally:
+            end(sh)
+
+    for n, (where, first, extra) in enumerate((("console", linux, {}),
+                                               ("ssh", linux, {"SSH_CONNECTION": ssh}),
+                                               ("ssh with DISPLAY", linux, {"SSH_CONNECTION": ssh, "DISPLAY": "localhost:10.0"}),
+                                               ("SSH_TTY with WAYLAND_DISPLAY", linux,
+                                                {"SSH_TTY": "/dev/pts/9", "WAYLAND_DISPLAY": "wayland-1"}),
+                                               ("macOS over ssh", mac, {"SSH_CONNECTION": ssh}))):
+        n = 300 + 20 * n
+        put(alert, alert_line(n, "!", "battery", low) + alert_line(n, "!", "serve", down))
+        sh, seen = start("\\n" + prompt, extra, first)
+        try:
+            ok(said(seen, "! " + low) and down not in seen, "battery, %s: the prompt warns" % where, seen[-300:])
+            seen = enter(sh)
+            ok(said(seen, "! " + down), "battery, %s: the row behind it at the next prompt" % where, seen[-300:])
+            if where != "console":
+                continue
+            put(alert, alert_line(n + 1, "*", "battery", "battery: ok again, after 9 min"))
+            seen = enter(sh)
+            ok(said(seen, "* battery: ok again, after 9 min"), "battery, console: and its heal", seen[-300:])
+        finally:
+            end(sh)
 
 
 def interrupt_row(widget, tmp, env, ok):
