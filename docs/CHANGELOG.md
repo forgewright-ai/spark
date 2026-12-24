@@ -11,7 +11,8 @@
   discussion and the prompt line. Older messages without source
   attribution stay available for local display and export only.
 - Expired threads stay out of new turns. Clearing history also clears
-  prompt recall. Listing long threads and resuming tasks read less.
+  prompt recall. Late replies cannot land in a replacement thread.
+  Listing long threads and resuming tasks read less.
 - Sharing off rotates the managed key. The page releases a generation
   when a reader leaves before the model answers.
 - Tool target discovery follows provider pages. Timeouts, incomplete

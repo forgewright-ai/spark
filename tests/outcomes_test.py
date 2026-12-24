@@ -330,6 +330,82 @@ class Commands(unittest.TestCase):
                         patch.object(engine, "roles", return_value={}), patch.object(wire, "request_headers", return_value={}):
                     self.assertEqual(engine.warm(None, self.server.url), [])
 
+    def test_delayed_line(self):
+        original = Model.do_POST
+        for client in (False, True):
+            for kept in (False, True):
+                with self.subTest(client=client, kept=kept):
+                    env = (dict(SITE_AI_MODEL="none", SITE_PEER_AI_URL=self.server.url,
+                                SPARK_BASE_URL="") if client else {})
+                    self.server.answers = [dict(kind="answer", hint="previous_answer")]
+                    p = self.spark("line", stdin="? first", **env)
+                    self.assertIn("previous_answer", p.stdout, p.stderr)
+                    if client:
+                        self.assertTrue(list(Path(self.home).rglob("line-seen")))
+                    tid = next(Path(self.home).rglob("threads/*.sealed")).stem
+                    started, resume = threading.Event(), threading.Event()
+                    def slow(h):
+                        started.set()
+                        resume.wait(10)
+                        original(h)
+                    results = []
+                    with patch.object(Model, "do_POST", slow):
+                        t = threading.Thread(target=lambda: results.append(self.spark("line", stdin="?? again", **env)))
+                        t.start()
+                        try:
+                            self.assertTrue(started.wait(5))
+                            self.assertEqual(self.spark("clear", "--history").returncode, 0)
+                            with patch.object(Model, "do_POST", original):
+                                self.server.answers = ["replacement"] * 2
+                                p = self.spark("edit", "--thread", tid, "?", "ask", stdin="new draft")
+                                self.assertEqual(p.returncode, 0, p.stderr)
+                                if kept:
+                                    self.spark("chat", "--thread", tid, stdin="/keep\n:q\n")
+                                    self.assertTrue(list(Path(self.home).rglob("kept/" + tid + ".sealed")))
+                        finally:
+                            self.server.answers = [dict(kind="answer", hint="stale_answer")]
+                            resume.set()
+                            t.join()
+                    self.assertIn("previous_answer", json.dumps(self.server.bodies[-1]))
+                    self.assertIn("stale_answer", results[0].stdout)
+                    self.spark("chat", "--thread", tid, stdin="/save saved.txt\n:q\n")
+                    saved = Path(self.home, "saved.txt")
+                    content = saved.read_text()
+                    saved.unlink()
+                    self.spark("clear", "--history")
+                    self.assertIn("replacement", content)
+                    self.assertNotIn("stale_answer", content)
+                    self.assertIn("could not be saved", results[0].stderr)
+
+    def test_keep_clear_unkeep(self):
+        import time
+        for clear in (False, True):
+            with self.subTest(clear=clear):
+                self.server.answers = ["first_answer", "second_answer", "third_answer"]
+                with subprocess.Popen([sys.executable, str(ROOT / "bin/spark"), "chat"], cwd=self.home,
+                                      env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) as p:
+                    p.stdin.write("seed\n/keep\n")
+                    p.stdin.flush()
+                    for _ in range(100):
+                        if list(Path(self.home).rglob("kept/*.sealed")):
+                            break
+                        time.sleep(.05)
+                    tid = next(Path(self.home).rglob("kept/*.sealed")).stem
+                    if clear:
+                        self.assertEqual(self.spark("clear", "--history").returncode, 0)
+                    out, err = p.communicate("/keep off\nnext\nmore\n/save now.txt\n:q\n", timeout=15)
+                self.assertIn("third_answer", out, err)
+                self.assertNotIn("could not be saved", err)
+                self.assertIn("second_answer", json.dumps(self.server.bodies[-1]))
+                self.spark("chat", "--thread", tid, stdin="/save fresh.txt\n:q\n")
+                for name in ("now.txt", "fresh.txt"):
+                    path = Path(self.home, name)
+                    for answer in ("first_answer", "second_answer", "third_answer"):
+                        self.assertIn(answer, path.read_text())
+                    path.unlink()
+                self.spark("clear", "--history")
+
     def test_inflight_clear(self):
         self.server.answers = ["earlier", "late_quote", "new"]
         self.spark("chat", "old")

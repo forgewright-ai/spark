@@ -226,7 +226,31 @@ class _ThreadId(str):
     fd = None
 
     def matches(self, path):
-        return self.fd is not None and os.path.samestat(os.fstat(self.fd), os.lstat(path))
+        try:
+            return self.fd is not None and os.path.samestat(os.fstat(self.fd), os.lstat(path))
+        except OSError:
+            return False
+
+
+def incarnation(tid):
+    """Across HTTP requests no descriptor stays open. Mix the inode with
+    the first sealed record's random nonce (12 bytes, 16 base64 chars)
+    so even immediate inode reuse cannot revive an old continuation.
+    Appending and moving between regular and kept preserve both."""
+    import hashlib
+    if not isinstance(tid, _ThreadId) or tid.fd is None:
+        return None
+    try:
+        info = os.fstat(tid.fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        header = (vault.header("thread", tid) + "\n").encode()
+        prefix = os.pread(tid.fd, len(header) + 16, 0)
+        if not prefix.startswith(header) or len(prefix) != len(header) + 16:
+            return None
+        return hashlib.sha256(("%d/%d/" % (info.st_dev, info.st_ino)).encode() + prefix).hexdigest()
+    except OSError:
+        return None
 
 
 class Store:
@@ -253,8 +277,7 @@ class Store:
             return tid
         bound = _ThreadId(tid)
         try:
-            path, kept = self._where(tid)
-            bound.generation = None if kept else self._generation()
+            path = self._path(tid)
             bound.fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             weakref.finalize(bound, os.close, bound.fd)
         except OSError:
@@ -299,7 +322,8 @@ class Store:
             return False
         from . import config
         path, kept = self._where(tid)
-        return bool(_current(path, None if kept else config.load().history))
+        return bool(_current(path, None if kept else config.load().history)) and (
+            not isinstance(tid, _ThreadId) or tid.matches(path))
 
     def is_kept(self, tid):
         return valid_id(tid) and os.path.isfile(self._in(self.kdir, tid))
@@ -451,11 +475,10 @@ class Store:
                 current = _current(path, None if kept else cfg.history)
                 if current is False:
                     return False
-                if isinstance(tid, _ThreadId):
-                    if not current or not tid.matches(path):
-                        return False
-                    if not kept and tid.generation is not None and tid.generation != self._generation():
-                        return False
+                # A pinned file can survive a clear while kept and then
+                # move back. Only its identity decides, even after a clear.
+                if isinstance(tid, _ThreadId) and (not current or not tid.matches(path)):
+                    return False
                 if not current and not kept and self._generation():
                     return False
                 vault.append_sealed(path, self.dk, "thread", tid,
@@ -1009,6 +1032,10 @@ def peer_head(cfg):
     return str(rows[0].get("id") or ""), turns if isinstance(turns, int) else 0
 
 
+class _PeerId(str):
+    """A peer thread with the precondition for appending to it."""
+
+
 def peer_newest(cfg, head=None):
     """The newest thread of the logged-in user's OWN store on the peer
     FORGE, as (tid, chat history) -- what a client's `??` continues, so
@@ -1025,8 +1052,11 @@ def peer_newest(cfg, head=None):
     st, d = _peer_req(cfg, "GET", "/api/threads/%s?context=line" % tid)
     if (st != 200 or not isinstance(d, dict) or d.get("context_version") != 1
             or d.get("context") != "line" or d.get("id") != tid
-            or not isinstance(d.get("messages"), list)):
+            or not isinstance(d.get("messages"), list)
+            or not isinstance(d.get("incarnation"), str) or not re.fullmatch("[0-9a-f]{64}", d["incarnation"])):
         return None
+    tid = _PeerId(tid)
+    tid.incarnation = d["incarnation"]
     msgs = [{"role": m["role"], "content": m["text"]} for m in d["messages"]
             if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str)]
     total = sum(len(m["content"]) for m in msgs)
@@ -1077,17 +1107,20 @@ def line_mine(head):
         return None
     if words[2] != "?" and head is not None and (words[2] != (head[0] or "-") or words[3] != str(head[1])):
         return None             # the FORGE's newest moved since: it goes on there
-    return words[1]             # unmoved, or not known then or now: this client's own turn
+    st = local_store()
+    return st.bind(words[1]) if isinstance(st, Store) else None
 
 
 def peer_append(cfg, tid, role, text, **fields):
     """One message onto the peer thread `??` continued (POST
-    /api/threads/<id>/append, the requester's own store). Quiet on
-    failure -- the turn was answered; the record is best-effort, like
-    every local append. No cwd ever rides: a client's paths stay home."""
-    body = dict(fields, role=role, text=textmod.hold_secrets(text)[0])
+    /api/threads/<id>/append, the requester's own store). No cwd
+    ever rides: a client's paths stay home."""
+    if not isinstance(tid, _PeerId):
+        return False
+    body = dict(fields, role=role, text=textmod.hold_secrets(text)[0], incarnation=tid.incarnation)
     body.pop("cwd", None)
-    _peer_req(cfg, "POST", "/api/threads/%s/append" % tid, body)
+    status, _ = _peer_req(cfg, "POST", "/api/threads/%s/append" % tid, body)
+    return status == 200
 
 
 def thread_count():
@@ -1354,7 +1387,7 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
     pre-content BrainError leaves the thread as it was, except `cut`,
     which still keeps the user line. `said` (a list), when given, gains
     a completed turn's two messages -- the chat's memory when no thread
-    does (history off). Nothing is printed here -- that is the caller's job."""
+    does (history off). Only a failed save warns on stderr."""
     from . import session          # session imports forge: resolved late on purpose
     from . import wire
     FINISH[0] = None
@@ -1385,13 +1418,16 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
         collected.append(d)
         tap(d)
 
+    def save(answer, **fields):
+        if thread and not (st.append(cfg, thread, "user", line, mode=mode, cwd=cwd, **source)
+                           and (answer is None or st.append(cfg, thread, "assistant", answer,
+                                                            kind="answer", **fields, **source))):
+            print("! turn could not be saved", file=sys.stderr)
+
     def land(e):
         """The user line, and whatever words arrived, on the thread; the
         id rides on the exception so the caller keeps the thread."""
-        st.append(cfg, thread, "user", line, mode=mode, cwd=cwd, **source)
-        partial = "".join(collected)
-        if partial:
-            st.append(cfg, thread, "assistant", partial, kind="answer", partial=True, **source)
+        save("".join(collected) or None, partial=True)
         e.thread = thread
 
     try:
@@ -1420,8 +1456,7 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
     # chars is a count, never the text: with tg_n it is this model's
     # characters a token, what `auto` paces a reply by
     s.record(kind="answer", ms=ms, thread=thread, chars=len(answer))
-    st.append(cfg, thread, "user", line, mode=mode, cwd=cwd, **source)
-    st.append(cfg, thread, "assistant", answer, kind="answer", **source)
+    save(answer)
     if said is not None:
         said.extend([dict(role="user", text=line, **source), dict(role="assistant", text=answer, **source)])
     return thread, answer, ms

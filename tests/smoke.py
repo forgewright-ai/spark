@@ -607,6 +607,10 @@ def answer_json(messages):
     user = messages[-1]["content"]
     if is_do(messages):
         goal = messages[1]["content"]           # the first user message is the goal
+        if "mixed-goal-fixture" in user:
+            return {"kind": "cmd", "command": "pwd", "hint": "first", "danger": False}
+        if "mixed-next-fixture" in user:
+            return {"kind": "cmd", "command": "ls absent", "hint": "next", "danger": False}
         if "malformed-proposal-fixture" in goal:
             return {"kind": "cmd", "command": [], "hint": "bad"}
         if "forever" in goal:                   # never done: the step limit must stop it

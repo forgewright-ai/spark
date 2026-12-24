@@ -590,8 +590,15 @@ class _TaskResults:
         self.thread = str(thread) if thread else None
         self.lock = threading.Lock()
         self.pending = {}
-        self.ran = False
+        self.incarnation = None
+        self.expected = None
+        self.verified = False
         self.touched = time.monotonic()
+
+    def matches(self, thread):
+        from . import forge
+        return self.thread == thread and (thread is None or (
+            self.incarnation is not None and self.incarnation == forge.incarnation(thread)))
 
 
 class ForgeServer(ThreadingHTTPServer):
@@ -1602,11 +1609,14 @@ class Handler(BaseHTTPRequestHandler):
         st = self._ustore()
         if not forge.valid_id(tid):
             return self._error(400, "bad", ID_HINT)
+        if isinstance(st, forge.Store):
+            tid = st.bind(tid)
         if not st.exists(tid):
             return self._error(404, "missing", "no thread %s" % tid)
         if getattr(self, "query", {}).get("context") == ["line"]:
             msgs = [{"role": m["role"], "text": m["content"]} for m in st.history(tid, origin="")]
-            return self._json(200, {"id": tid, "context": "line", "context_version": 1, "messages": msgs})
+            return self._json(200, {"id": tid, "context": "line", "context_version": 1,
+                                    "incarnation": forge.incarnation(tid), "messages": msgs})
         # a chat's /read keeps its file's text on the record for the model
         # (`source`, forge._fit); the page shows the words alone, so
         # the file's text never travels to the browser
@@ -1649,6 +1659,8 @@ class Handler(BaseHTTPRequestHandler):
         if not forge.valid_id(tid) or not (st.exists(tid) or (
                 self.server.cfg.history <= 0 and isinstance(st, forge.Store) and forge._current(st._path(tid)))):
             return self._error(404, "missing", "no thread %s" % tid)
+        if "incarnation" in body and (not body["incarnation"] or body["incarnation"] != forge.incarnation(tid)):
+            return self._error(409, "changed", "thread changed -- start a new turn")
         role, text = body.get("role"), body.get("text")
         if role not in ("user", "assistant") or not isinstance(text, str) or not text.strip():
             return self._error(400, "bad", "role is user|assistant and text a non-empty string")
@@ -1989,7 +2001,7 @@ class Handler(BaseHTTPRequestHandler):
         token, task = body.get("task"), None
         if token is not None:
             token, task = self.server.page_task(token)
-            if task is None or task.thread != thread:
+            if task is None or not task.matches(thread):
                 return self._error(409, "task", "task unavailable -- start a new goal")
         held = 0
         continued = thread is not None or task is not None
@@ -2009,16 +2021,24 @@ class Handler(BaseHTTPRequestHandler):
             if task is None:
                 token, task = self.server.page_task(None, thread)
             try:
-                history = do._thread_messages(thread)
-                reply, ms, s = do.propose(cfg, thread, text, _shell(), cwd, history=history,
-                                          brain=self.server.upstream.brain)
-                if reply["kind"] == "done":
-                    with task.lock:
+                with task.lock:
+                    history = do._thread_messages(thread)
+                    reply, ms, s = do.propose(cfg, thread, text, _shell(), cwd, history=history,
+                                              brain=self.server.upstream.brain)
+                    if task.incarnation is None:
+                        task.incarnation = forge.incarnation(thread)
+                    # Each proposal consumes the previous execution once.
+                    # A later proof can add a failure but cannot stand in
+                    # for the command. No command text survives here.
+                    verified, task.verified = task.verified, False
+                    task.expected = (hashlib.sha256(reply["command"].encode()).hexdigest()
+                                     if reply["kind"] == "cmd" else None)
+                    if reply["kind"] == "done":
                         status, proof = do._unresolved(task.pending)
                         if status:
                             subject = "proof" if proof else "step"
                             reply.update(rc=1, hint="an unresolved %s exited %d: %s" % (subject, status, reply["hint"]))
-                        elif not task.ran and (continued or do.FEEDBACK_HEAD.match(text)):
+                        elif not verified and (continued or do.FEEDBACK_HEAD.match(text)):
                             reply.update(rc=1, hint="no verified step result for this task: " + reply["hint"])
             except wire.BrainError as e:
                 if e.kind == "down":
@@ -2079,13 +2099,20 @@ class Handler(BaseHTTPRequestHandler):
         proof = body.get("proof") is True
         if body.get("task") is not None:
             _, task = self.server.page_task(body["task"])
+            if task is not None and task.thread:
+                from . import forge
+                st = self._ustore()
+                tid = st.bind(task.thread) if isinstance(st, forge.Store) else None
+                if not tid or not st.exists(tid) or not task.matches(tid):
+                    task = None
             if task is None:
                 return self._error(409, "task", "task unavailable -- start a new goal")
         if proof:
             from . import persona
             if not task or not persona.proof_ok(command):
                 return self._error(400, "bad", "a proof must be a read-only check for this task")
-        digest = hashlib.sha256(command.encode("utf-8")).hexdigest()[:12]
+        command_hash = hashlib.sha256(command.encode("utf-8")).hexdigest()
+        digest = command_hash[:12]
         log("%s do/run %s %d chars" % (self._ip(), digest, len(command)))
         if task is None:
             rc, tail = do.run(command, _shell(), cwd, echo=False, timeout=do.STEP_TIMEOUT)
@@ -2097,7 +2124,8 @@ class Handler(BaseHTTPRequestHandler):
                 rc, tail = do.run(command, _shell(), cwd, echo=False,
                                   timeout=do.PROOF_TIMEOUT if proof else do.STEP_TIMEOUT)
                 do._result(task.pending, command, rc, proof, key)
-                task.ran = True
+                if not proof or task.expected is None:
+                    task.verified = task.expected is None or task.expected == command_hash
         log("%s do/run %s rc %d" % (self._ip(), digest, rc))
         self._audit("do/run", digest=digest, rc=rc)
         man = do.man_excerpt(command, rc, tail)      # the page appends it, as the prompt's feedback does

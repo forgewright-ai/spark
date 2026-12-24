@@ -2577,6 +2577,52 @@ def main():
                     code, _, payload = req(url, "POST", "/api/do/" + route, body, headers=post, timeout=30)
                     ok(code == 200, "task API " + route, payload[:128])
                     return json.loads(payload)
+                for case in ("success", "failure", "standalone", "different", "proof", "tracked"):
+                    first = post_do("propose", {"text": "mixed-goal-fixture"})
+                    link = dict(task=first["task"], thread=first["thread"])
+                    ok(first["reply"].get("command") == "pwd", "mixed task starts with pwd")
+                    post_do("run", dict(command="pwd", task=first["task"]))
+                    second = post_do("propose", dict(link, text="Output of `pwd` (exit 0):\nmixed-next-fixture"))
+                    ok(second["reply"].get("command") == "ls absent", "second command proposed")
+                    rc = int(case == "failure")
+                    if case == "proof":
+                        post_do("run", dict(task=first["task"], command="test -d .", proof=True))
+                    if case in ("standalone", "different", "tracked"):
+                        body = dict(command="pwd" if case == "different" else "ls absent", cwd=tmp)
+                        if case != "standalone":
+                            body["task"] = first["task"]
+                        rc = post_do("run", body)["rc"]
+                        ok((rc == 0) == (case == "different"), "actual mixed result")
+                    result = post_do("propose", dict(link, text="Output of `ls absent` (exit %s):\n" % rc))["reply"]
+                    ok(result.get("kind") == "done" and result.get("rc") == 1,
+                       "earlier success cannot verify later " + case + " feedback, off=" + str(off), result)
+                    if case == "tracked":
+                        with open(os.path.join(tmp, "absent"), "x"):
+                            try:
+                                post_do("run", dict(command="ls absent", cwd=tmp, task=first["task"]))
+                                fixed = post_do("propose", dict(link, text="Output of `ls absent` (exit 0):\nabsent"))
+                                ok(not fixed["reply"].get("rc"), "verified repeat after mixed failure")
+                            finally:
+                                os.remove(os.path.join(tmp, "absent"))
+                if not off:
+                    path = "/api/threads/" + first["thread"]
+                    code, _, data = req(url, "GET", path + "?context=line", headers=post)
+                    receipt = json.loads(data).get("incarnation")
+                    append = dict(role="user", text="peer continuation", incarnation=receipt)
+                    code, _, _ = req(url, "POST", "/api/threads", {"id": first["thread"]}, headers=post)
+                    ok(code == 200, "same thread moves to kept")
+                    code, _, _ = req(url, "POST", path + "/append", append, headers=post)
+                    ok(code == 200 and receipt, "same peer continuation after keep")
+                    post_do("propose", dict(link, text="please check again"))
+                    os.remove(state + "/users/owner/kept/" + first["thread"] + ".sealed")
+                    code, _, _ = req(url, "POST", "/api/threads", {"id": first["thread"]}, headers=post)
+                    ok(code == 201, "replacement kept thread")
+                    for route, body in ((path + "/append", append), ("/api/do/propose", dict(link, text="late")),
+                                        ("/api/do/run", dict(task=first["task"], command="pwd"))):
+                        code, _, _ = req(url, "POST", route, body, headers=post)
+                        ok(code == 409, "reject replaced thread on " + route, code)
+                    _, _, data = req(url, "GET", path, headers=post)
+                    ok(not json.loads(data)["messages"], "replacement stays empty")
                 start = post_do("propose", {"text": "say hello"})
                 thread, task = start.get("thread"), start.get("task")
                 ok(bool(thread) != off, "page task storage follows history setting", thread)

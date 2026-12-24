@@ -631,12 +631,13 @@ class _Landing:
         if self.done:
             return
         self.done = True
-        if self.remote:
-            forge.peer_append(self.cfg, self.thread, "user", self.text, mode="line")
-            forge.peer_append(self.cfg, self.thread, "assistant", shown, kind=kind)
-        else:
-            forge.append(self.cfg, self.thread, "user", self.text, mode="line", cwd=self.cwd)
-            forge.append(self.cfg, self.thread, "assistant", shown, kind=kind)
+        if not self.thread:
+            return
+        append = forge.peer_append if self.remote else forge.append
+        if not (append(self.cfg, self.thread, "user", self.text, mode="line", cwd=self.cwd)
+                and append(self.cfg, self.thread, "assistant", shown, kind=kind)):
+            print("! turn could not be saved", file=sys.stderr)
+            return
         # a client: where this turn landed, and the FORGE's newest then,
         # for its next `??` (forge.line_mine)
         forge.line_saw(self.cfg, "peer" if self.remote else "local", self.thread, self.head)

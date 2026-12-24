@@ -2083,8 +2083,13 @@ and may change freely.
    and runs, even with history off and a null thread. The admin
    server keeps up to 64 tasks in memory for up to one idle hour.
    Each tracks up to 64 unresolved checks by digest of folder and
-   command, exit code and proof flag. Feedback text cannot change
-   those results. A failed proof needs a passing repeat. A normal
+   command, exit code and proof flag. Each new proposal consumes
+   the preceding result once. The server matches a proposed step
+   by command digest. A standalone run, a different command or a
+   proof alone cannot verify that step. A task with history follows
+   its file into kept storage. Reusing the name for a new file
+   invalidates the task. Feedback text cannot change results.
+   A failed proof needs a passing repeat. A normal
    predicate can also resolve an earlier error by returning a valid
    negative result. A done with unresolved failures or unverified
    feedback carries `reply.rc` 1. A lost handle returns 409. Start a
@@ -3445,7 +3450,9 @@ erasure. Expired regular files cannot supply a new turn, even before
 the next pruning pass. Unlocked keys are unnecessary for age checks.
 A reply in flight can still finish on screen after a clear. Its
 regular thread cannot take the late reply, even if its ID is reused
-for a kept thread. Moving the original file preserves its identity.
+for a kept thread. Moving the original file preserves its identity
+through a clear while kept and after letting it go. The prompt line
+and chat warn if the turn could not be saved.
 A partial clear reports exit 1 or HTTP 500. Check storage and retry.
 
 On an audit failure, a streamed admin command reports
@@ -3497,7 +3504,11 @@ most 64 messages and mark limited counts. A long task keeps its goal
 and up to 32 recent messages, with a separate byte budget at each end.
 Peer prompt continuation requests `?context=line` so fitting and file
 exclusion happen before transmission. A peer must confirm projection
-version 1. Each new sealed message carries `context_version` 1. Older
+version 1 and return the opaque `incarnation` of the projected
+thread. The client includes it on each append. A replacement
+returns 409. A program writing directly may omit this condition.
+
+Each new sealed message carries `context_version` 1. Older
 records lack reliable attachment and quotation attribution, even in
 a retained suffix or after a move to kept storage. They stay available
 for local display and export. Resuming a thread does not authorize
