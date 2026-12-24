@@ -894,6 +894,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _start(self, code, ctype, extra=None, length=None):
         self.send_response(code)
+        if getattr(self, "_audit_failed", False):
+            self.send_header("X-Spark-Audit", "not-recorded")
         self.send_header("Content-Type", ctype)
         if length is not None:
             self.send_header("Content-Length", str(length))
@@ -1046,6 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
         from . import audit
         why = audit.record(action, self._ip(), **fields)
         if why:
+            self._audit_failed = True
             log("%s audit not kept -- %s" % (self._ip(), why))
 
     # ---- dispatch ----
@@ -1565,6 +1568,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "bad", ID_HINT)
         if not st.exists(tid):
             return self._error(404, "missing", "no thread %s" % tid)
+        if self.query.get("context") == ["line"]:
+            msgs = [{"role": m["role"], "text": m["content"]} for m in st.history(tid, origin="")]
+            return self._json(200, {"id": tid, "messages": msgs})
         # a chat's /read keeps its file's text on the record for the model
         # (`source`, forge._fit); the page shows the words alone, so
         # the file's text never travels to the browser

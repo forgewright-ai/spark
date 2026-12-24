@@ -1271,11 +1271,9 @@ def record(server, tool, schema, args, error):
                            args=digest(schema, args), error=bool(error))
     except Exception:           # noqa: BLE001 -- the record never stops the call or replaces its result
         log_exc("mcp record")
-        return
-    if why and sys.stderr.isatty():
-        sys.stderr.write("! %s -- the call stands\n" % why)
-    elif why:
-        log_exc("mcp record: " + why)
+        why = audit.NO_OPEN
+    if why:
+        print("! audit not kept -- the call stands", file=sys.stderr)
 
 
 def prepare(srv, tool_name, args=None, words=None):

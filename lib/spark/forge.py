@@ -23,7 +23,9 @@
 # REPL and the page all go through it. `@FILE` words name files whose
 # text rides along in the request's context slot.
 
+import fcntl
 import json
+import stat
 import os
 import re
 import sys
@@ -107,6 +109,28 @@ def valid_id(tid):
 def _title(s):
     s = " ".join((s or "").split())
     return s if len(s) <= TITLE_COLS else s[:TITLE_COLS - 3] + "..."
+
+
+@contextmanager
+def _directory_lock(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _current(path, days=None):
+    """Absent is distinct from expired. Never follow a thread link."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and (days is None or
+        (days > 0 and info.st_mtime >= time.time() - days * 86400))
 
 
 def _written(path):
@@ -233,8 +257,11 @@ class Store:
         return self._where(tid)[0]
 
     def exists(self, tid):
-        return valid_id(tid) and (os.path.isfile(self._in(self.kdir, tid))
-                                  or os.path.isfile(self._in(self.tdir, tid)))
+        if not valid_id(tid):
+            return False
+        from . import config
+        path, kept = self._where(tid)
+        return bool(_current(path, None if kept else config.load().history))
 
     def is_kept(self, tid):
         return valid_id(tid) and os.path.isfile(self._in(self.kdir, tid))
@@ -297,6 +324,8 @@ class Store:
     def _files(self, kept_only=False):
         """[(mtime_ns, id, kept)] of every thread file, unsorted: the
         regular ones and the kept ones, or the kept ones alone."""
+        from . import config
+        days = config.load().history
         out = []
         dirs = ((self.kdir, True),) if kept_only else ((self.tdir, False), (self.kdir, True))
         for d, kept in dirs:
@@ -307,7 +336,9 @@ class Store:
             for name in names:
                 if name.endswith(".sealed") and _ID.fullmatch(name[:-7]):
                     try:
-                        out.append((os.stat(os.path.join(d, name)).st_mtime_ns, name[:-7], kept))
+                        path = os.path.join(d, name)
+                        if _current(path, None if kept else days):
+                            out.append((os.lstat(path).st_mtime_ns, name[:-7], kept))
                     except OSError:
                         pass
         return out
@@ -333,6 +364,8 @@ class Store:
         thread, its next append would fail its AAD in silence."""
         out = []
         try:
+            if not self.exists(tid):
+                return out
             recs, bad = vault.read_sealed_records(self._path(tid), self.dk, "thread", tid)
         except vault.SealError:
             self.refused = getattr(self, "refused", 0) + 1
@@ -371,8 +404,11 @@ class Store:
             d["text"] = textmod.hold_secrets(text)[0]
         try:
             self._dir(kept)
-            vault.append_sealed(path, self.dk, "thread", tid,
-                                json.dumps(textmod.clean(d), ensure_ascii=False).encode("utf-8"))
+            with _directory_lock(os.path.dirname(path)):
+                if _current(path, None if kept else cfg.history) is False:
+                    return False
+                vault.append_sealed(path, self.dk, "thread", tid,
+                                    json.dumps(textmod.clean(d), ensure_ascii=False).encode("utf-8"))
             return True
         except (OSError, vault.SealError):
             log_exc("append thread")
@@ -381,7 +417,7 @@ class Store:
     def history(self, tid, origin=None):
         """The thread as chat messages [{"role","content"}], the oldest
         pairs dropped until at most HISTORY_MAX_CHARS remain."""
-        if not tid:
+        if not tid or not self.exists(tid):
             return []
         recs, words, bad, cut = [], 0, 0, False
         try:
@@ -432,17 +468,72 @@ class Store:
                 return tid, self.history(tid, origin="")
         return self.new_thread(cfg), []
 
+    def window(self, tid, goal=False):
+        """First authenticated user and a bounded newest suffix for tasks.
+        For summaries keep only a bounded prefix and report lower bounds."""
+        if not self.exists(tid):
+            return []
+        out, bad, cut = [], 0, False
+        path = self._path(tid)
+        try:
+            for raw in vault.newest_sealed_records(path, self.dk, "thread", tid, newest=False):
+                if raw is None:
+                    cut = True
+                    break
+                try:
+                    m = json.loads(raw) if raw else None
+                except (ValueError, RecursionError):
+                    m = None
+                if not isinstance(m, dict) or not isinstance(m.get("text"), str):
+                    bad += 1
+                    continue
+                if m.get("role") == "user" or (out and m.get("role") == "assistant"):
+                    out.append(m)
+                if len(out) == 64:
+                    cut = True
+                    break
+            if not out:
+                return []
+            if cut and goal:
+                tail = []
+                for raw in vault.newest_sealed_records(path, self.dk, "thread", tid):
+                    if raw is None or len(tail) >= 32:
+                        break
+                    try:
+                        m = json.loads(raw) if raw else None
+                    except (ValueError, RecursionError):
+                        m = None
+                    if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str):
+                        tail.append(m)
+                    else:
+                        bad += 1
+                while tail and tail[-1]["role"] != "assistant":
+                    tail.pop()
+                out = out[:1] + tail[::-1]
+                print("! older task context omitted", file=sys.stderr)
+            if cut:
+                out[0]["limited"] = True
+            if bad:
+                skipped_line(path, tid, bad)
+            return out
+        except (OSError, vault.SealError):
+            log_exc("thread window refused")
+            return []
+
     def list_threads(self, n=5):
         """The newest n threads that hold a turn, kept or not:
         [{"id","ts","title","turns","kept"}]."""
         out = []
         for _, tid, kept in sorted(self._files(), reverse=True):
-            msgs = self.load(tid)
+            msgs = self.window(tid)
             users = [m for m in msgs if m["role"] == "user"]
             if not users:
                 continue
             out.append({"id": tid, "ts": users[0].get("ts", ""),
                         "title": _title(users[0]["text"]), "turns": len(users), "kept": kept})
+            if msgs[0].get("limited"):
+                out[-1]["limited"] = True
+                out[-1]["title"] += " (turn count limited)"
             if len(out) >= n:
                 break
         return out
@@ -466,6 +557,8 @@ class Store:
         if tid is not None:
             kp, rp = self._in(self.kdir, tid), self._in(self.tdir, tid)
             ink, inr = os.path.isfile(kp), os.path.isfile(rp)
+            if inr and not ink and not self.exists(tid):
+                raise KeepError("expired", "the thread has expired")
             if ink and inr:
                 raise KeepError("both", "thread %s is both kept and not: it is left as it is" % tid)
             if ink:
@@ -533,11 +626,19 @@ class Store:
         """Delete regular threads untouched for more than SPARK_HISTORY
         days. A kept thread is never looked at."""
         try:
-            cutoff = time.time() - cfg.history * 86400
-            for name in os.listdir(self.tdir):
-                p = os.path.join(self.tdir, name)
-                if name.endswith(".sealed") and os.path.getmtime(p) < cutoff:
-                    os.remove(p)
+            if cfg.history <= 0:
+                return
+            with _directory_lock(self.tdir):
+                for name in os.listdir(self.tdir):
+                    if name.endswith(".sealed") and valid_id(name[:-7]):
+                        path = os.path.join(self.tdir, name)
+                        try:
+                            info = os.lstat(path)
+                            if (stat.S_ISREG(info.st_mode) and info.st_mtime < time.time() - cfg.history * 86400
+                                    and os.lstat(path) == info):
+                                os.unlink(path)
+                        except OSError:
+                            continue
         except OSError:
             pass
 
@@ -745,9 +846,14 @@ def kept_count():
     return local_store().kept_count()
 
 
-def history(tid):
-    """The thread as chat messages [{"role","content"}], capped."""
-    return local_store().history(tid)
+def history(tid, origin=None):
+    """Explicit editor threads and line continuation have distinct authority."""
+    return local_store().history(tid, origin)
+
+
+def task_window(tid):
+    st = local_store()
+    return st.window(tid, goal=True) if isinstance(st, Store) else []
 
 
 def text_sha(data):
@@ -763,7 +869,7 @@ def same_text(tid, sha):
     text again rides as the words alone, a changed one is sent again,
     labelled as it is now."""
     st = local_store()
-    if not tid or not isinstance(st, Store):
+    if not tid or not isinstance(st, Store) or not st.exists(tid):
         return False
     try:
         for rec in vault.newest_sealed_records(st._path(tid), st.dk, "thread", tid, newest=False):
@@ -812,7 +918,7 @@ def _peer_req(cfg, method, path, body=None):
     try:
         req = urllib.request.Request(url, data=data, headers=headers)
         with wire.open_request(req, 5, forge=True) as r:
-            return r.status, json.load(r)
+            return r.status, json.loads(wire.read_body(r, bounded.HISTORY_BYTES, 5))
     except Exception:
         return 0, None
 
@@ -844,7 +950,9 @@ def peer_newest(cfg, head=None):
     if not head or not head[0]:
         return None
     tid = head[0]
-    st, d = _peer_req(cfg, "GET", "/api/threads/%s" % tid)
+    if not valid_id(tid):
+        return None
+    st, d = _peer_req(cfg, "GET", "/api/threads/%s?context=line" % tid)
     if st != 200 or not d:
         return None
     msgs = [{"role": m["role"], "content": m["text"]}
@@ -916,9 +1024,30 @@ def list_threads(n=5):
     return local_store().list_threads(n)
 
 
+def recall_epoch():
+    """A clear invalidates every already-open readline snapshot."""
+    try:
+        return os.stat(os.path.join(state_dir(), "history-cleared")).st_mtime_ns
+    except OSError:
+        return 0
+
+
 def clear():
-    """Remove every regular thread; how many. A kept thread stays."""
-    return local_store().clear()
+    """Remove regular threads and both forms of prompt recall."""
+    from . import CHAT_HISTORY_FILE
+    st = local_store()
+    root = state_dir()
+    with _directory_lock(root):
+        vault.write_private(os.path.join(root, "history-cleared"), b"")
+        paths = [CHAT_HISTORY_FILE]
+        if isinstance(st, Store):
+            paths.append(os.path.join(os.path.dirname(st.tdir), "chat-history"))
+        for path in paths:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        return st.clear()
 
 
 def prune(cfg):
@@ -939,7 +1068,7 @@ def _drop_stale_headers(tdir):
                 continue
             p = os.path.join(tdir, n)
             try:
-                if os.path.getmtime(p) >= cutoff or os.path.getsize(p) > 200:
+                if not _current(p) or os.path.getmtime(p) >= cutoff or os.path.getsize(p) > 200:
                     continue
                 with open(p, encoding="utf-8", errors="replace") as f:
                     lines = [l for l in f.read().splitlines() if l.strip()]
@@ -952,22 +1081,14 @@ def _drop_stale_headers(tdir):
 
 
 def prune_stores(cfg, keys):
-    """The FORGE's prune: the box account's store and every named user's
-    whose data key the server holds ({name: dk} -- a session or a cached
-    bearer). A named store with no key in memory is skipped and counted
-    (returned); its header-only leftovers still go, aged a day, because
-    the header is plaintext."""
+    """Expire by metadata alone, even when no session holds a data key."""
     from . import users
     local_store().prune(cfg)
     own = users.account()[0]
     skipped = 0
     for name in users.list_users():
         if name != own:
-            dk = keys.get(name)
-            if dk is not None:
-                store_for(name, dk).prune(cfg)
-            else:
-                skipped += 1
+            store_for(name, keys.get(name)).prune(cfg)
         _drop_stale_headers(os.path.join(users.user_dir(name), "threads"))
     return skipped
 
@@ -1161,7 +1282,7 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
     if line is None:
         line = " ".join(["@" + f for f in files] + ([text] if text else []))
     st = store if store is not None else local_store(provision=cfg.history > 0)
-    if thread is None:
+    if thread is None or not st.exists(thread):
         thread = st.new_thread(cfg)
     # no thread keeps this conversation (history off, a client not logged
     # in): the chat's own turns in memory are what it goes on with
@@ -1225,15 +1346,18 @@ def _chat_history_lines():
     """The prompt lines of earlier chats, decrypted from the account's
     sealed chat-history; the pre-v1.4 plaintext file is the fallback
     until the first sealed write removes it."""
-    from . import CHAT_HISTORY_FILE, users
+    from . import CHAT_HISTORY_FILE, config, users
     try:
+        days = config.load().history
         name, token = users.account()
         if name and users.exists(name):
             path = os.path.join(users.user_dir(name), "chat-history")
             dk = users.account_key((name, token))
-            if dk and os.path.isfile(path):
+            if dk and _current(path, days):
                 recs = vault.read_sealed(path, dk, "chathist", name)
                 return recs[0].decode("utf-8", "replace").splitlines() if recs else []
+        if not _current(CHAT_HISTORY_FILE, days):
+            return []
         with open(CHAT_HISTORY_FILE, encoding="utf-8", errors="replace") as f:
             return [ln for ln in f.read().splitlines() if ln]
     except (OSError, vault.SealError):
@@ -1241,7 +1365,16 @@ def _chat_history_lines():
     return []
 
 
-def _write_chat_history(readline):
+def _write_chat_history(readline, epoch=None):
+    try:
+        with _directory_lock(state_dir()):
+            if epoch is None or epoch == recall_epoch():
+                _save_recall(readline)
+    except OSError:
+        log_exc("chat history")
+
+
+def _save_recall(readline):
     """The newest 500 prompt lines, sealed into the account's store; the
     legacy plaintext file is removed once the sealed copy is written --
     no plaintext of what you typed ever touches the disk again."""
@@ -2470,9 +2603,7 @@ def cmd_chat(args):
             say("%s chat -- no thread %s: spark history lists them" % (MARK, picked))
             return 2
     else:
-        # `more`: go on with the newest -- with history off, the newest
-        # kept thread, the one kind a turn still lands on
-        thread = last_thread(kept_only=cfg.history <= 0)
+        thread = last_thread() if cfg.history > 0 else None
     if args:
         words, paths = refs(args)
         return cli._stream("chat", " ".join(words), paths, thread=thread, cps=REVEAL[0])
@@ -2486,6 +2617,7 @@ def cmd_chat(args):
         except ImportError:
             readline = None
         if readline and hist_on:
+            epoch = recall_epoch()
             readline.set_history_length(500)
             for ln in _chat_history_lines():
                 readline.add_history(ln)
@@ -2578,5 +2710,5 @@ def cmd_chat(args):
         if keys:
             keys.close()
         if readline and hist_on:
-            _write_chat_history(readline)
+            _write_chat_history(readline, epoch)
     return 0

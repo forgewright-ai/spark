@@ -90,6 +90,8 @@ def main():
                 for _ in range(pairs):
                     f.write(pair)
             measure("history", path, lambda: st.history(tid))
+            measure("summary", path, lambda: st.list_threads())
+            measure("task", path, lambda: st.window(tid, goal=True))
     return 0
 
 

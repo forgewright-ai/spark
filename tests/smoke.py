@@ -10512,14 +10512,14 @@ def main():
              "help names spark clear --history, never the older spelling", out + out2)
         rc, out, _ = spark("chat", "count", extra={"SPARK_HISTORY": "off"})
         rc2, out2, _ = spark("chat", "count", extra={"SPARK_HISTORY": "off"})
-        t.ok(rc == 0 and out.strip() == "* 4" and out2.strip() == "* 6" and sorted(os.listdir(kdir)) == kept0
+        t.ok(rc == 0 and out.strip() == "* 2" and out2.strip() == "* 2" and sorted(os.listdir(kdir)) == kept0
              and not os.listdir(tdir()),
-             "SPARK_HISTORY=off: chat goes on with the kept thread, its turns land, the prune leaves it", out + out2)
+             "SPARK_HISTORY=off: no implicit kept continuation, both chats stay private", out + out2)
         with open(kdir + "/zz-made-by-a-program.sealed", "w") as f:
             f.write("spark-sealed-v1 thread zz-made-by-a-program\n")
         os.chmod(kdir + "/zz-made-by-a-program.sealed", 0o600)
         rc, out, _ = spark("line", stdin="?? count")
-        t.ok(rc == 0 and out.splitlines() == ["answer", "8"],
+        t.ok(rc == 0 and out.splitlines() == ["answer", "4"],
              "?? goes on with the kept thread, past a newer file that is a header alone", out)
         os.remove(kdir + "/zz-made-by-a-program.sealed")
         rc, out, err = spark("chat", stdin="/keep off\n/keep off\n:q\n")

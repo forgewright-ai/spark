@@ -17,7 +17,7 @@ import json
 import os
 import time
 
-from . import MARK, log_exc, page, say, vault
+from . import MARK, bounded, log_exc, page, say, vault
 
 FILE = "audit"
 KIND = "audit"
@@ -54,7 +54,15 @@ def record(action, ip="cli", **fields):
         path, dk, name = st
         from . import users
         users.make_dirs(name)
-        vault.append_sealed(path, dk, KIND, name, json.dumps(rec, sort_keys=True).encode("utf-8"))
+        from . import forge
+        with forge._directory_lock(os.path.dirname(path)):
+            if os.path.exists(path) and os.path.getsize(path) >= bounded.HISTORY_BYTES // 2:
+                # Validate before rotating. Keep the preceding segment too.
+                for raw in vault.newest_sealed_records(path, dk, KIND, name):
+                    if not raw:
+                        return NO_OPEN
+                os.replace(path, path + ".previous")
+            vault.append_sealed(path, dk, KIND, name, json.dumps(rec, sort_keys=True).encode("utf-8"))
         return ""
     except (OSError, vault.SealError):
         log_exc("audit")
@@ -68,21 +76,25 @@ def records(n=DEFAULT_N):
     if st is None:
         raise Refused(NO_STORE)
     path, dk, name = st
-    if not os.path.isfile(path):
-        return []
-    try:
-        recs = vault.read_sealed(path, dk, KIND, name)
-    except (OSError, vault.SealError):
-        raise Refused(NO_OPEN)
     out = []
-    for raw in recs[-n:] if n > 0 else recs:
-        try:
-            d = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        if isinstance(d, dict):
-            out.append(d)
-    return out
+    try:
+        for segment in (path, path + ".previous"):
+            if not os.path.isfile(segment):
+                continue
+            for raw in vault.newest_sealed_records(segment, dk, KIND, name):
+                if raw is None:
+                    raise Refused("older audit records exceed the read limit")
+                if raw is False:
+                    raise Refused(NO_OPEN)
+                rec = json.loads(raw)
+                if not isinstance(rec, dict):
+                    raise Refused(NO_OPEN)
+                out.append(rec)
+                if len(out) == n:
+                    return out[::-1]
+    except (OSError, ValueError, RecursionError, vault.SealError):
+        raise Refused(NO_OPEN)
+    return out[::-1]
 
 
 def line(rec, porcelain=False):

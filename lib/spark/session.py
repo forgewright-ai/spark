@@ -72,6 +72,8 @@ def record(cfg, **fields):
 
 def prune(cfg):
     """Delete turn files older than SPARK_HISTORY days."""
+    if cfg.history <= 0:
+        return
     try:
         cutoff = time.time() - cfg.history * 86400
         for name in os.listdir(TURNS_DIR):
@@ -98,13 +100,17 @@ def recent_turns(n=8):
     """Newest complete objects first; one bounded suffix budget across all days."""
     out = []
     budget = bounded.HISTORY_BYTES
-    if n <= 0:
+    from . import config
+    cfg = config.load()
+    if n <= 0 or cfg.history <= 0:
         return out
     try:
         names = sorted(x for x in os.listdir(TURNS_DIR) if x.endswith(".jsonl"))
     except OSError:
         return out
     for name in reversed(names):
+        if not forge._current(os.path.join(TURNS_DIR, name), cfg.history):
+            continue
         if budget <= 0:
             break
         try:

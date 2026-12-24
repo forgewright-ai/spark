@@ -1357,7 +1357,7 @@ def _cmd_line(args):
     if more and cfg.client and not bench:
         head = forge.peer_head(cfg)
         mine = forge.line_mine(head)
-        history = forge.history(mine) if mine else []
+        history = forge.history(mine, origin="") if mine else []
         got = None if history else forge.peer_newest(cfg, head)
         if got:
             thread, history = got

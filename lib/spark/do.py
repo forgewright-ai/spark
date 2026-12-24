@@ -335,7 +335,7 @@ def conclusion_check(thread, reply, history=None):
     if reply.get("kind") != "done":
         return []
     if history is None:
-        msgs = [m["text"] for m in forge.load(thread) if m.get("role") == "user"]
+        msgs = [m["text"] for m in forge.task_window(thread) if m.get("role") == "user"]
     else:
         msgs = [m["content"] for m in history if m.get("role") == "user"]
     return unchecked(reply.get("hint", ""), msgs)
@@ -565,7 +565,7 @@ def _thread_messages(thread):
         return []
     return [{"role": m["role"], "content": persona.user_message(m["text"], m.get("cwd") or "")
              if m["role"] == "user" else m["text"]}
-            for m in forge.load(thread) if m["role"] in ("user", "assistant")]
+            for m in forge.task_window(thread) if m["role"] in ("user", "assistant")]
 
 
 def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=False):
