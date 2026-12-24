@@ -11,7 +11,7 @@ import os
 import re
 
 from . import REPO, STATE_DIR, run, state_dir
-from . import vault
+from . import bounded, vault
 
 
 def _git_dir():
@@ -136,8 +136,7 @@ def version():
         return "dev"          # no checkout, or a branch with no commit yet
     path = os.path.join(STATE_DIR, "version")
     try:
-        with open(path, encoding="utf-8") as f:
-            cached = json.load(f)
+        cached = bounded.cached_object(path)
         if isinstance(cached, dict) and cached.get("sha") == sha and isinstance(cached.get("v"), str) and cached["v"]:
             return cached["v"]
     except (OSError, ValueError, KeyError):

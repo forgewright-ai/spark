@@ -77,7 +77,8 @@ def _warm(cfg, url):
     """Load every served role now (the router loads on first use) and say
     which answered: `warm   spark, ember`."""
     warmed = _warming(cfg, url)
-    say("warm   " + (", ".join(warmed) if warmed else "none loaded yet"))
+    say("warm   " + (", ".join(warmed) if warmed else "no model confirmed"))
+    return bool(warmed)
 
 
 def _warm_when_up(cfg, server):
@@ -97,8 +98,7 @@ def _warm_when_up(cfg, server):
             model = engine.measured_file(cfg)
             if model and time.monotonic() - t0 >= 1:
                 engine.record_load(model, time.monotonic() - t0)
-            _warm(cfg, url)
-            return 0
+            return 0 if _warm(cfg, url) else 1
         try:
             os.kill(server, 0)
         except ProcessLookupError:           # the server this waits for has exited
@@ -298,7 +298,12 @@ def _start_locked(cfg, host, url):
     except OSError as e:
         return _die("cannot start the engine: %s" % e.strerror)
     pid = child.pid
-    engine.write_serve_url(url)
+    try:
+        engine.write_serve_url(url)
+    except OSError:
+        engine.abandon_start(child)
+        engine.forget()
+        return _die("could not record the engine address -- startup stopped")
 
     class Exited(Exception):
         pass
@@ -561,12 +566,14 @@ def main(sub, args):
     word, rest = (args[0], args[1:]) if args else ("status", [])
     if word == "status":
         return cmd_show()
-    if word in ("on", "off", "share"):
+    if word in ("on", "off", "share", "--host"):
         # Manager children take launch_lock independently. Serialize the
         # public switches across token creation, unit handoff and page start.
         from . import site
         try:
             with engine.launch_lock(".switch"):
+                if word == "--host":
+                    return cmd_serve(args)
                 return {"on": cmd_on, "off": cmd_off, "share": site.cmd_share}[word](rest)
         except engine.EngineError as e:
             return _refuse(str(e)) if e.code == 2 else _die(str(e))
@@ -583,7 +590,7 @@ def main(sub, args):
     if word == "--audit":
         from . import audit
         return audit.cmd_audit(rest)
-    if word in ("--foreground", "--warm-when-up", "--host"):
+    if word in ("--foreground", "--warm-when-up"):
         return cmd_serve(args)
     say("%s serve -- no word %s; spark serve -h lists them" % (MARK, word))
     return 2

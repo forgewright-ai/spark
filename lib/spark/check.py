@@ -23,7 +23,7 @@ import tempfile
 import time
 
 from . import distro, init_shape, is_wsl, runit_live  # noqa: E402  (the OS facts, beside os_pretty)
-from . import vault
+from . import bounded, vault
 from . import (ALERT_FILE, BIN_DIR, CACHE_DIR, CHECK_HISTORY, CHECK_JSON, CHECK_LOCK, HOME, IS_MAC, MARK, OS, REPO,
                STATE_DIR, config, glyph, log_exc, packages, page, run, say, state_dir, version)
 
@@ -106,11 +106,21 @@ class Ctx:
         path = os.path.join(CACHE_DIR, key + ".json")
         if not self.fresh:
             try:
-                with open(path, encoding="utf-8") as f:
-                    d = json.load(f)
-                if isinstance(d, dict) and isinstance(d.get("t"), (int, float)) and 0 <= time.time() - d["t"] < ttl:
-                    return d["v"]
-            except (OSError, ValueError, KeyError):
+                d = bounded.cached_object(path)
+                if type(d.get("t")) in (int, float) and 0 <= time.time() - d["t"] < ttl:
+                    value = d["v"]
+                    if key == "brain":
+                        if (isinstance(value, list) and len(value) == 2 and isinstance(value[1], str)
+                                and (value[0] is None or isinstance(value[0], str))):
+                            return value
+                    elif key == "hardening":
+                        if (isinstance(value, dict) and isinstance(value.get("gates"), list)
+                                and all(isinstance(g, list) and len(g) == 3 and isinstance(g[1], bool)
+                                        for g in value["gates"])):
+                            return value
+                    elif key not in ("pending", "security") or type(value) is int or (key == "security" and value is None):
+                        return value
+            except (KeyError, OverflowError):
                 pass
         v = fn()
         try:

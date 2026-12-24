@@ -27,15 +27,7 @@ def _hash_file(path):
 
 
 def _load_cache():
-    try:
-        with bounded.regular(VERIFY_JSON, nofollow=True) as f:
-            raw = f.read(bounded.HISTORY_BYTES + 1)
-            if len(raw) > bounded.HISTORY_BYTES:
-                return {}
-            data = json.loads(raw)
-            return data if isinstance(data, dict) else {}
-    except (OSError, ValueError, RecursionError):
-        return {}
+    return bounded.cached_object(VERIFY_JSON)
 
 
 def _save_cache(cache):

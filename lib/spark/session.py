@@ -286,7 +286,7 @@ class Session:
 
     def protected(self, messages):
         """Apply the same holding policy to replay, new input and the system prefix."""
-        if self.mode not in ("line", "do", "chat", "read", "explain"):
+        if self.mode not in ("line", "do", "chat", "answer", "read", "explain"):
             return messages
         out = []
         for message in messages:

@@ -1,5 +1,6 @@
 """Bounded context reads. Whole-document readers deliberately stay separate."""
 import errno
+import json
 import os
 import stat
 from contextlib import contextmanager
@@ -29,6 +30,20 @@ def regular(path, nofollow=False):
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def cached_object(path):
+    """A small local JSON cache. Missing or malformed is a miss."""
+    try:
+        with regular(path, nofollow=True) as f:
+            raw = f.read(HISTORY_BYTES + 1)
+        if len(raw) <= HISTORY_BYTES:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
 
 
 def newest_lines(f, start=0, budget=HISTORY_BYTES):

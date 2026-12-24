@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 
 from . import BRAIN_CACHE, EMBER_TOKEN_FILE, IS_MAC, SERVE_URL_FILE, SHARE_TOKEN, SHARE_URL, STATE_DIR, TOKEN_FILE, debug, forge_url, run, state_dir
-from . import vault
+from . import bounded, vault
 from . import text as textmod
 from . import tls
 
@@ -691,8 +691,7 @@ def _valid_cache(d, key):
 
 def _read_cache(key):
     try:
-        with open(BRAIN_CACHE, encoding="utf-8") as f:
-            d = json.load(f)
+        d = bounded.cached_object(BRAIN_CACHE)
         if _valid_cache(d, key):
             return Brain(d["url"], d["model"], bool(d.get("forge")))
     except (OSError, ValueError, KeyError):
@@ -714,8 +713,7 @@ def brain_roles(cfg, url=None, forge=None):
     """{role: model file stem} of the cached brain, {} when unknown. The
     turn log records the model that answered, not the brain's default."""
     try:
-        with open(BRAIN_CACHE, encoding="utf-8") as f:
-            d = json.load(f)
+        d = bounded.cached_object(BRAIN_CACHE)
         if (_valid_cache(d, _cache_key(cfg, candidates(cfg))) and (url is None or d["url"] == url)
                 and (forge is None or forge == d["forge"])):
             return d.get("roles") or {}

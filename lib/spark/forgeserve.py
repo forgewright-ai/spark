@@ -1076,6 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method):
         t0 = time.time()
         self._status = 0
+        self._audit_failed = False
         self.role, self.user, self.dk = "", "", None
         parts = urllib.parse.urlsplit(self.path)
         path, self.query = parts.path, urllib.parse.parse_qs(parts.query)

@@ -799,7 +799,7 @@ def own_secrets():
         SHARE_TOKEN,                # /etc/spark/token: a shared engine's copy
         ACCOUNT_KEY_FILE,           # this login's unwrapped data key
     )
-    values = {users.account()[1]}   # the account file's token: who this machine acts as
+    values = {users.account()[1], os.environ.get("SPARK_API_KEY", ""), os.environ.get("SPARK_FORGE_TOKEN", "")}   # the account file's token: who this machine acts as
     for f in files:
         try:
             with open(f, encoding="utf-8", errors="replace") as fh:
@@ -820,10 +820,15 @@ def hold(text, command=""):
     match = FEEDBACK_HEAD.match(text)
     if not command and match:
         command = match.group(1)
+    exact = own_secrets()
     if _checksum_tool(command):
-        seen = CHECKSUM_LINE.sub(lambda m: ("-" * len(m.group(1)) if len(m.group(1)) in DIGEST_LENGTHS
-                                            else m.group(1)) + m.group(2), text)
-    spans, names = textmod.held_spans(seen, exact=own_secrets())
+        def digest(m):
+            value = m.group(1)
+            if len(value) in DIGEST_LENGTHS and not any(secret in value for _, secret in exact):
+                value = "-" * len(value)
+            return value + m.group(2)
+        seen = CHECKSUM_LINE.sub(digest, text)
+    spans, names = textmod.held_spans(seen, exact=exact)
     return (textmod.hold_spans(text, spans) if spans else text), len(spans), names
 
 

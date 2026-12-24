@@ -1013,8 +1013,22 @@ def spawn_locked(cfg, host):
                              stdout=log, stderr=log, start_new_session=True)
     finally:
         os.close(log)
-    write_pidfile(p.pid)
+    try:
+        write_pidfile(p.pid)
+    except OSError:
+        abandon_start(p)
+        raise
     return p
+
+
+def abandon_start(child):
+    """Reap our direct child if publishing the launch failed."""
+    child.terminate()
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
 
 
 def exec_foreground(cfg, host):

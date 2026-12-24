@@ -233,6 +233,14 @@ class Commands(unittest.TestCase):
         self.assertNotIn("Traceback", p.stdout)
         self.assertEqual(self.task()[-1]["rc"], 0)
 
+    def test_nested_cache(self):
+        state = Path(self.home, ".local/state/spark")
+        state.mkdir(parents=True)
+        for f in ("version", "brain"):
+            (state / f).write_text("[" * 3000 + "]" * 3000)
+        self.assertEqual(self.spark("ver").returncode, 0)
+        self.assertEqual(self.spark("brain").returncode, 0)
+
     def test_metadata_counts(self):
         self.task({"kind": "done", "hint": "nothing needed"})
         self.assertEqual(self.server.lookups, 1)
@@ -273,6 +281,9 @@ class Commands(unittest.TestCase):
             conf = root / ".config/spark/site.env"
             conf.parent.mkdir(parents=True, exist_ok=True)
             conf.write_text("SITE_SHARE=yes\n")
+            wrong = dict(env, SPARK_PORT=str(free_port()))
+            self.assertNotEqual(self.spark("serve", "share", "off", **wrong).returncode, 0)
+            self.assertEqual(token.read_text().strip(), old)
             p = self.spark("serve", "share", "off", **env)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertEqual(access(old), 401)
@@ -381,6 +392,17 @@ class Responses(unittest.TestCase):
             srv.request("tools/call", {}, 0.01)
         self.assertEqual(srv.send.call_count, 2)
         self.assertNotIn("accept", str(srv.send.call_args_list))
+
+    def test_pid_publication(self):
+        child = Mock()
+        with patch.object(engine, "_rotate_log"), patch.object(engine.vault, "open_private",
+                side_effect=lambda *args: os.open(os.devnull, os.O_WRONLY)), \
+                patch.object(engine, "server_cmd", return_value=[]), patch.object(engine, "server_env"), \
+                patch.object(engine, "render_wrap"), patch.object(engine.subprocess, "Popen", return_value=child), \
+                patch.object(engine, "write_pidfile", side_effect=OSError("no space")), self.assertRaises(OSError):
+            engine.spawn_locked(Mock(), "127.0.0.1")
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once()
 
     def test_legacy_peer(self):
         from spark import forge

@@ -479,6 +479,9 @@ def _unshare(cfg):
         pids = engine.server_pids(cfg.port)
         mine = engine.pidfile_pid()
         running = bool(pids)
+        if mine and mine not in pids:
+            say("! tracked engine is not on the configured port -- sharing may still be active")
+            return 1
         if running and (pids != [mine] or not host or not own_address(host)
                         or " --api-key-file %s " % TOKEN_FILE not in " " + engine.pid_cmdline(mine) + " "):
             say("! cannot confirm engine ownership -- sharing may still be active")
