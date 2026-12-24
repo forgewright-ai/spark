@@ -2012,7 +2012,8 @@ def clear_history():
     fd = _take_lock()
     try:
         had = os.path.lexists(CHECK_HISTORY)
-        _remove(CHECK_HISTORY)
+        if had:
+            os.remove(CHECK_HISTORY)
         return had
     finally:
         if fd is not None:

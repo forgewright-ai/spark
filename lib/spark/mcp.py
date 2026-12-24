@@ -1084,6 +1084,11 @@ def row_documents(srv):
         for row in doc["rows"]:
             if not isinstance(row, dict) or not isinstance(row.get("more", []), list):
                 raise Refused("%s: invalid target row -- not run" % srv.name)
+            if "children" in row:
+                child = row["children"]
+                if (depth or not isinstance(child, str) or not child.startswith(uri + "/")
+                        or not child[len(uri) + 1:] or any(c.isspace() or not c.isprintable() for c in child)):
+                    raise Refused("%s: invalid or unsupported child target -- not run" % srv.name)
             for call in ([row["tool"]] if "tool" in row else []) + row.get("more", []):
                 if (not isinstance(call, dict) or not isinstance(call.get("name"), str)
                         or not call["name"].strip() or not isinstance(call.get("arguments"), dict)
@@ -1093,9 +1098,8 @@ def row_documents(srv):
         yield doc
         if not depth:
             for row in doc["rows"]:
-                child = row.get("children") if isinstance(row, dict) else None
-                if isinstance(child, str) and child.startswith(uri + "/"):
-                    todo.append((child, 1))
+                if "children" in row:
+                    todo.append((row["children"], 1))
 
 
 def rows_of(srv):

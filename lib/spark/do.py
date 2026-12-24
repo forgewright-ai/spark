@@ -863,29 +863,20 @@ def negative(command, rc):
     return bool(words and words[0] in ("test", "[", "grep", "egrep", "fgrep", "diff", "cmp"))
 
 
-def _result(pending, command, rc, proof=False):
-    """A successful repeat verifies only that same action or condition."""
-    if rc == 0:
-        pending.pop(command, None)
+def _result(pending, command, rc, proof=False, key=None):
+    """Only the same action can repair an earlier failure. A successful
+    observation includes a negative predicate, but a proof must pass."""
+    if key is None:
+        key = command
+    was_proof = pending.get(key, (0, False))[1]
+    if rc == 0 or (not proof and not was_proof and negative(command, rc)):
+        pending.pop(key, None)
     elif proof or not negative(command, rc):
-        pending[command] = (rc, proof or pending.get(command, (0, False))[1])
+        pending[key] = (rc, proof or was_proof)
 
 
 def _unresolved(pending):
     return next((v for v in pending.values() if v[1]), next(iter(pending.values()), (0, False)))
-
-
-def page_status(history):
-    """The page reports raw step exits in feedback. Only its leading
-    envelope counts, never a status printed by the command itself."""
-    pending = {}
-    for message in history:
-        match = FEEDBACK_HEAD.match(message["content"]) if message["role"] == "user" else None
-        if match:
-            if len(match[2]) > 10:
-                return 1
-            _result(pending, match[1], int(match[2]))
-    return _unresolved(pending)[0]
 
 
 def read_only(command):

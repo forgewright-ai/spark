@@ -87,12 +87,16 @@ def prune(cfg):
 def clear():
     n = 0
     try:
-        for name in os.listdir(TURNS_DIR):
-            if name.endswith(".jsonl"):
+        names = os.listdir(TURNS_DIR)
+    except FileNotFoundError:
+        return 0
+    for name in names:
+        if name.endswith(".jsonl"):
+            try:
                 os.remove(os.path.join(TURNS_DIR, name))
                 n += 1
-    except OSError:
-        pass
+            except FileNotFoundError:
+                continue
     return n
 
 

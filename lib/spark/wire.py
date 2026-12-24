@@ -1346,6 +1346,12 @@ def chat_json(cfg, url, messages, schema, max_tokens=200, temperature=0.2, forge
     return _json_reply(cfg, url, body, max_tokens, timeout, forge)
 
 
+def check_envelope(reply):
+    """Provider failure takes precedence over any accompanying choices."""
+    if not isinstance(reply, dict) or "error" in reply or reply.get("type") == "error":
+        raise BrainError("bad", "the model server reported an error -- the answer above is incomplete")
+
+
 def check_finish(choice, structured=True):
     """An explicit failed generation outranks even a complete JSON delta."""
     reason = choice.get("finish_reason")
@@ -1501,8 +1507,7 @@ def _reply_lines(lines, url, wait, on_delta, json_ask):
                 # a proxy) that answered a streamed request in one piece
                 try:
                     d = json.loads(raw.decode("utf-8", errors="replace"))
-                    if "error" in d:
-                        raise BrainError("bad", "the model server reported an error")
+                    check_envelope(d)
                     choice = d["choices"][0]
                     check_finish(choice, json_ask)
                     msg = choice.get("message") or {}
@@ -1521,6 +1526,8 @@ def _reply_lines(lines, url, wait, on_delta, json_ask):
                         on_delta(text)
                 done = True
                 break
+            if line.startswith("event:") and line[6:].strip() == "error":
+                raise BrainError("bad", "the model server reported an error -- the answer above is incomplete")
             if not line.startswith("data:"):
                 continue
             sse = True
@@ -1534,8 +1541,7 @@ def _reply_lines(lines, url, wait, on_delta, json_ask):
                 continue
             if not isinstance(chunk, dict):
                 continue
-            if "error" in chunk or chunk.get("type") == "error":
-                raise BrainError("bad", "the model server reported an error -- the answer above is incomplete")
+            check_envelope(chunk)
             if "timings" in chunk:
                 timings = dict(timings_of(chunk), **({"finish": timings["finish"]} if "finish" in timings else {}))
             try:

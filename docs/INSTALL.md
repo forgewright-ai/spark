@@ -446,10 +446,15 @@ question.
 `spark history` lists past threads. `spark clear --history` forgets
 regular threads, turn files, chat prompt recall and check history.
 It leaves kept threads, saved files and memory alone. Turning history
-off stops automatic continuation. Explicitly selected kept threads
-still take new turns. See Retention in docs/REFERENCE.md.
-`spark user claim` moves chats from an
-older spark into your account.
+off stops automatic continuation and CLI chat selection. Kept API
+and editor threads still take new turns by ID. If clearing fails,
+check storage and retry. A partial clear can leave messages behind.
+See Retention in docs/REFERENCE.md.
+
+`spark user claim` moves older chats into your account. You can
+view and export earlier threads. Records without source attribution
+stay out of model requests, even on the original machine. Attach
+the file again or paste the text you want to share.
 
 `spark awaken` gives this machine a personality and a look. Nothing
 changes until you run it. It asks for a temperament: plain, warm,

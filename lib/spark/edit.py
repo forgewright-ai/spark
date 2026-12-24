@@ -651,7 +651,7 @@ def cmd_edit(args):
         elif history:
             previous = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user"), "")
             selected = "[selection starts]" in previous
-            context = "" if forge.same_text(tid, sha) and not selected else (
+            context = "" if forge.same_text(tid, sha, origin) and not selected else (
                 head + label.replace(":", ", as it is now:") + "\n" + forge.clip(data))
         else:
             context = _review_context(cfg, shell, data, opts["name"], head, label, answer=ans)

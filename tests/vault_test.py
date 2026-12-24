@@ -1005,7 +1005,8 @@ def test_bounded_context():
         reads.clear()
         with mock.patch.object(forge, "local_store", lambda: st):
             check("same_text stops at first user", forge.same_text(tid, "fixture"), True)
-        check("first-message comparison reads only its prefix", sum(reads) < 40000, True)
+            check("first-message comparison reads only its prefix", sum(reads) < 40000, True)
+            check("an equal legacy text is no permission to project it", forge.same_text(tid, "fixture", "here"), False)
 
         # A giant malformed line cannot force allocation/decryption past the
         # window. Its following orphan assistant is left out with it.

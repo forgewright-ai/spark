@@ -8,13 +8,15 @@
   pass as a successful run. Long tasks send the fitted conversation.
 - File follow-ups stay with their model address. Recognized secrets
   are held back from task feedback, chat, read, editor source
-  discussion and the prompt line.
+  discussion and the prompt line. Older messages without source
+  attribution stay available for local display and export only.
 - Expired threads stay out of new turns. Clearing history also clears
   prompt recall. Listing long threads and resuming tasks read less.
 - Sharing off rotates the managed key. The page releases a generation
   when a reader leaves before the model answers.
 - Tool target discovery follows provider pages. Timeouts, incomplete
-  caches and audit failures are reported.
+  caches and audit failures are reported. The page keeps actual
+  step results even with history off and warns of audit loss.
 
 ## v1.122
 

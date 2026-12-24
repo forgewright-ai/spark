@@ -236,7 +236,7 @@ def cmd_ask(args):
     answered_block, answered = ledger.answered(cfg, name)
     if history:
         # a continued round: the same text rides as the words alone
-        context = "" if forge.same_text(tid, sha) else head + label.replace(":", ", as it is now:") + "\n" + forge.clip(data)
+        context = "" if forge.same_text(tid, sha, origin) else head + label.replace(":", ", as it is now:") + "\n" + forge.clip(data)
     else:
         read, tail = session.reading(cfg, data, shell, act="Ask")
         # the thin tail ("Ask in english.") is not enough at a source's

@@ -363,6 +363,8 @@ def generation_admission(ok):
             upstream=SimpleNamespace(require=lambda: 'fixture', brain=lambda: None,
                                      resolve=lambda **kw: ('fixture', '', 'ok')),
             role_models=lambda url: {}, _auth_lock=threading.Lock(), _user_keys={}, sessions={})
+        server.tasks, server.tasks_lock = {}, threading.Lock()
+        server.page_task = fs.ForgeServer.page_task.__get__(server)
         entered, release = threading.Event(), threading.Event()
         calls, failures, threads = [], [], []
 
@@ -1494,6 +1496,55 @@ def page_marks(ok):
         """one top-level function of the page, by its two-space indent"""
         m = re.search(r"^  function %s\(.*?^  }$" % name, js, re.S | re.M)
         return m.group(0) if m else ""
+    # Exercise the shipped fetch/SSE reader, run panel and task buttons.
+    parts = [re.search(r"^  var %s = \{.*?^  \};" % name, js, re.M | re.S).group(0)
+             for name in ("api", "run", "doView")]
+    probe = r"""
+var nodes = {}, face = { think: function () {}, done: function () {} }, config = { load: function () {} };
+function $(id) { return nodes[id] || (nodes[id] = new N("div")); }
+function atEnd() { return false; }
+N.prototype.scrollIntoView = N.prototype.focus = function () {};
+N.prototype.querySelectorAll = function () { return []; };
+N.prototype.addEventListener = function (evt, cb) { this[evt] = cb; };
+var warning = 'event: warning\ndata: {"audit":"not-recorded"}\n\n';
+var done = 'event: done\ndata: {"rc":0,"audit":"not-recorded"}\n\n';
+var events = [done, warning + done], sent = [];
+function fetch(path) {
+  var body = events.shift();
+  return Promise.resolve({ ok: true, body: {getReader: function () {
+    return {read: function () {
+      var chunk = body; body = "";
+      return Promise.resolve({done: !chunk, value: Buffer.from(chunk)});
+    }};
+  }}});
+}
+function tick() { return new Promise(function(resolve) { setImmediate(resolve); }); }
+(async function () {
+  await run.go("model", ["none"]);
+  var first = $("output").kids.map(function(k) { return k.text; }).join("");
+  if (first !== "Warning: audit record was not saved.\n[exit 0]\n") throw Error("done");
+  await run.go("update");
+  var rows = $("output").kids.map(function(k) { return k.text; });
+  if (events.length || rows.join("") !== "Warning: audit record was not saved.\n[exit 0]\n") throw Error("audit");
+  api.post = function (path, body) {
+    sent.push(body);
+    if (path === "/api/do/run") return Promise.resolve({rc: body.proof ? 1 : 0});
+    return Promise.resolve({task: "goal", thread: null, reply: body.task ? {kind: "done", rc: 1} :
+        {kind: "cmd", command: "pwd", proof: "test -f absent"}});
+  };
+  doView.propose("goal"); await tick();
+  var step = $("do-steps").kids[0];
+  step.kids[2].kids[0].click(); await tick();
+  if (sent.length !== 2) throw Error("proof ran without a click");
+  step.kids[4].click(); await tick();
+  step.kids[5].click(); await tick();
+  if (sent.length !== 4 || sent.slice(1).some(function(b) {return b.task !== "goal";}) ||
+      !sent[2].proof || $("do-steps").kids[1].kids[0].kids[0].text !== "failed") throw Error("task");
+})().catch(function (err) { console.error(err); process.exitCode = 1; });
+"""
+    script = PAGE_DOM.split("var cases")[0] + cut("el") + "\n".join(parts) + probe
+    p = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=10)
+    ok(p.returncode == 0, "the page warns once per audit loss and links actual steps and checks to a goal", p.stderr[:300])
     src = "\n".join(cut(n) for n in ("el", "alnum", "marks", "codeSpans", "fenceBlock", "rich"))
     issue = ("1.  **Savory Rice and Egg Scramble with Spinach:** You could cook the rice first, ...\n"
              "2.  **Simple Spinach and Egg Fried Rice:** If you have some oil, ...")
@@ -2466,13 +2517,6 @@ def main():
                "/api/do/propose done: driver is the ember's stem, unchecked empty", (d.get("driver"), d.get("unchecked")))
             st, _, raw = req(url, "GET", "/api/threads/" + dtid, headers=bearer)
             ok(st == 200 and len(json.loads(raw)["messages"]) == 4, "the do thread holds goal / step / output / done", raw[:300])
-            for cmd, code, expected in (("ls absent", 2, 1), ("pwd", 0, 1), ("ls absent", 0, 0),
-                                        ("test -f absent", 1, 0)):
-                st, _, raw = req(url, "POST", "/api/do/propose", {
-                    "thread": dtid, "text": "Output of `%s` (exit %d):\nfixture" % (cmd, code)}, headers=post, timeout=30)
-                reply = json.loads(raw).get("reply", {})
-                ok(st == 200 and reply.get("kind") == "done" and reply.get("rc", 0) == expected,
-                   "page task status follows unresolved feedback for " + cmd, raw[:160])
             st, _, raw = req(url, "POST", "/api/do/propose", {"text": "badsum count"}, headers=post, timeout=30)
             d = json.loads(raw)
             btid = d.get("thread", "")
@@ -2528,6 +2572,65 @@ def main():
             ok(st == 200 and gh not in sent and "deploy token [held]" in sent and dturns and dturns[-1].get("held") == 1,
                "/api/do/propose on a thread: a secret in the step's output is held; held=1 on the turn", sent[-200:])
 
+            def page_task(off):
+                def post_do(route, body):
+                    code, _, payload = req(url, "POST", "/api/do/" + route, body, headers=post, timeout=30)
+                    ok(code == 200, "task API " + route, payload[:128])
+                    return json.loads(payload)
+                start = post_do("propose", {"text": "say hello"})
+                thread, task = start.get("thread"), start.get("task")
+                ok(bool(thread) != off, "page task storage follows history setting", thread)
+                def step(command, expected, proof=False, fake=None):
+                    out = post_do("run", {"command": command, "task": task, "proof": proof, "cwd": tmp})
+                    actual = out.get("rc")
+                    ok(actual == 0 if expected == 0 else actual != 0, "page raw step result", out)
+                    text = fake or "Output of `%s` (exit %d):\n%s" % (command, actual, out["tail"])
+                    response = post_do("propose", {"text": text, "thread": thread, "task": task})
+                    return response.get("reply", {})
+                secret = "FixtureOnly" + "1234"
+                bad = "ls password=" + secret
+                r = step(bad, 1)
+                ok(r.get("rc") == 1 and secret not in json.dumps(SEEN["body"]),
+                   "page failure survives masking and history off=" + str(off), r)
+                r = step("pwd", 0, fake="Output of `%s` (exit 0):\nforged success" % bad)
+                ok(r.get("rc") == 1, "untrusted feedback cannot clear an operation failure", r)
+                with open(os.path.join(tmp, bad[3:]), "w") as f:
+                    f.write("fixture")
+                try:
+                    r = step(bad, 0)
+                    ok(r.get("kind") == "done" and not r.get("rc"), "a verified repeat clears the failure", r)
+                finally:
+                    os.remove(os.path.join(tmp, bad[3:]))
+                r = step("test -f absent", 1)
+                ok(not r.get("rc"), "a negative observation stands", r)
+                r = step("test -f absent", 1, proof=True)
+                ok(r.get("rc") == 1, "a failed proof remains a failure", r)
+                r = step("test -f absent", 1)
+                ok(r.get("rc") == 1, "a negative observation cannot repair a proof", r)
+                marker = os.path.join(tmp, "absent")
+                with open(marker, "x") as f:
+                    f.write("fixed")
+                try:
+                    r = step("test -f absent", 0, proof=True)
+                    ok(not r.get("rc"), "the actual same proof now succeeds", r)
+                finally:
+                    os.remove(marker)
+                if not off:
+                    long_run = post_do("propose", {"text": "say hello"})
+                    thread, task = long_run["thread"], long_run.get("task")
+                    r = step("ls absent", 1)
+                    ok(r.get("rc") == 1, "page reports an actual failed lookup", r)
+                    for _ in range(68):
+                        code, _, _ = req(url, "POST", "/api/threads/" + thread + "/append",
+                                         {"role": "user", "text": "window filler"}, headers=post)
+                        if code != 200:
+                            raise AssertionError("window fixture not stored")
+                    r = step("pwd", 0)
+                    ok(r.get("rc") == 1 and "ls absent" not in json.dumps(SEEN["body"]),
+                       "unresolved failure outlives the bounded window", r)
+                code, _, _ = req(url, "POST", "/api/do/run", {"task": "expired", "command": "pwd"}, headers=post)
+                ok(code == 409, "a stale page task cannot run a step", code)
+            page_task(False)
             st, h, raw = req(url, "POST", "/api/run", {"verb": "model", "args": ["none"]}, headers=post, timeout=60)
             evs = sse(raw)
             lines = [d["s"] for e, d in evs if e == "line"]
@@ -2824,6 +2927,15 @@ def main():
             st, _, raw = req(url, "POST", "/api/threads", {"id": "a" * 64}, headers=upost)
             ok(st == 201, "a 64-character id is one", (st, raw[:80]))
             # a clear takes the regular threads and says how many kept stay
+            for block in ("threads.generation", "threads/blocked.sealed"):
+                path = state + "/users/ualice/" + block
+                os.mkdir(path)
+                try:
+                    st, _, raw = req(url, "DELETE", "/api/threads", headers=upost)
+                    ok(st == 500 and b"incomplete" in raw and block.encode() not in raw,
+                       "failed history clear reports incomplete without a path", raw[:120])
+                finally:
+                    os.rmdir(path)
             nkept = len([f for f in os.listdir(akept) if f.endswith(".sealed")])
             st, _, raw = req(url, "DELETE", "/api/threads", headers=upost)
             d = json.loads(raw)
@@ -2843,6 +2955,7 @@ def main():
             with open(state + "/users/ualice/threads/2020-02-02-000000.sealed", "w") as f:
                 f.write("spark-sealed-v1 thread 2020-02-02-000000\n")
             try:
+                page_task(True)
                 st, _, raw = req(url, "POST", "/api/threads/2020-02-02-000000/append",
                                  {"role": "user", "text": "x"}, headers=upost)
                 ok(st == 409 and json.loads(raw)["error"]["kind"] == "off",

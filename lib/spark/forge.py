@@ -169,6 +169,11 @@ def _authorized(recs, origin):
         return recs
     out, withheld = [], False
     for m in recs:
+        # Older releases recorded neither attachments nor dependencies.
+        # Require positive provenance on each record, even a suffix whose
+        # original user or attachment has been trimmed from this window.
+        if m.get("context_version") != 1:
+            continue
         if m["role"] == "user":
             withheld = bool(_source(m) or "source_origin" in m or m.get("text_sha")) and (
                 not origin or m.get("source_origin") != origin)
@@ -211,11 +216,17 @@ def said_history(said, origin=None, grounded=None):
     """This chat's own turns (SAID, in memory) as chat messages, capped
     as a thread's are: what a turn goes on with when no thread keeps the
     conversation -- history off, or a client not logged in yet."""
-    return _fit([m for m in said if m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str)], origin, grounded)
+    return _fit([dict(m, context_version=1) for m in said if m.get("role") in ("user", "assistant")
+                 and isinstance(m.get("text"), str)], origin, grounded)
 
 
 class _ThreadId(str):
-    """Carry the regular history generation across a pending request."""
+    """Pin the actual file across a pending request. A rename preserves
+    it. Even immediate re-creation cannot recycle an open inode."""
+    fd = None
+
+    def matches(self, path):
+        return self.fd is not None and os.path.samestat(os.fstat(self.fd), os.lstat(path))
 
 
 class Store:
@@ -237,13 +248,17 @@ class Store:
             return b""
 
     def bind(self, tid):
-        if isinstance(tid, _ThreadId) or not tid or self.is_kept(tid):
+        import weakref
+        if isinstance(tid, _ThreadId) or not valid_id(tid):
             return tid
         bound = _ThreadId(tid)
         try:
-            bound.generation = self._generation()
+            path, kept = self._where(tid)
+            bound.generation = None if kept else self._generation()
+            bound.fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            weakref.finalize(bound, os.close, bound.fd)
         except OSError:
-            bound.generation = None
+            pass
         return bound
 
     def _dir(self, kept=False):
@@ -328,7 +343,7 @@ class Store:
         if not valid_id(tid):
             return None
         if self.is_kept(tid):
-            return tid if self.exists(tid) else None
+            return self.bind(tid) if self.exists(tid) else None
         if cfg.history <= 0:
             return None
         try:
@@ -427,16 +442,20 @@ class Store:
             return False
         d = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "role": role, "text": text}
         d.update(fields)
+        d["context_version"] = 1
         if isinstance(text, str) and not _task:
             d["text"] = textmod.hold_secrets(text)[0]
         try:
-            self._dir(kept)
-            with _directory_lock(os.path.dirname(path)):
+            with _directory_lock(self._dir()):
+                path, kept = self._where(tid)
                 current = _current(path, None if kept else cfg.history)
                 if current is False:
                     return False
-                if isinstance(tid, _ThreadId) and (not current or (not kept and tid.generation != self._generation())):
-                    return False
+                if isinstance(tid, _ThreadId):
+                    if not current or not tid.matches(path):
+                        return False
+                    if not kept and tid.generation is not None and tid.generation != self._generation():
+                        return False
                 if not current and not kept and self._generation():
                     return False
                 vault.append_sealed(path, self.dk, "thread", tid,
@@ -577,6 +596,13 @@ class Store:
         return len(self._files(kept_only=True))
 
     def keep(self, tid=None):
+        try:
+            with _directory_lock(self._dir()):
+                return self._keep(tid)
+        except OSError:
+            raise KeepError("store", "the thread could not be kept")
+
+    def _keep(self, tid):
         """Make a thread kept, with no model turn: (id, created). No id
         mints a timestamp one, header only; a new id is made header only;
         a regular thread is moved (a rename: the same header, so every
@@ -625,6 +651,13 @@ class Store:
             raise KeepError("store", "the thread could not be kept -- see state/debug.log")
 
     def unkeep(self, tid):
+        try:
+            with _directory_lock(self._dir()):
+                return self._unkeep(tid)
+        except OSError:
+            raise KeepError("store", "the thread could not be let go")
+
+    def _unkeep(self, tid):
         """A kept thread back among the regular ones (a rename), where
         SPARK_HISTORY ages it like any other. True when it moved, False
         when it was not kept; KeepError both or store."""
@@ -647,14 +680,15 @@ class Store:
         """Remove every regular thread; how many. A kept thread stays."""
         n = 0
         try:
-            with _directory_lock(self.tdir):
-                vault.write_private(self.tdir + ".generation", os.urandom(32))
-                for name in os.listdir(self.tdir):
-                    if name.endswith(".sealed"):
-                        os.remove(os.path.join(self.tdir, name))
-                        n += 1
-        except OSError:
-            pass
+            os.lstat(self.tdir)
+        except FileNotFoundError:
+            return 0
+        with _directory_lock(self.tdir):
+            vault.write_private(self.tdir + ".generation", os.urandom(32))
+            for name in os.listdir(self.tdir):
+                if name.endswith(".sealed"):
+                    os.remove(os.path.join(self.tdir, name))
+                    n += 1
         return n
 
     def prune(self, cfg):
@@ -838,7 +872,8 @@ def open_thread(cfg, tid):
     (the editor's `--thread`). None when history is off, unless the
     thread is kept."""
     if cfg.history <= 0:
-        return tid if local_store().is_kept(tid) else None
+        st = local_store()
+        return st.bind(tid) if st.is_kept(tid) else None
     return local_store(provision=True, cfg=cfg).open_thread(cfg, tid)
 
 
@@ -898,7 +933,7 @@ def text_sha(data):
     return hashlib.sha256(data.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def same_text(tid, sha):
+def same_text(tid, sha, origin=None):
     """True when the thread's first user message carried a text of this
     sha. The rule every grounded contract's --thread follows: the same
     text again rides as the words alone, a changed one is sent again,
@@ -917,7 +952,7 @@ def same_text(tid, sha):
             except (ValueError, RecursionError):
                 continue
             if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("text"), str):
-                return m.get("text_sha") == sha
+                return bool(_authorized([m], origin)) and m.get("text_sha") == sha
     except (OSError, vault.SealError):
         pass
     return False
@@ -988,7 +1023,8 @@ def peer_newest(cfg, head=None):
     if not valid_id(tid):
         return None
     st, d = _peer_req(cfg, "GET", "/api/threads/%s?context=line" % tid)
-    if (st != 200 or not isinstance(d, dict) or d.get("context") != "line" or d.get("id") != tid
+    if (st != 200 or not isinstance(d, dict) or d.get("context_version") != 1
+            or d.get("context") != "line" or d.get("id") != tid
             or not isinstance(d.get("messages"), list)):
         return None
     msgs = [{"role": m["role"], "content": m["text"]} for m in d["messages"]
@@ -1179,6 +1215,7 @@ def claim_legacy(name, dk):
                 except ValueError:
                     continue
                 if isinstance(d, dict) and d.get("role") and isinstance(d.get("text"), str):
+                    d.pop("context_version", None)
                     msgs.append(d)
         except OSError:
             continue

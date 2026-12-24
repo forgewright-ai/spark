@@ -2066,22 +2066,35 @@ and may change freely.
    adds `redacted: true` and `bytes`. Both counts describe the retained
    text regardless of caller-supplied mode. History off and the thread
    not kept is 409 `{error: {kind: off}}`, nothing stored. A kept thread
-   takes
-   appends with history off. The store failing (a seal or disk error,
-   logged) is 500 `{error: {kind: store}}`. `Store.append` returns
+   takes appends with history off. A seal or disk failure returns
+   500 `{error: {kind: store}}`. `Store.append` returns
    True or False to say which. `GET /api/check` returns `check.json` as
    written plus `age` in seconds to the admin, and `{ts, counts, age}`
    to a user. `POST /api/do/propose` answers
-   `{thread, reply, ms, driver, unchecked}`: `driver` is the `ember`
-   role's model stem, `unchecked` the done hint's numbers no user
-   message of the thread backs (`[]` otherwise). A new thread's text is
+   `{thread, task, reply, ms, driver, unchecked}`. The driver is the
+   `ember` role's model stem. `unchecked` lists numbers in the hint
+   that no user message backs (`[]` otherwise). A new thread's text is
    the goal, `do.DO_GOAL_MAX` (8 kB) at most, 400 otherwise. On a
    continued thread the text is held before the model sees it
    (`do.hold`). The command is read from its `Output of` first line for
-   the checksum exemption. A done with an unresolved step in the
-   supplied feedback carries `reply.rc` 1. The page marks it failed.
-   The proposal is a turn record. `POST
-   /api/do/run` (admin) takes `{command, cwd?, confirmed?}`, runs the
+   the checksum exemption. The proposal is a turn record.
+
+   The page passes the opaque `task` handle on subsequent proposals
+   and runs, even with history off and a null thread. The admin
+   server keeps up to 64 tasks in memory for up to one idle hour.
+   Each tracks up to 64 unresolved checks by digest of folder and
+   command, exit code and proof flag. Feedback text cannot change
+   those results. A failed proof needs a passing repeat. A normal
+   predicate can also resolve an earlier error by returning a valid
+   negative result. A done with unresolved failures or unverified
+   feedback carries `reply.rc` 1. A lost handle returns 409. Start a
+   new goal after a restart. Running without a task still returns
+   the standalone command result.
+
+   `POST /api/do/run` (admin) takes
+   `{command, cwd?, confirmed?, task?, proof?}`. A separate click
+   requests a proposed read-only check with `proof: true` under the
+   proof timeout. An ordinary step runs the
    command as typed through the login shell on `do.STEP_TIMEOUT` (120
    seconds: rc 124, the process group killed) and answers `{rc, tail}`.
    When the step was refused for an option, `man` carries
@@ -2816,7 +2829,9 @@ and may change freely.
     arguments take, `server<TAB>tool<TAB>arg<TAB>value<TAB>label`. A
     value is a choice list's words past `mcp.ENUM_INLINE` (4). Or it is
     the argument of a call its rows resource names, or a child below
-    that resource's own URI, `mcp.CHILDREN_MAX` (8) at most. The
+    that resource's own URI, `mcp.CHILDREN_MAX` (8) at most. When
+    present, a child must be a nonempty URI below the root. Malformed
+    or unsupported child metadata refuses dispatch. The
     reading is resources/list and resources/read, never tools/call. A
     row's group labels the value of a call of one argument: a
     palette's dark or light. Never a row's words or its sign: they say
@@ -3429,11 +3444,14 @@ copies made elsewhere are separate. Deletion does not guarantee secure
 erasure. Expired regular files cannot supply a new turn, even before
 the next pruning pass. Unlocked keys are unnecessary for age checks.
 A reply in flight can still finish on screen after a clear. Its
-regular thread cannot take the late reply, even if its ID is reused.
+regular thread cannot take the late reply, even if its ID is reused
+for a kept thread. Moving the original file preserves its identity.
+A partial clear reports exit 1 or HTTP 500. Check storage and retry.
 
 On an audit failure, a streamed admin command reports
 `audit: not-recorded` separately from the exit code in its done
-event. A restart warns before running. Rotation preserves an
+event. A restart warns before running. The page shows a warning once
+and keeps the operation's actual exit code. Rotation preserves an
 oversized older trail in `audit.legacy` beside the active audit.
 Only its bounded suffix is checked. Preserve that archive separately
 before another oversized migration. Normal rotation keeps two segments.
@@ -3478,7 +3496,12 @@ whole-file authentication and corruption rules. Summaries inspect at
 most 64 messages and mark limited counts. A long task keeps its goal
 and up to 32 recent messages, with a separate byte budget at each end.
 Peer prompt continuation requests `?context=line` so fitting and file
-exclusion happen before transmission.
+exclusion happen before transmission. A peer must confirm projection
+version 1. Each new sealed message carries `context_version` 1. Older
+records lack reliable attachment and quotation attribution, even in
+a retained suffix or after a move to kept storage. They stay available
+for local display and export. Resuming a thread does not authorize
+sending them. To share chosen material, paste or attach it again.
 
 `bounded.regular` opens with `O_NONBLOCK` and checks the opened inode:
 a named pipe, device, directory, or a symlink to one is refused

@@ -2121,9 +2121,13 @@ def cmd_clear(args):
 
 def _clear_history():
     from . import check
-    check.clear_history()       # what spark check --history shows goes too
-    n = session.clear()
-    m = forge.clear()
+    try:
+        check.clear_history()
+        n = session.clear()
+        m = forge.clear()
+    except OSError:
+        say("! history clear incomplete -- check storage and retry")
+        return 1
     k = forge.kept_count()
     say("%s removed %d day%s of turns and %d thread%s%s" % (
         glyph("hammer"), n, "" if n == 1 else "s", m, "" if m == 1 else "s",

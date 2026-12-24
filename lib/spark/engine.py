@@ -478,8 +478,7 @@ def warm(cfg, url):
         try:
             with wire.open_request(req, WARM_TIMEOUT) as r:
                 reply = json.loads(wire.read_body(r, 65536, WARM_TIMEOUT))
-            if not isinstance(reply, dict) or "error" in reply:
-                continue
+            wire.check_envelope(reply)
             choices = reply.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 continue

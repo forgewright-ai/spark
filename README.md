@@ -313,8 +313,10 @@ and file hashes [offline](docs/INSTALL.md#check-a-release-offline).
 - Conversations are kept for 30 days in `~/.local/state/spark/`.
   `SPARK_HISTORY=off` stops automatic continuation and new regular
   history. It leaves old files in place. Explicitly kept threads
-  still take messages when you select them. See the
-  [retention table](docs/REFERENCE.md#retention).
+  still take messages through the API. Older conversations without
+  source attribution remain available locally for display and export.
+  To send any of that material again, attach the file or paste the
+  part you need. See the [retention table](docs/REFERENCE.md#retention).
 - Each user (`spark user add NAME`) has an encrypted store that only
   their token opens. A lost token cannot be recovered.
 - Your own login keeps its key next to its store. Encrypt the disk to

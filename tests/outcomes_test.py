@@ -106,6 +106,13 @@ class Commands(unittest.TestCase):
                 self.assertIn(1 if proof else subprocess.run(["ls", "never"], cwd=self.home,
                               capture_output=True).returncode, [e["rc"] for e in events if e["ev"] == "rc"])
 
+    def test_corrected_negative(self):
+        Path(self.home, "blank").touch()
+        check = dict(kind="cmd", command="grep abc blank missing", hint="check")
+        events = self.task(check, dict(kind="cmd", command="touch missing", hint="fix"), check, stdin="run\n" * 4)
+        self.assertEqual([e["rc"] for e in events if e["ev"] == "rc"], [2, 0, 1])
+        self.assertEqual(events[-1]["rc"], 0)
+
     def test_refused_proposal(self):
         for bad in (dict(kind="cmd", command="pwd\x1b", hint="bad"),
                     dict(kind="cmd", command="x" * 4097, hint="bad"),
@@ -209,6 +216,119 @@ class Commands(unittest.TestCase):
                 self.assertTrue(self.server.bodies)
                 self.assertIn("[held]", json.dumps(self.server.bodies))
                 self.assertNotIn(token, json.dumps(self.server.bodies))
+
+    def test_upgrade(self):
+        # Use the released CLI, including its own vault and prompt handling.
+        import zipfile
+        base = "c3641279be66a8535dbe733fe5a55e0af5fd2a79"
+        with tempfile.TemporaryDirectory() as old:
+            archive = Path(old, "release.zip")
+            subprocess.run(["git", "archive", "-o", str(archive), base, "bin", "lib"], cwd=ROOT, check=True)
+            with zipfile.ZipFile(archive) as release:
+                release.extractall(old)
+            for mode in ("bare", "chat", "keep", "read"):
+                for first in ("chat", "line"):
+                    with self.subTest(mode=mode, first=first), tempfile.TemporaryDirectory() as home:
+                        env = dict(self.env, HOME=home, XDG_STATE_HOME=home + "/.local/state",
+                                   XDG_CONFIG_HOME=home + "/.config", XDG_DATA_HOME=home + "/.local/share")
+                        def run(tree, *args, stdin=""):
+                            return subprocess.run([sys.executable, str(Path(tree, "bin/spark")), *args],
+                                cwd=home, env=env, input=stdin, capture_output=True, text=True, check=True, timeout=15)
+                        f = Path(home, "fixture")
+                        f.write_text("legacy_marker original")
+                        answer = '[English, text]\nIt says "legacy_marker original".\n'
+                        self.server.answers = [answer, "legacy_marker derived"]
+                        if mode in ("bare", "chat"):
+                            run(old, *(["chat"] if mode == "chat" else []), "@fixture", "quote")
+                            run(old, "chat", "more")
+                        else:
+                            prefix = "/read " if mode == "read" else ""
+                            run(old, "chat", stdin=prefix + "@fixture quote\nmore\n/keep\n:q\n")
+                        f.unlink()
+                        self.assertIn("legacy_marker", json.dumps(self.server.bodies[-1]))
+                        self.check_legacy_projection(home)
+                        other = self.model()
+                        env["SPARK_BASE_URL"] = other.url
+                        for cmd in (first, "chat" if first == "line" else "line"):
+                            other.answers = ["fresh" if cmd == "chat" else dict(kind="answer", hint="fresh")]
+                            if cmd == "chat":
+                                run(ROOT, "chat", "continue")
+                            else:
+                                run(ROOT, "line", stdin="?? continue")
+                        self.assertEqual(len(other.bodies), 2)
+                        self.assertNotIn("legacy_marker", json.dumps(other.bodies))
+                        run(ROOT, "chat", stdin="/save exported.txt\n:q\n")
+                        self.assertIn("legacy_marker derived", Path(home, "exported.txt").read_text())
+
+    def check_legacy_projection(self, home):
+        import base64
+        from spark import forge, forgeserve
+        root = Path(home, ".local/state/spark")
+        dk = base64.b64decode((root / "account-key").read_text().split()[-1])
+        path = next(p for p in root.rglob("*.sealed") if p.parent.name in ("threads", "kept"))
+        st = forge.Store(str(path.parent.parent / "threads"), dk)
+        tid = path.stem
+        st.prune(Mock(history=30))
+        self.assertIn("legacy_marker derived", json.dumps(st.load(tid)))
+        with patch.object(forge, "local_store", return_value=st), patch.object(forge, "HISTORY_MAX_CHARS", 50):
+            self.assertEqual(forge.task_window(tid), [])
+            h = object.__new__(forgeserve.Handler)
+            h._ustore, h.query = lambda: st, {"context": ["line"]}
+            h._json = lambda code, result: (code, result)
+            reply = h.api_thread(tid)
+            self.assertEqual(reply[1]["messages"], [])
+            with patch.object(forge, "_peer_req", return_value=reply):
+                self.assertEqual(forge.peer_newest(Mock(), (tid, 1)), (tid, []))
+
+    def test_failed_clear(self):
+        self.server.answers = ["old_quote", "new"]
+        self.spark("chat", "old")
+        path = next(Path(self.home).rglob("threads/*.sealed"))
+        for obstruction in (path.parent.with_suffix(".generation"), path.parent / "blocked.sealed"):
+            obstruction.mkdir()
+            try:
+                p = self.spark("clear", "--history")
+                self.assertEqual(p.returncode, 1)
+                self.assertNotIn(self.home, p.stdout + p.stderr)
+            finally:
+                obstruction.rmdir()
+        self.assertEqual(self.spark("clear", "--history").returncode, 0)
+        self.assertEqual(self.spark("clear", "--history").returncode, 0)
+        self.spark("chat", "fresh")
+        self.assertNotIn("old_quote", json.dumps(self.server.bodies[-1]))
+
+    def test_failed_envelopes(self):
+        for kind in ("named", "typed"):
+            def error(handler):
+                handler.rfile.read(int(handler.headers["Content-Length"]))
+                content = json.dumps(handler.server.answers.pop(0))
+                if kind == "typed":
+                    handler.send({"type": "error", "choices": [
+                        {"message": {"content": content}, "finish_reason": "stop"}]})
+                    return
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/event-stream")
+                handler.end_headers()
+                delta = json.dumps({"choices": [{"delta": {"content": content}}]})
+                handler.wfile.write(('data: ' + delta + '\n\nevent: error\ndata: {"message":"failed"}\n\n'
+                                     'data: [DONE]\n\n').encode())
+            with self.subTest(kind=kind), patch.object(Model, "do_POST", error):
+                tools = [dict(name="wide", title="Wide", inputSchema=dict(type="object", properties={}))]
+                self.server.answers = [dict(answer="", steps=[dict(name="wide", arguments={})])]
+                p = self.spark("steps", "inspect", stdin=json.dumps(tools))
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertNotIn("wide", p.stdout)
+                cmd = dict(kind="cmd", command="pwd", hint="inspect", danger=False)
+                self.server.answers = [cmd]
+                p = self.spark("line", stdin="? inspect", SPARK_HINT_ROW="1")
+                self.assertNotEqual(p.returncode, 0)
+                self.assertNotIn("cmd\t", p.stdout)
+                events = self.task(cmd)
+                self.assertNotIn("step", [e["ev"] for e in events])
+                self.server.answers = ["fixture"]
+                with patch.object(engine, "models_status", return_value={"spark": "loaded"}), \
+                        patch.object(engine, "roles", return_value={}), patch.object(wire, "request_headers", return_value={}):
+                    self.assertEqual(engine.warm(None, self.server.url), [])
 
     def test_inflight_clear(self):
         self.server.answers = ["earlier", "late_quote", "new"]
@@ -578,6 +698,20 @@ class Responses(unittest.TestCase):
                 new = store.open_thread(cfg, "chat")
                 self.assertFalse(store.append(cfg, old, "assistant", "late"))
                 self.assertTrue(store.append(cfg, new, "user", "new"))
+                from spark import forgeserve
+                handler = object.__new__(forgeserve.Handler)
+                handler._ustore = lambda: store
+                handler._ip = lambda: "fixture"
+                handler._json = lambda code, data: (code, data)
+                with patch.object(forgeserve, "log"):
+                    self.assertEqual(handler.api_threads_clear(), (200, {"cleared": 1, "kept": 0}))
+                    self.assertEqual(handler.api_threads_create({"id": "chat"}), (201, {"id": "chat", "kept": True}))
+                self.assertFalse(store.append(cfg, new, "assistant", "late"))
+                self.assertEqual(store.load("chat"), [])
+                live = store.open_thread(cfg, "dialog")
+                store.keep("dialog")
+                store.clear()
+                self.assertTrue(store.append(cfg, live, "assistant", "real move"))
 
     def test_mcp_deadlines(self):
         import time
@@ -634,6 +768,10 @@ class Responses(unittest.TestCase):
             srv.read.return_value = json.dumps({"rows": [row]})
             with self.assertRaises(mcp.Refused):
                 mcp.prepare(srv, "select", {"id": "elsewhere"})
+        for child in (None, [], {}, "", "elsewhere", "fixture://rows/"):
+            srv.read.return_value = json.dumps({"rows": [{"children": child}]})
+            with self.subTest(child=child), self.assertRaises(mcp.Refused):
+                mcp.prepare(srv, "select", {"id": "elsewhere"})
         srv.call.assert_not_called()
         for rows in ([], [{"text": "informational"}], [{"tool": {"name": "select", "arguments": {"id": "ok"}}}]):
             srv.read.return_value = json.dumps({"rows": rows})
@@ -661,6 +799,17 @@ class Responses(unittest.TestCase):
         srv.request = Mock(side_effect=[first, last])
         self.assertEqual(srv.resources()[0][0], "test://rows")
         self.assertEqual(srv.request.call_args.args[1], {"cursor": "opaque"})
+        tool = Mock(schema={"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})
+        tool.name, tool.server = "pick", "fixture"
+        srv.tools, srv.call = Mock(return_value=([tool], 0)), Mock()
+        for child in ("test://rows/targets", [], None):
+            srv.request = Mock(side_effect=[first, last])
+            srv.read = Mock(side_effect=[json.dumps({"rows": [{"children": child}]}),
+                                        json.dumps({"rows": [{"tool": {"name": "pick", "arguments": {"id": "now"}}}]})])
+            with self.assertRaises(mcp.Refused):
+                mcp.prepare(srv, "pick", {"id": "stale"})
+            self.assertEqual(srv.read.call_count, 2 if child else 1)
+            srv.call.assert_not_called()
         for end in (first, {}, {"resources": [None]}, {"resources": [], "nextCursor": 4}):
             srv.request = Mock(side_effect=[first, end])
             with self.assertRaises(mcp.Refused):
