@@ -598,32 +598,41 @@ class Server:
         except OSError as e:
             raise Refused("%s did not start: %s" % (sp.name, e.strerror or e))
         os.set_blocking(self.p.stdin.fileno(), False)
-        t = threading.Thread(target=self._read, daemon=True)
-        t.start()
+        self.closed = threading.Event()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _enqueue(self, item):
+        while not self.closed.is_set():
+            try:
+                self.q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
 
     def _read(self):
         try:
             while True:
                 raw = self.p.stdout.readline(RESOURCE_MAX + 1)
                 if not raw:
-                    self.q.put(("gone", "it ended", 0))
+                    self._enqueue(("gone", "it ended", 0))
                     return
                 if len(raw) > RESOURCE_MAX:
-                    self.q.put(("gone", "a message over %d kB" % (RESOURCE_MAX // 1024), 0))
+                    self._enqueue(("gone", "a message over %d kB" % (RESOURCE_MAX // 1024), 0))
                     return
                 if not raw.strip():
                     continue
                 try:
                     msg = json.loads(raw.decode("utf-8", "replace"))
                 except (ValueError, RecursionError):
-                    self.q.put(("gone", "a line that is not JSON", 0))
+                    self._enqueue(("gone", "a line that is not JSON", 0))
                     return
                 if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-                    self.q.put(("gone", "a message that is not JSON-RPC 2.0", 0))
+                    self._enqueue(("gone", "a message that is not JSON-RPC 2.0", 0))
                     return
-                self.q.put(("msg", msg, len(raw)))
+                self._enqueue(("msg", msg, len(raw)))
         except (OSError, ValueError):
-            self.q.put(("gone", "its output broke", 0))
+            self._enqueue(("gone", "its output broke", 0))
 
     def send(self, obj):
         """One message, written within WRITE_TIMEOUT: a server that stops
@@ -665,21 +674,25 @@ class Server:
         progress extends; a cancellation goes to the server first."""
         if self.gone:
             raise Refused("%s: %s" % (self.name, self.gone))
+        end = min(time.monotonic() + timeout, getattr(self, "deadline", float("inf")))
+        if end <= time.monotonic():
+            raise Refused("%s: deadline expired" % self.name)
         self.next_id += 1
         rid = self.next_id
         self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        end = time.monotonic() + timeout
         asks = 0
         while True:
             left = end - time.monotonic()
             if left <= 0:
+                if method == "initialize":
+                    raise Refused("%s: initialize took longer than %g s -- closed" % (self.name, timeout))
                 try:
                     self.note("notifications/cancelled", {"requestId": rid, "reason": "spark stopped waiting"})
                 except Refused:
                     pass
                 raise Refused("%s: %s took longer than %d s -- cancelled" % (self.name, method, timeout))
             got = self.take(min(left, 0.5))
-            if got is None:
+            if got is None or time.monotonic() >= end:
                 continue
             msg, size = got
             mine = "method" not in msg and msg.get("id") == rid
@@ -701,11 +714,11 @@ class Server:
                 if asks > SERVER_ASKS_MAX:
                     self.gone = "more than %d requests of its own in one call" % SERVER_ASKS_MAX
                     raise Refused("%s: %s" % (self.name, self.gone))
-                self._answer(msg)
+                self._answer(msg, end)
             elif on_note is not None:
                 on_note(msg)
 
-    def _answer(self, msg):
+    def _answer(self, msg, end):
         """A request from the server: ping and elicitation/create are
         answered; anything else (sampling, roots) is not a method here."""
         method, rid = msg.get("method"), msg.get("id")
@@ -714,7 +727,10 @@ class Server:
         if method == "ping":
             self.send({"jsonrpc": "2.0", "id": rid, "result": {}})
         elif method == "elicitation/create":
-            self.send({"jsonrpc": "2.0", "id": rid, "result": self._elicit(msg.get("params"))})
+            self.ask_until = end
+            result = self._elicit(msg.get("params"))
+            if time.monotonic() < end:
+                self.send({"jsonrpc": "2.0", "id": rid, "result": result})
         else:
             self.send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not a method spark answers"}})
 
@@ -728,7 +744,11 @@ class Server:
         if schema is None or not _ask_room():
             return {"action": "decline"}
         try:
-            answer = self.ask(self.name, {"message": params["message"], "requestedSchema": schema})
+            _WAIT.until = getattr(self, "ask_until", None)
+            try:
+                answer = self.ask(self.name, {"message": params["message"], "requestedSchema": schema})
+            finally:
+                _WAIT.until = None
         except (EOFError, KeyboardInterrupt):
             return {"action": "cancel"}
         if isinstance(answer, dict):
@@ -832,6 +852,15 @@ class Server:
         return "\n".join(parts)
 
     def close(self):
+        if hasattr(self, "closed"):
+            self.closed.set()
+        try:
+            self._stop()
+        finally:
+            if hasattr(self, "reader"):
+                self.reader.join(0.3)
+
+    def _stop(self):
         """stdin closed and STOP_WAIT for the leader, then SIGTERM to the
         whole group, STOP_WAIT more, then SIGKILL: what the server left
         running (a node under npx) goes too."""
@@ -1385,11 +1414,17 @@ def _word(v):
     return short(v, 80)
 
 
+_WAIT = threading.local()
+
+
 def ask_line(prompt):
     """One line from the person: the prompt on stderr, so a piped stdout
     carries the result alone. EOF raises EOFError."""
     sys.stderr.write(prompt)
     sys.stderr.flush()
+    until = getattr(_WAIT, "until", None)
+    if until is not None and not select.select([sys.stdin], [], [], max(0, until - time.monotonic()))[0]:
+        raise EOFError
     line = sys.stdin.readline()
     if not line:
         raise EOFError
@@ -1455,6 +1490,30 @@ _ARG = re.compile(r"^[a-z][a-z0-9_]{0,31}=(?:N|TEXT|yes\|no|A,B|[A-Za-z0-9_.|-]{
 _LINE = re.compile(r"^([a-z][a-z0-9_]{0,31})\t([a-z][a-z0-9_]{0,63})\t(t?r?y?|-)\t([^\t]{1,200})\t([^\t]{1,80})\Z")
 
 
+CACHE_BYTES = 1024 * 1024
+
+
+def _cache_lines(f):
+    raw = f.read(CACHE_BYTES + 1)
+    if len(raw) > CACHE_BYTES:
+        print("! mcp cache too large -- list the servers again", file=sys.stderr)
+        return []
+    return raw.splitlines()
+
+
+def _write_cache(path, lines):
+    from . import state_dir
+    state_dir()
+    data = bytearray()
+    for line in lines:
+        row = (line + "\n").encode()
+        if len(data) + len(row) > CACHE_BYTES:
+            print("! mcp cache full -- remaining entries omitted", file=sys.stderr)
+            break
+        data.extend(row)
+    vault.write_private(path, bytes(data))
+
+
 def tool_lines(path=None, on_list=True):
     """[(server, tool, flags, args, title)] from TOOLS_FILE, read line by
     line, never sourced: a line of another shape is dropped (a stamp line
@@ -1463,7 +1522,7 @@ def tool_lines(path=None, on_list=True):
     keeps every server: the bench's file names no server of this machine."""
     try:
         with open(path or TOOLS_FILE, encoding="utf-8", errors="replace") as f:
-            raw = f.read(64 * 1024).splitlines()
+            raw = _cache_lines(f)
     except OSError:
         return []
     try:
@@ -1488,14 +1547,7 @@ def tool_lines(path=None, on_list=True):
 
 def write_tools(lines):
     """TOOLS_FILE written whole, 0600, through a temp file renamed."""
-    from . import state_dir
-    state_dir()
-    tmp = TOOLS_FILE + ".tmp"
-    fd = vault.open_private(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        for line in lines:
-            f.write(line + "\n")
-    os.replace(tmp, TOOLS_FILE)
+    _write_cache(TOOLS_FILE, lines)
 
 
 _PURPOSE_LINE = re.compile(r"^([a-z][a-z0-9_]{0,31})\t([a-z][a-z0-9_]{0,63})\t\.\t([^\t]{1,100})\Z")
@@ -1512,7 +1564,7 @@ def tool_values(path=None, on_list=True):
     purposes, values = {}, {}
     try:
         with open(path or VALUES_FILE, encoding="utf-8", errors="replace") as f:
-            raw = f.read(256 * 1024).splitlines()
+            raw = _cache_lines(f)
     except OSError:
         return purposes, values
     try:
@@ -1536,14 +1588,7 @@ def tool_values(path=None, on_list=True):
 
 def write_values(lines):
     """VALUES_FILE written whole, 0600, through a temp file renamed."""
-    from . import state_dir
-    state_dir()
-    tmp = VALUES_FILE + ".tmp"
-    fd = vault.open_private(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        for line in lines:
-            f.write(line + "\n")
-    os.replace(tmp, VALUES_FILE)
+    _write_cache(VALUES_FILE, lines)
 
 
 # A stamp line follows a server's tools: what the server was when they
@@ -1583,7 +1628,7 @@ def stale(all_specs=None):
     seen = {}
     try:
         with open(TOOLS_FILE, encoding="utf-8", errors="replace") as f:
-            for line in f.read(64 * 1024).splitlines():
+            for line in _cache_lines(f):
                 m = _STAMP.match(line)
                 if m:
                     seen[m.group(1)] = m.group(2)
@@ -1606,7 +1651,9 @@ def refresh(old=None, deadline=5.0):
     for sp in (stale() if old is None else old):
         if time.monotonic() >= end:
             break
-        _lines, tl, vl = _list_one(sp, False)
+        _lines, tl, vl = _list_one(sp, False, end)
+        if time.monotonic() >= end:
+            break
         _merge_tools(sp.name, tl)
         _merge_values(sp.name, vl, keep=True)
         done.append(sp.name)
@@ -1916,7 +1963,7 @@ def _refuse(why, rc=2):
     return rc
 
 
-def _list_one(sp, verbose):
+def _list_one(sp, verbose, deadline=float("inf")):
     """The lines for one server, its tool lines for TOOLS_FILE, its stamp
     line last, and its lines for VALUES_FILE (a trusted server's alone).
     A server that would not list is stamped too, so a broken one is not
@@ -1927,7 +1974,9 @@ def _list_one(sp, verbose):
     if sp.problem:
         return [head, "  ! %s" % sp.problem], [], []
     try:
-        with Server(sp).initialize() as srv:
+        server = Server(sp)
+        server.deadline = deadline
+        with server.initialize() as srv:
             tools, dropped = srv.tools()
             res = srv.resources() if verbose else []
             vals = server_values(srv, tools) if srv.trusted else {}
@@ -1982,7 +2031,7 @@ def _merge_tools(server, lines):
     others = []
     try:
         with open(TOOLS_FILE, encoding="utf-8", errors="replace") as f:
-            others = [l.rstrip("\n") for l in f if not l.startswith(server + "\t")]
+            others = [l.rstrip("\n") for l in _cache_lines(f) if not l.startswith(server + "\t")]
     except OSError:
         pass
     try:
@@ -1998,7 +2047,7 @@ def _merge_values(server, lines, keep=False):
     mine, others = [], []
     try:
         with open(VALUES_FILE, encoding="utf-8", errors="replace") as f:
-            for l in f:
+            for l in _cache_lines(f):
                 (mine if l.startswith(server + "\t") else others).append(l.rstrip("\n"))
     except OSError:
         pass

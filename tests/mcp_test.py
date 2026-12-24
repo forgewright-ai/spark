@@ -335,12 +335,12 @@ mcp.INIT_TIMEOUT, t0 = 1, time.time()
 open(LOG, "w").close()
 try:
     mcp.start("silent")
-    check("M9: initialize has a timeout, and a cancellation follows it", False, "it started")
+    check("M9: initialize times out and closes without a cancellation", False, "it started")
 except mcp.Refused as e:
     time.sleep(0.2)
     cancelled = [m for m in log_lines() if m.get("method") == "notifications/cancelled"]
-    check("M9: initialize has a timeout, and a cancellation follows it",
-          "longer than 1 s" in e.hint and time.time() - t0 < 4 and cancelled and cancelled[0]["params"]["requestId"] == 1,
+    check("M9: initialize times out and closes without a cancellation",
+          "longer than 1 s" in e.hint and time.time() - t0 < 4 and not cancelled and any(m.get("method") == "initialize" for m in log_lines()),
           (e.hint, cancelled))
 mcp.INIT_TIMEOUT = 5
 check("M9: initialize and tools/list wait 5 s; a call's ceiling is do.STEP_TIMEOUT",
