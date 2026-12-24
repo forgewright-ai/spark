@@ -118,6 +118,17 @@ class Commands(unittest.TestCase):
         self.spark("chat", "more", SPARK_BASE_URL=other.url)
         self.assertNotIn("Hidden fixture words", json.dumps(other.bodies[-1]))
 
+    def test_editor_boundary(self):
+        self.server.answers = ["language", "a quoted phrase", "same", "new"]
+        for _ in range(2):
+            self.spark("edit", "--thread", "pane", "?", "ask", stdin="first private draft")
+        self.assertIn("a quoted phrase", json.dumps(self.server.bodies[-1]))
+        other = self.model()
+        other.answers = ["other"]
+        self.spark("edit", "--thread", "pane", "?", "ask", stdin="new draft", SPARK_BASE_URL=other.url)
+        self.assertNotIn("first private draft", json.dumps(other.bodies[-1]))
+        self.assertNotIn("a quoted phrase", json.dumps(other.bodies[-1]))
+
     def test_feedback(self):
         secret = "sk-" + "Z" * 27
         events = self.task(dict(kind="cmd", command="pwd", hint="say", danger=False),
@@ -257,6 +268,21 @@ class Commands(unittest.TestCase):
             self.assertEqual(access(current), 200)
             self.assertEqual(self.spark("serve", "share", "off", **env).returncode, 0)
             self.assertEqual(token.read_text().strip(), current)
+            self.assertEqual(self.spark("serve", "off", **env).returncode, 0)
+            conf.write_text("SITE_SHARE=yes\n")
+            shared = root / "shared"
+            shared.write_text(current)
+            self.assertNotEqual(self.spark("serve", "share", "off", **env).returncode, 0)
+            self.assertEqual(token.read_text().strip(), current)
+            shared.unlink()
+            self.assertEqual(self.spark("serve", "share", "off", **env).returncode, 0)
+            self.assertNotEqual(token.read_text().strip(), current)
+            external = root / "external"
+            external.write_text("outside")
+            conf.write_text("SITE_SHARE=yes\n")
+            p = self.spark("serve", "share", "off", SPARK_API_KEY_FILE=str(external), **env)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(external.read_text(), "outside")
         finally:
             self.spark("serve", "off", **env)
 

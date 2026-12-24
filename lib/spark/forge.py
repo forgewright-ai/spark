@@ -304,18 +304,21 @@ class Store:
         if not valid_id(tid):
             return None
         if self.is_kept(tid):
-            return tid
+            return tid if self.exists(tid) else None
         if cfg.history <= 0:
             return None
         try:
             p = self._path(tid)
-            self._dir()
-            if not os.path.isfile(p):
-                fd = vault.open_private(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-                with os.fdopen(fd, "w") as f:
-                    f.write(vault.header("thread", tid) + "\n")
-            return tid
-        except FileExistsError:
+            with _directory_lock(self._dir()):
+                current = _current(p, cfg.history)
+                if current is False:
+                    if not _current(p):
+                        return None
+                    os.unlink(p)
+                if not current:
+                    fd = vault.open_private(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                    with os.fdopen(fd, "w") as f:
+                        f.write(vault.header("thread", tid) + "\n")
             return tid
         except OSError:
             log_exc("open thread")
@@ -524,7 +527,7 @@ class Store:
         """The newest n threads that hold a turn, kept or not:
         [{"id","ts","title","turns","kept"}]."""
         out = []
-        for _, tid, kept in sorted(self._files(), reverse=True):
+        for revision, tid, kept in sorted(self._files(), reverse=True):
             msgs = self.window(tid)
             users = [m for m in msgs if m["role"] == "user"]
             if not users:
@@ -533,6 +536,7 @@ class Store:
                         "title": _title(users[0]["text"]), "turns": len(users), "kept": kept})
             if msgs[0].get("limited"):
                 out[-1]["limited"] = True
+                out[-1]["revision"] = revision
                 out[-1]["title"] += " (turn count limited)"
             if len(out) >= n:
                 break
@@ -853,7 +857,7 @@ def history(tid, origin=None):
 
 def task_window(tid):
     st = local_store()
-    return st.window(tid, goal=True) if isinstance(st, Store) else []
+    return _authorized(st.window(tid, goal=True), "") if isinstance(st, Store) else []
 
 
 def text_sha(data):
@@ -935,7 +939,7 @@ def peer_head(cfg):
     rows = d.get("threads") or []
     if not rows or not isinstance(rows[0], dict):
         return "", 0
-    turns = rows[0].get("turns")
+    turns = rows[0].get("revision", rows[0].get("turns"))
     return str(rows[0].get("id") or ""), turns if isinstance(turns, int) else 0
 
 
@@ -1070,10 +1074,13 @@ def _drop_stale_headers(tdir):
             try:
                 if not _current(p) or os.path.getmtime(p) >= cutoff or os.path.getsize(p) > 200:
                     continue
-                with open(p, encoding="utf-8", errors="replace") as f:
-                    lines = [l for l in f.read().splitlines() if l.strip()]
-                if len(lines) <= 1:
-                    os.remove(p)
+                with _directory_lock(tdir):
+                    if not _current(p) or os.path.getmtime(p) >= cutoff:
+                        continue
+                    with bounded.regular(p, nofollow=True) as f:
+                        raw = f.read(201)
+                    if len(raw) <= 200 and len(raw.strip().splitlines()) <= 1:
+                        os.remove(p)
             except OSError:
                 pass
     except OSError:
@@ -1287,7 +1294,7 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
     # no thread keeps this conversation (history off, a client not logged
     # in): the chat's own turns in memory are what it goes on with
     s = session.Session(cfg, mode, shell, cwd, None, brain, mem=mem)
-    origin = wire.origin_url(s.url) if mode == "chat" else ""
+    origin = wire.origin_url(s.url) if mode in ("chat", "answer") else ""
     s.history = st.history(thread, origin) if thread else (said_history(said, origin) if said else [])
     s.bound_history = bool(s.history or context)
     source = {"source_origin": origin} if (context and mode == "chat") or any(
@@ -1388,7 +1395,8 @@ def _save_recall(readline):
             return
         st._dir()
         path = os.path.join(os.path.dirname(st.tdir), "chat-history")
-        if os.path.isfile(path):
+        from . import config
+        if _current(path, config.load().history):
             # a sealed file that does not open (a flipped byte, a stale
             # account-key) is never written over: the save is skipped,
             # said once, and the file stays as it is

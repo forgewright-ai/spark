@@ -282,7 +282,7 @@ def _check_files(cfg, files):
         rows = verify.verify_all(cfg, selected=paths)
     except OSError as exc:
         raise EngineError("cannot verify the selected model -- spark model verify", EX_CONFIG) from exc
-    if (paths != {r["path"] for r in rows} or any(
+    if (not files.get("spark") or paths != {r["path"] for r in rows} or any(
             r["status"] == "bad" or (r["status"] == "unverified" and not cfg.model) for r in rows)):
         raise EngineError("selected model damaged or unavailable -- spark model verify", EX_CONFIG)
 

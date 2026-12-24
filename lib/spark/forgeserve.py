@@ -1317,6 +1317,8 @@ class Handler(BaseHTTPRequestHandler):
                 msgs[0] = {"role": "system", "content": forge.identity(cfg, mem) + ("\n\n" + prefix if prefix else "")}
             else:
                 msgs.insert(0, {"role": "system", "content": forge.system(cfg, "answer", "sh", mem)})
+            from . import text as textmod
+            msgs[0]["content"] = textmod.hold_secrets(msgs[0]["content"])[0]
         body["messages"] = msgs
         cap_tokens(body)
         stream = bool(body.get("stream"))
@@ -1613,7 +1615,8 @@ class Handler(BaseHTTPRequestHandler):
         when the store failed."""
         from . import forge
         st = self._ustore()
-        if not forge.valid_id(tid) or not st.exists(tid):
+        if not forge.valid_id(tid) or not (st.exists(tid) or (
+                self.server.cfg.history <= 0 and isinstance(st, forge.Store) and forge._current(st._path(tid)))):
             return self._error(404, "missing", "no thread %s" % tid)
         role, text = body.get("role"), body.get("text")
         if role not in ("user", "assistant") or not isinstance(text, str) or not text.strip():

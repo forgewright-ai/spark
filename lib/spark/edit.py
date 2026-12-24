@@ -632,7 +632,13 @@ def cmd_edit(args):
         # a thread: the same id again continues it -- the words alone when
         # the text is the one the first turn carried, else the text again
         tid = forge.open_thread(cfg, tid) if tid else None
-        history = forge.history(tid) if tid else []
+        try:
+            s = session.Session(cfg, "edit-discuss" if opts["source"] else "edit-answer", shell, "", role="ember")
+        except wire.BrainError as e:
+            die(e.hint)
+        s.bound_history = True
+        origin = s.mode + ":" + wire.origin_url(s.url)
+        history = forge.history(tid, origin) if tid else []
         sha = forge.text_sha(data)
         if sel:
             # A selection is the current focus, even when the file did not
@@ -699,8 +705,10 @@ def cmd_edit(args):
             busy.stop()
         feed(chunk)
     try:
-        s = session.Session(cfg, mode, shell, "", role=role,
-                            history=history if kind == "answer" else None)
+        if kind == "answer":
+            s.history = history
+        else:
+            s = session.Session(cfg, mode, shell, "", role=role)
         busy.start()
         out, ms = s.ask_stream(text, context, first, max_tokens=max_tokens, timeout=EDIT_TIMEOUT)
     except wire.BrainError as e:
@@ -735,8 +743,8 @@ def cmd_edit(args):
         if how == "spliced":
             counts["spliced"] = 1
     if kind == "answer" and tid:
-        forge.append(cfg, tid, "user", persona.user_message(text, "", context), text_sha=sha)
-        forge.append(cfg, tid, "assistant", out or "")
+        forge.append(cfg, tid, "user", persona.user_message(text, "", context), text_sha=sha, source_origin=origin)
+        forge.append(cfg, tid, "assistant", out or "", source_origin=origin)
         counts["thread"] = tid
     s.record(kind=kind, chars=len(data), ms=ms, **counts)
     return 0

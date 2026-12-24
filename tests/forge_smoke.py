@@ -534,6 +534,11 @@ def generation_admission(ok):
             def log_message(self, *args):
                 pass
 
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                paused.set()
+                finish.wait(4)
+
             def do_GET(self):
                 sse = self.path in ("/pause", "/disconnect", "/frame", "/lines") or self.path in complete
                 self.send_response(200)
@@ -560,7 +565,10 @@ def generation_admission(ok):
             runner.start()
             def open_sample(cfg, up, body, timeout, stream):
                 path = body["messages"][0]["content"]
-                return urllib.request.urlopen("http://127.0.0.1:%d/%s" % (source.server_port, path), timeout=4)
+                url = "http://127.0.0.1:%d/%s" % (source.server_port, path)
+                if path == "preheaders":
+                    return wire.open_request(urllib.request.Request(url, data=b"{}"), timeout=4)
+                return urllib.request.urlopen(url, timeout=4)
 
             try:
                 with patch.object(fs, "GENERATION_TIMEOUT", 3), patch.object(wire, "_post", side_effect=open_sample), \
@@ -588,10 +596,10 @@ def generation_admission(ok):
                         ok(not work.is_alive() and (h.answers == [(502, "cut", None)] if name == "whole" else
                            b'"cut"' in output and b"[DONE]" not in output),
                            "v1 " + name + " limit: explicit incomplete response, no successful completion")
-                    def disconnect(label, pair=None):
+                    def disconnect(label, pair=None, stage="disconnect"):
                         with patch.object(wire, "BODY_SECONDS", 10):
                             paused.clear()
-                            active, reader, a = request("v1_chat", "disconnect", stream=True, pair=pair)
+                            active, reader, a = request("v1_chat", stage, stream=True, pair=pair)
                             assert paused.wait(2)
                             following, _, b = request("v1_chat", "next")
                             queued(1)
@@ -600,8 +608,9 @@ def generation_admission(ok):
                             b.join(1.5)
                             ok(not a.is_alive() and active._status == 499 and b"[DONE]" not in active.wfile.getvalue()
                                and following.wfile.getvalue() == b"{}" and not b.is_alive(),
-                               label + ": a disconnected active reader frees the queued turn during a silent upstream body")
+                               label + ": a disconnected active reader frees the queued turn during " + stage)
 
+                    disconnect("local socket", stage="preheaders")
                     disconnect("local socket")
                     exe = shutil.which("openssl")
                     if exe:
@@ -2127,6 +2136,7 @@ def main():
             seed = ("import sys; sys.path.insert(0, sys.argv[1]); from spark import config, forge; "
                     "cfg = config.load(); st = forge.local_store(provision=True); t = st.new_thread(cfg); "
                     "st.append(cfg, t, 'user', '/read @gate.txt when', mode='read', "
+                    "source_origin=%r, " % stub_url +
                     "source='File gate.txt:\\nTickets are two dollars'); "
                     "st.append(cfg, t, 'assistant', 'It opens at nine', kind='read'); print(t)")
             sp = subprocess.run([sys.executable, "-c", seed, os.path.join(REPO, "lib")], env=env,

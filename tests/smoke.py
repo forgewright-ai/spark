@@ -4369,7 +4369,6 @@ def model_name_cases(t):
 
 def model_selection_cases(t):
     """The startup resolver must not substitute a file for an explicit choice."""
-    import hashlib
     from pathlib import Path
     from unittest.mock import patch
     from spark import config, engine, wire
@@ -9192,7 +9191,10 @@ def untrusted_cases(t, url, handler, root):
     from spark import tls, wire
 
     def cfg(**kv):
-        return types.SimpleNamespace(**dict({"base_url": "", "prefer_url": "", "peer_ai_url": "", "client": False}, **kv))
+        return types.SimpleNamespace(**dict({"base_url": "", "prefer_url": "", "peer_ai_url": "", "client": False,
+                                             "loopback_url": lambda: "http://127.0.0.1:9",
+                                             "engine_key_binding": lambda: ("", ""),
+                                             "forge_scheme": "http", "forge_port": 9}, **kv))
     base, prefer = cfg(base_url=url), cfg(prefer_url=url)
     peer = cfg(prefer_url=url, peer_ai_url=url, client=True)
     head = "untrusted certificate at 127.0.0.1 -- "

@@ -225,7 +225,13 @@ def cmd_ask(args):
     head, label = _label(name, opts["about"].strip())
     text = " ".join(words).strip() or "What does this not answer?"
     tid = forge.open_thread(cfg, tid) if tid else None
-    history = forge.history(tid) if tid else []
+    try:
+        s = session.Session(cfg, "ask-questions", shell, "", role="ember")
+    except wire.BrainError as e:
+        die(e.hint)
+    s.bound_history = True
+    origin = s.mode + ":" + wire.origin_url(s.url)
+    history = forge.history(tid, origin) if tid else []
     sha = forge.text_sha(data)
     answered_block, answered = ledger.answered(cfg, name)
     if history:
@@ -273,7 +279,7 @@ def cmd_ask(args):
         unwrap.close()
         gate.close()
     try:
-        s = session.Session(cfg, "ask-questions", shell, "", role="ember", history=history)
+        s.history = history
         out, ms = s.ask_stream(text, context, fence.feed, max_tokens=ASK_TOKENS, timeout=ASK_TIMEOUT)
     except wire.BrainError as e:
         done()
@@ -286,8 +292,8 @@ def cmd_ask(args):
     # a refused round is not a turn to follow up on: nothing goes on the
     # thread, so the next `--thread ID` continues the last real exchange
     if tid and gate.kept:
-        forge.append(cfg, tid, "user", text, text_sha=sha)
-        forge.append(cfg, tid, "assistant", out or "")
+        forge.append(cfg, tid, "user", text, text_sha=sha, source_origin=origin)
+        forge.append(cfg, tid, "assistant", out or "", source_origin=origin)
         counts["thread"] = tid
     s.record(kind="questions", chars=len(data), ms=ms, **counts)
     if not gate.kept:

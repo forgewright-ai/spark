@@ -8,7 +8,7 @@ import os
 import time
 
 from . import STATE_DIR, config, state_dir
-from . import vault
+from . import bounded, vault
 
 VERIFY_JSON = os.path.join(STATE_DIR, "verify.json")
 CHUNK = 2**20        # 1 MiB
@@ -28,8 +28,11 @@ def _hash_file(path):
 
 def _load_cache():
     try:
-        with open(VERIFY_JSON, encoding="utf-8") as f:
-            data = json.load(f)
+        with bounded.regular(VERIFY_JSON, nofollow=True) as f:
+            raw = f.read(bounded.HISTORY_BYTES + 1)
+            if len(raw) > bounded.HISTORY_BYTES:
+                return {}
+            data = json.loads(raw)
             return data if isinstance(data, dict) else {}
     except (OSError, ValueError, RecursionError):
         return {}
@@ -37,6 +40,8 @@ def _load_cache():
 
 def _save_cache(cache):
     state_dir()
+    if os.path.islink(VERIFY_JSON):
+        raise OSError("refusing a linked verify cache")
     vault.write_private(VERIFY_JSON, json.dumps(cache).encode())
 
 

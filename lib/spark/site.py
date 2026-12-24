@@ -490,8 +490,11 @@ def _unshare(cfg):
             # Only the old bearer, already held in the private engine store,
             # is needed for a retry after interruption.
             vault.write_private(pending, ((host if running else "-") + "\n" + old).encode(), durable=True)
-        with open(pending, encoding="utf-8") as f:
-            previous, old = f.read().split("\n", 1)
+        from . import bounded
+        with bounded.regular(pending, nofollow=True) as f:
+            previous, old = f.read(4097).decode().split("\n", 1)
+            if not old or len(old) > 4096 or "\n" in old:
+                raise ValueError("invalid token")
         set_keys(SITE_SHARE="no")
         if apply(SHARE_ROWS, settings_saved=True) or any(os.path.lexists(p) for p in (SHARE_TOKEN, SHARE_URL)):
             say("! shared files may remain -- repeat spark serve share off")

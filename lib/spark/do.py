@@ -2001,7 +2001,7 @@ def _goal_words(run, n=8):
     tid = run.get("thread") or ""
     if not forge.valid_id(tid):
         return "-"
-    msgs = [m for m in forge.load(tid) if m.get("role") == "user"]
+    msgs = [m for m in forge.task_window(tid) if m.get("role") == "user"]
     if not msgs:
         return "-"
     words = _plain((msgs[0].get("text") or "").split("\n", 1)[0]).split()
