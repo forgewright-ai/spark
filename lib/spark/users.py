@@ -292,7 +292,8 @@ def _held_threads(d):
     plaintext header must name the file's own thread (the store refuses
     a renamed file), and a record must follow it (a header alone is a
     first turn that failed)."""
-    from . import forge
+    from . import config, forge
+    days = config.load().history if os.path.basename(d) == "threads" else None
     out = []
     try:
         names = os.listdir(d)
@@ -302,14 +303,9 @@ def _held_threads(d):
         tid = f[:-7]
         if not f.endswith(".sealed") or not forge.valid_id(tid):
             continue
-        try:
-            with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
-                if fh.readline().strip() != vault.header("thread", tid):
-                    continue
-                if any(line.strip() for line in fh):
-                    out.append(tid)
-        except OSError:
-            pass
+        path = os.path.join(d, f)
+        if forge._current(path, days) and forge._written(path, tid):
+            out.append(tid)
     return out
 
 

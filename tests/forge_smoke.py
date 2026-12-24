@@ -2338,6 +2338,11 @@ def main():
             rc, out, _ = spark("memory")
             ok(rc == 0 and "0 facts" in out, "spark memory agrees", out)
 
+            st, _, raw = req(url, "POST", "/api/do/propose", {"text": "malformed-proposal-fixture"},
+                             headers=post, timeout=30)
+            d = json.loads(raw)
+            ok(st == 502 and d.get("error", {}).get("kind") == "bad" and "reply" not in d,
+               "/api/do/propose rejects an invalid command without proposing a step", raw[:120])
             st, _, raw = req(url, "POST", "/api/do/propose", {"text": "say hello"}, headers=post, timeout=30)
             d = json.loads(raw)
             ok(st == 200 and d.get("thread") and d["reply"] == {"kind": "cmd", "command": "echo STEP-ONE",

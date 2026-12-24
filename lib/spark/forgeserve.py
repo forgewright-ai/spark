@@ -1577,7 +1577,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "missing", "no thread %s" % tid)
         if getattr(self, "query", {}).get("context") == ["line"]:
             msgs = [{"role": m["role"], "text": m["content"]} for m in st.history(tid, origin="")]
-            return self._json(200, {"id": tid, "messages": msgs})
+            return self._json(200, {"id": tid, "context": "line", "messages": msgs})
         # a chat's /read keeps its file's text on the record for the model
         # (`source`, forge._fit); the page shows the words alone, so
         # the file's text never travels to the browser

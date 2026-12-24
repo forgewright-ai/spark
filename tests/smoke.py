@@ -607,6 +607,8 @@ def answer_json(messages):
     user = messages[-1]["content"]
     if is_do(messages):
         goal = messages[1]["content"]           # the first user message is the goal
+        if "malformed-proposal-fixture" in goal:
+            return {"kind": "cmd", "command": [], "hint": "bad"}
         if "forever" in goal:                   # never done: the step limit must stop it
             return {"kind": "cmd", "command": "echo again", "hint": "once more", "danger": False}
         if "badsum" in goal:                    # the done claims a number no output printed

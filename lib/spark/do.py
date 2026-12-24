@@ -283,7 +283,8 @@ DO_USAGE = """%s do -- a task, step by step
   you type yes. After a step, a check that it worked is offered too.
   A step may be a tool of an MCP server on the list (spark mcp): a
   spark mcp call line, held to that tool's own checks.
-  The model can be wrong: read each command before you run it.
+  Read each command. Native steps have your rights and network access.
+  Trust programs that approve them. Use --sandbox for untrusted work.
   In the sandbox, steps run on their own, %d seconds each at most.
   A run is %d steps at most.
 """

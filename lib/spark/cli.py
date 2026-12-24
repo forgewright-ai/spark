@@ -1354,7 +1354,7 @@ def _cmd_line(args):
     # the turn's numbers, marked bench, and no thread: its questions are
     # not the person's history
     bench = os.environ.get("SPARK_LINE_BENCH") == "1"
-    if more and cfg.client and not bench:
+    if more and cfg.client and cfg.history > 0 and not bench:
         head = forge.peer_head(cfg)
         mine = forge.line_mine(head)
         history = forge.history(mine, origin="") if mine else []
@@ -1749,7 +1749,10 @@ def _fmt_turn(t, short=False):
         return "none yet"
     line = body = ""
     if t.get("thread"):
-        msgs = forge.load(t["thread"])
+        if short:
+            msgs = [{"role": m["role"], "text": m["content"]} for m in forge.history(t["thread"])]
+        else:
+            msgs = forge.load(t["thread"])
         asked = [m for m in msgs if m.get("role") == "user"]
         replied = [m for m in msgs if m.get("role") == "assistant"]
         # the thread keeps the model's own bytes: its escapes and controls
@@ -2028,7 +2031,7 @@ def cmd_status(args, _bare=False):
         say("  soul     built in -- spark soul edit makes it yours")
     nf = len(memory.facts(cfg))
     say("  memory   %s" % ("%d fact%s" % (nf, "" if nf == 1 else "s") if cfg.memory else "off"))
-    n = len(forge.list_threads(10**6))
+    n = forge.thread_count()
     say("  history  %s" % ("off" if cfg.history <= 0 else "%d days, %d thread%s"
                            % (cfg.history, n, "" if n == 1 else "s")))
     say("  last     " + _fmt_turn(session.last_turn(), short=True).replace("\n", "\n           "))
@@ -2117,11 +2120,11 @@ def _clear_history():
 def _history_show():
     cfg = config.load()
     say("%s history %s" % (glyph("hammer"), "off" if cfg.history <= 0 else "kept %d days" % cfg.history))
-    held = forge.list_threads(10**6)       # the count status and spark user say
-    threads = held[:5]
+    held = forge.thread_count()
+    threads = forge.list_threads(5)
     if threads:
         say("  threads%s (?? words goes on with the newest):"
-            % (", newest 5 of %d" % len(held) if len(held) > 5 else ""))
+            % (", newest 5 of %d" % held if held > 5 else ""))
         for th in threads:
             say("  %s  %d turn%s  %s%s" % (th["id"], th["turns"], "" if th["turns"] == 1 else "s", th["title"],
                                          "  (kept)" if th.get("kept") else ""))

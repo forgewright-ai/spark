@@ -355,7 +355,8 @@ SHARE_USAGE = """%s serve share -- one model for every user of this machine
 
   spark serve share       what is set, and what is in effect
   spark serve share on    the other users here use this machine's model
-  spark serve share off   only you again
+  spark serve share off   withdraw access and rotate the managed key
+                          external keys need separate revocation
 
   a user joins once:  sudo gpasswd -a NAME spark   (then logs in again)
   then, as them:      spark client URL   (spark serve share shows the URL)

@@ -129,6 +129,16 @@ class Commands(unittest.TestCase):
         self.assertNotIn("first private draft", json.dumps(other.bodies[-1]))
         self.assertNotIn("a quoted phrase", json.dumps(other.bodies[-1]))
 
+    def test_catalog_entrypoint(self):
+        props = {"p%d" % n: {"type": "integer"} for n in range(1050)}
+        tools = json.dumps([dict(name="wide", title="Wide", inputSchema=dict(type="object", properties=props))])
+        check = self.spark("steps", "--preflight", stdin=tools)
+        self.assertEqual(json.loads(check.stdout)["status"], "ready")
+        self.server.answers = [dict(answer="nothing", steps=[])]
+        p = self.spark("steps", "inspect", stdin=tools)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("p1049", self.server.bodies[-1]["grammar"])
+
     def test_feedback(self):
         secret = "sk-" + "Z" * 27
         events = self.task(dict(kind="cmd", command="pwd", hint="say", danger=False),
@@ -219,7 +229,9 @@ class Commands(unittest.TestCase):
             (state / f).write_text("[]")
         self.spark("ver")
         self.spark("model", "verify")
-        self.spark("brain")
+        p = self.spark("brain")
+        self.assertNotIn("Traceback", p.stdout)
+        self.assertEqual(self.task()[-1]["rc"], 0)
 
     def test_metadata_counts(self):
         self.task({"kind": "done", "hint": "nothing needed"})
@@ -369,6 +381,12 @@ class Responses(unittest.TestCase):
             srv.request("tools/call", {}, 0.01)
         self.assertEqual(srv.send.call_count, 2)
         self.assertNotIn("accept", str(srv.send.call_args_list))
+
+    def test_legacy_peer(self):
+        from spark import forge
+        with patch.object(forge, "_peer_req", return_value=(200, {"id": "pane", "messages": [
+                {"role": "assistant", "text": "quoted source"}]})):
+            self.assertIsNone(forge.peer_newest(Mock(), ("pane", 1)))
 
     def test_tool_cache(self):
         with tempfile.TemporaryDirectory() as d, patch.object(mcp, "TOOLS_FILE", str(Path(d, "tools"))), \

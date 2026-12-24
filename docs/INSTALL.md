@@ -33,7 +33,8 @@ README.md says what each command sends, under What leaves this
 machine. Setup starts the model engine, the page and a health check.
 The page is local only unless you configure HTTPS for other devices.
 Conversations are kept
-locally for 30 days by default; `SPARK_HISTORY=off` keeps none.
+locally for 30 days by default.
+`SPARK_HISTORY=off` stops regular recording.
 Section 5 covers sharing. Section 8, the threat model, covers access
 and storage.
 
@@ -443,8 +444,11 @@ remembers a fact, up to 40. The soul and the facts go with every
 question.
 
 `spark history` lists past threads. `spark clear --history` forgets
-them, except the ones you kept. It also forgets what `spark check
---history` shows. `spark user claim` moves chats from an
+regular threads, turn files, chat prompt recall and check history.
+It leaves kept threads, saved files and memory alone. Turning history
+off stops automatic continuation. Explicitly selected kept threads
+still take new turns. See Retention in docs/REFERENCE.md.
+`spark user claim` moves chats from an
 older spark into your account.
 
 `spark awaken` gives this machine a personality and a look. Nothing
@@ -547,7 +551,9 @@ parameters, such as `gemma4-26b-a4b`, is not held to the cap.
   prompt line keeps the small one.
 - `spark model add URL --license "NAME URL"` adds your own. A file not
   on huggingface.co also needs `--sha256 HEX`.
-- `spark model verify` checks every downloaded file again.
+- `spark model verify` checks installed models against catalog hashes.
+  Unlisted files are unverified. Only select one with `SPARK_MODEL`
+  if you trust its source. Managed startup refuses a damaged match.
 - `spark model rm NAME` deletes a file not in use.
 
 A model under a licence that is not open asks before it downloads.
@@ -701,6 +707,20 @@ is served there.
 Another OS user on this Linux machine: run `spark serve share on` and
 `sudo gpasswd -a NAME spark`. That user logs in again and runs the
 install line. They share one engine and keep their own soul and memory.
+
+To stop sharing, run `spark serve share off` as the owner. It removes
+the published files and rotates the managed key. A running engine
+restarts and must reject the old key and accept the new one. A stopped
+engine stays stopped. Repeat the command after an interruption. An
+external key needs revocation at its source and an engine restart.
+Editing `SITE_SHARE` or removing the published file alone leaves copies
+usable. To revoke membership, run `sudo gpasswd -d NAME spark`, end
+that user's sessions and rotate the key before sharing again.
+
+Check the engine and page addresses with `spark serve`. A raw HTTP
+engine on a LAN exposes prompts, replies and bearer credentials to
+anyone able to observe the connection. Use a trusted private path or
+the HTTPS page. Turning off group sharing leaves bind settings alone.
 
 A program, a script or a CI job gets its own user and token. The API
 has the OpenAI shape. Use your server's trusted HTTPS address:
@@ -993,16 +1013,21 @@ Do not expose it just to share the page.
   `Enter`. A command that can destroy data needs `yes` typed.
 - An app that drives `spark do --porcelain` can approve steps for you.
   So can `spark do --accept`.
-- Outside the sandbox, such an app cannot run a step that sends data
-  off this machine, such as `scp FILE host:`.
+- Trust an app or ACP client that approves native steps with your
+  files, environment and network access. The command checks refuse
+  some transfers, including `scp FILE host:`. They cannot enforce
+  isolation. Registered MCP programs also run with local authority.
+  Use the sandbox for untrusted delegated work and review the diff.
 - `spark do --sandbox` runs steps in a copy with no network. A step can
   still read most of the system: see section 6.
 - The engine starts with a named environment and `--offline`: a
   `LLAMA_ARG_*` variable in a shell cannot point it at another host,
   and `spark check` warns when it holds a connection out.
-- `spark read`, `spark do`, `recall` (`Esc r`) and `spark edit ?
-  --source` replace secrets with `[held]`. `explain`, `@FILE` and
-  `spark chat` send text as it is.
+- `spark read`, `spark do`, `recall` (`Esc r`), `spark edit ?
+  --source`, prompt lines, `explain` and chat replace recognized
+  secrets with `[held]` for the model. Recognition is fallible.
+  Approving a command runs the exact command you chose locally.
+  To send a file to a new model address, explicitly supply it again.
 - No log keeps the text of a command run from the page.
 - A reply's terminal escapes, such as a clipboard write, never reach
   your screen.

@@ -44,8 +44,8 @@ def main():
                 return out
 
         @contextlib.contextmanager
-        def measured(path):
-            with regular(path) as f:
+        def measured(path, **kwargs):
+            with regular(path, **kwargs) as f:
                 yield Meter(f)
 
         def measure(kind, path, call):
@@ -57,9 +57,16 @@ def main():
                 elapsed = (time.perf_counter() - started) * 1000
                 _, peak = tracemalloc.get_traced_memory()
                 tracemalloc.stop()
-            print("%-9s %12d %12d %12d %11.2f" % (kind, os.path.getsize(path), counts[0], peak, elapsed))
+            samples = []
+            for _ in range(20):
+                start = time.perf_counter()
+                call()
+                samples.append((time.perf_counter() - start) * 1000)
+            samples.sort()
+            print("%-9s %12d %12d %12d %11.2f %9.2f %9.2f" %
+                  (kind, os.path.getsize(path) if os.path.isfile(path) else 0, counts[0], peak, elapsed, samples[9], samples[18]), flush=True)
 
-        print("kind        input_bytes   bytes_read  peak_python     elapsed_ms")
+        print("kind        input_bytes   bytes_read  peak_python    traced_ms    p50_ms    p95_ms")
         source = os.path.join(root, "source.txt")
         for size in (16000, 64000, 1_000_000, 8_000_000):
             with open(source, "wb") as f:
@@ -92,6 +99,21 @@ def main():
             measure("history", path, lambda: st.history(tid))
             measure("summary", path, lambda: st.list_threads())
             measure("task", path, lambda: st.window(tid, goal=True))
+        for n in (10, 100, 1000):
+            for i in range(n):
+                other = "small%d" % i
+                if os.path.exists(st._path(other)):
+                    continue
+                header = vault.header("thread", other)
+                with open(st._path(other), "w") as f:
+                    f.write(header + "\n")
+                    f.write(vault.seal_line(dk, header, b'{"role":"user","text":"example"}') + "\n")
+            with mock.patch.object(forge, "local_store", return_value=st):
+                measure("list%d" % n, threads, lambda: (forge.thread_count(), forge.list_threads(5)))
+        from spark import wire
+        for n in (1, 128, 1050):
+            props = [("p%d" % i, {"type": "integer"}, False) for i in range(n)]
+            measure("args%d" % n, threads, lambda: wire.tools_gbnf([("wide", props)], 1))
     return 0
 
 

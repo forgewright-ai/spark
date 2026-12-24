@@ -235,14 +235,18 @@ it on a new install. What each command sends:
   words of each tool's description and the values its arguments take.
   What a program of this machine writes in spark's machine folder: a
   desktop's screens, keys and commands, and what is in use now.
-  Never a file's text or a password.
+  A follow-up (`??`) leaves out grounded file exchanges.
 - `mcp call` and a tool step of `do`: the arguments you typed or
   confirmed go to that server. It is a program on this machine, and
   may be a network client of its own: `spark stats --sends` does not
   count what it sends on. A credential it asks for goes to it alone,
   never to the model.
 - `chat`: your soul, your remembered facts and the conversation, with
-  the part of a file that answered each `/read` in it.
+  the part of a file that answered each `/read` in it. That excerpt
+  and the answer can travel again to the same model address, even
+  after the file is gone. At another address, supply the file again.
+  spark holds back recognized secrets in chat, line, explain, read
+  and task messages. It can miss secrets. Check what you supply.
 - `do`: each step's output (the last 4 kB) and the folder's path, and
   the names of the files the step changed: in `--sandbox`, every file
   that changed in the copy. After a refused option, a few lines of that
@@ -303,7 +307,10 @@ and file hashes [offline](docs/INSTALL.md#check-a-release-offline).
   token can run commands on this machine. With passwordless sudo, that
   means root. Keep tokens and login QR codes private.
 - Conversations are kept for 30 days in `~/.local/state/spark/`.
-  `SPARK_HISTORY=off` keeps none, and none of the check's changes.
+  `SPARK_HISTORY=off` stops automatic continuation and new regular
+  history. It leaves old files in place. Explicitly kept threads
+  still take messages when you select them. See the
+  [retention table](docs/REFERENCE.md#retention).
 - Each user (`spark user add NAME`) has an encrypted store that only
   their token opens. A lost token cannot be recovered.
 - Your own login keeps its key next to its store. Encrypt the disk to

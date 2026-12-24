@@ -65,7 +65,8 @@ TASKS
   spark do --review [ID]          the waiting runs, or one of them
   spark do --accept ID            apply a waiting run without showing it
   spark do --discard ID           drop a waiting run
-  spark do --porcelain <words>    JSON lines, for a program
+  spark do --porcelain <words>    JSON lines, for a trusted program
+                                  native steps have your network access
   spark do -- <words>             a goal that starts with -
 
 READING AND WRITING
@@ -112,7 +113,8 @@ THE SERVER AND OTHER MACHINES
   spark serve                     what answers, the models, the page
   spark serve on | off [--force]  start or stop the engine and the page
   spark serve boot [on|off]       start spark at every boot: always on, headless
-  spark serve share [on|off]      one model for every user here (Linux)
+  spark serve share [on|off]      one model for the group here (Linux)
+                                  off rotates the managed engine key
   spark serve --login             the page's address and login, QR for a phone
   spark serve --login --new       a new admin token. Old logins end
   spark serve --audit [N]         what the admin did

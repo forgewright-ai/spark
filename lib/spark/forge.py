@@ -133,14 +133,14 @@ def _current(path, days=None):
         (days > 0 and info.st_mtime >= time.time() - days * 86400))
 
 
-def _written(path):
+def _written(path, tid=None):
     """Whether a thread file holds a record after its header. A header
     alone is a thread made and not yet written: a first turn that
     failed, or a thread a program made over the API."""
     try:
         with bounded.regular(path, nofollow=True) as f:
             head = f.readline(bounded.HEADER_BYTES)
-            if not head.endswith(b"\n"):
+            if not head.endswith(b"\n") or (tid and head.strip() != vault.header("thread", tid).encode()):
                 return False
             left = bounded.HISTORY_BYTES - len(head)
             while left:
@@ -352,7 +352,7 @@ class Store:
         skipped: a thread a program made and has not written yet is not
         what `??` goes on with."""
         for _, tid, kept in sorted(self._files(kept_only), reverse=True):
-            if _written(self._in(self.kdir if kept else self.tdir, tid)):
+            if _written(self._in(self.kdir if kept else self.tdir, tid), tid):
                 return tid
         return None
 
@@ -937,7 +937,7 @@ def peer_head(cfg):
     if st != 200 or not isinstance(d, dict):
         return None
     rows = d.get("threads") or []
-    if not rows or not isinstance(rows[0], dict):
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         return "", 0
     turns = rows[0].get("revision", rows[0].get("turns"))
     return str(rows[0].get("id") or ""), turns if isinstance(turns, int) else 0
@@ -957,10 +957,11 @@ def peer_newest(cfg, head=None):
     if not valid_id(tid):
         return None
     st, d = _peer_req(cfg, "GET", "/api/threads/%s?context=line" % tid)
-    if st != 200 or not d:
+    if (st != 200 or not isinstance(d, dict) or d.get("context") != "line" or d.get("id") != tid
+            or not isinstance(d.get("messages"), list)):
         return None
-    msgs = [{"role": m["role"], "content": m["text"]}
-            for m in d.get("messages", []) if m.get("role") in ("user", "assistant")]
+    msgs = [{"role": m["role"], "content": m["text"]} for m in d["messages"]
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str)]
     total = sum(len(m["content"]) for m in msgs)
     while msgs and total > HISTORY_MAX_CHARS:
         total -= len(msgs.pop(0)["content"])
@@ -1020,6 +1021,15 @@ def peer_append(cfg, tid, role, text, **fields):
     body = dict(fields, role=role, text=textmod.hold_secrets(text)[0])
     body.pop("cwd", None)
     _peer_req(cfg, "POST", "/api/threads/%s/append" % tid, body)
+
+
+def thread_count():
+    """Count nonempty files by header, without decrypting every conversation."""
+    st = local_store()
+    if not isinstance(st, Store):
+        return 0
+    return sum(_written(st._in(st.kdir if kept else st.tdir, tid), tid)
+               for _, tid, kept in st._files())
 
 
 def list_threads(n=5):
@@ -1090,12 +1100,9 @@ def _drop_stale_headers(tdir):
 def prune_stores(cfg, keys):
     """Expire by metadata alone, even when no session holds a data key."""
     from . import users
-    local_store().prune(cfg)
-    own = users.account()[0]
     skipped = 0
     for name in users.list_users():
-        if name != own:
-            store_for(name, keys.get(name)).prune(cfg)
+        store_for(name, keys.get(name)).prune(cfg)
         _drop_stale_headers(os.path.join(users.user_dir(name), "threads"))
     return skipped
 
@@ -1979,9 +1986,11 @@ def _slash_resume(cfg, thread, args):
     if not tid:
         _refuse("no thread %s -- /resume lists them" % args[0])
         return thread
-    users = [m for m in load(tid) if m["role"] == "user"]
+    st = local_store()
+    users = [m for m in st.window(tid) if m["role"] == "user"] if isinstance(st, Store) else []
     title = _title(users[0]["text"]) if users else tid
-    _tell('continuing "%s" (%d turn%s)' % (title, len(users), "" if len(users) == 1 else "s"))
+    count = "at least " if users and users[0].get("limited") else ""
+    _tell('continuing "%s" (%s%d turn%s)' % (title, count, len(users), "" if len(users) == 1 else "s"))
     return tid
 
 

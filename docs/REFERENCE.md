@@ -1242,8 +1242,12 @@ and may change freely.
    flag past the lowering. When one ran and the copy holds nothing new,
    a done is asked again once (`do.NOTHING_CHANGED_AGAIN`), then shown
    as `nothing changed: HINT`. A run that only read ends as it said. A
-   done right after a step that exited non-zero is asked again once with
-   its exit code (`do.FAILED_AGAIN`). A second one is shown as `the last
+   done after a failed step or proof is asked again once with
+   its exit code. The event keeps the actual status. A simple test,
+   bracket test, grep, egrep, fgrep, diff or cmp returning 1 is a
+   negative observation. A proof returning 1 still fails. Other
+   operational failures use the retry (`do.FAILED_AGAIN`). A second
+   one is shown as `the last
    step exited N: HINT`, and the run exits 1. A step is a line or
    a block: two or more lines, kept exactly as
    written and never joined
@@ -2149,8 +2153,13 @@ and may change freely.
    Numbers and names, never a
    command's text or its arguments. `spark serve --audit [N]
    [--porcelain]` prints the newest N (50 by default), one line each. A
-   trail that does not open is one signed line, exit 2, never written
-   over. `GET /api/config` returns no key matching `KEY|TOKEN|SECRET`,
+   trail that does not open is one signed line, exit 2. The audit
+   rotates at 500,000 bytes and keeps one previous segment. Reads
+   authenticate newest records first. A failed audit write leaves
+   the operation result intact. Look for `X-Spark-Audit` on the
+   page response or the MCP warning on stderr. Do not retry a
+   mutation just because its record failed.
+   `GET /api/config` returns no key matching `KEY|TOKEN|SECRET`,
    whatever spark.env holds. It carries `https` too: the page's `mode`
    (`off`, `own` or `pair`) and its `link`. In own mode it adds the
    root's `ca` link on the port plus one and that link's QR (`ca_qr`).
@@ -2628,8 +2637,8 @@ and may change freely.
     eval, a backslash inside a word, an interpreter handed inline code
     or a script on stdin, and a curl or wget upload. It is also
     `REWRITTEN`, the 5 `CARRIERS` and `TOO_DEEP`, named before a danger
-    reason. And it is `OFF_MACHINE`, a command that sends data off this
-    machine, read through `persona._read` past wrappers and pipes. That
+    reason. The `OFF_MACHINE` check recognizes some network transfers,
+    reading through `persona._read` past wrappers and pipes. That
     is scp or rsync to a host, and nc, socat, ssh or mail fed a file or
     a pipe. It is a variable inside a URL or a header, wget's body from
     a file, and a /dev/tcp redirection. A download, git push and fetch,
@@ -2639,7 +2648,10 @@ and may change freely.
     whole and line by line. An edit is held to the same two. `edit
     <command>` is one line: its whitespace folds, so an edit turns a
     block into a line. Anything else runs on the program's `run` with
-    the user's own rights. A program that cannot vouch for every step
+    the user's own rights, environment and network access. Treat
+    an approving app or ACP client as trusted. Registered MCP programs
+    execute locally even for discovery and have network access too.
+    A program that cannot vouch for every step
     drives the run with `--sandbox`. EOF while a step waits is quit.
     Every refusal before the run is one `end` event, reason `refused`,
     rc 2, and nothing else on stdout. The refusals are an option spark
@@ -2679,13 +2691,21 @@ and may change freely.
     object. A resource read is `RESOURCE_MAX` (256 kB) at most.
     initialize and tools/list wait 5 seconds, a resource read 10. A
     tools/call waits `mcp.CALL_TIMEOUT`, `do.STEP_TIMEOUT` (120
-    seconds), a ceiling no progress extends. A request past its wait is
-    cancelled at the server (`notifications/cancelled`) and refused. A
+    seconds), including time spent answering a form. Neither progress
+    nor a question extends it. Late answers are withheld. A timeout
+    during initialize closes the connection without cancellation.
+    A later timed-out request sends one `notifications/cancelled`
+    when the transport allows and is refused. A
     message to a server is written within `WRITE_TIMEOUT` (5 seconds). A
     server that sends more than `SERVER_ASKS_MAX` (64) requests of its
     own while spark waits on one is closed. Progress is heard for the
     call's own token alone, and only while it increases. A server's list
-    is read `PAGES_MAX` (8) pages, `TOOLS_MAX` (128) tools. A tool is
+    is read `PAGES_MAX` (8) pages, `TOOLS_MAX` (128) tools. Resource
+    discovery shares those caps and one five-second deadline across
+    pages. Invalid, repeated or unfinished cursors refuse the call.
+    Refresh shares its deadline across servers. Each tool and value
+    cache takes at most 1 MiB of complete rows and warns on omission.
+    A tool is
     offered only when its name matches `mcp.TOOL_NAME`
     (`^[a-z][a-z0-9_]{0,63}$`), its title as sent matches `mcp.TITLE`,
     and its input schema is an object whose property names match
@@ -3380,6 +3400,34 @@ and measure grounding for every model `auto` can pick.
   in one spark state directory share a lock. Independent launches do not
   share it; do not start them during removal.
 
+## Retention
+
+| Local data | Lifetime and behavior with history off | `spark clear --history` |
+|---|---|---|
+| Regular threads | 30 days by default from last write. Off hides existing files and stops new recording. | Removes |
+| Kept threads | Until released. Off stops automatic continuation. Explicit selection by id can still read and append. | Keeps |
+| Chat prompt recall | Up to 500 lines, subject to file age. Off disables automatic recall and saving. | Removes, including legacy recall. Open chats cannot save the old snapshot. |
+| Turn statistics | Day files age with history. Off stops recording. | Removes |
+| Check changes | Up to 2000 changes within the configured days. Off stops recording. | Removes |
+| Ledger | Explicit notes and fixes have their own caps. A positive history period ages them. Drill schedules persist. | Keeps |
+| Soul and remembered facts | Explicit settings independent of history. | Keeps |
+| Admin and tool audit | Independent of history. Current and previous segments. | Keeps |
+| User exports | Copies belong to the user wherever saved. | Keeps |
+
+These controls act on the local account. A shell's own history and
+copies made elsewhere are separate. Deletion does not guarantee secure
+erasure. Expired regular files cannot supply a new turn, even before
+the next pruning pass. Unlocked keys are unnecessary for age checks.
+
+A fresh file argument authorizes sending that input. A chat can reuse
+a retained `/read` excerpt and its reply at the same scheme, host and
+port. A different endpoint, a legacy record without an origin or a
+prompt-line follow-up lacks that authority. Supply the file again to
+move the conversation. Named editor panes bind to their mode and
+origin. Recognized secrets are held before model requests, including
+task feedback and replay. Local execution approval covers the exact
+command and grants no further permission to send its contents.
+
 ## Context read limits
 
 `forge.read_file` reads at most 64,003 bytes per reference before
@@ -3405,7 +3453,11 @@ A damaged record still earns the usual skipped-record notice.
 `same_text` scans forwards within the same budget and stops at the
 first user message; no match means sending the source again. Full
 thread display, export and whole-blob vault reads keep their existing
-whole-file authentication and corruption rules.
+whole-file authentication and corruption rules. Summaries inspect at
+most 64 messages and mark limited counts. A long task keeps its goal
+and up to 32 recent messages, with a separate byte budget at each end.
+Peer prompt continuation requests `?context=line` so fitting and file
+exclusion happen before transmission.
 
 `bounded.regular` opens with `O_NONBLOCK` and checks the opened inode:
 a named pipe, device, directory, or a symlink to one is refused
