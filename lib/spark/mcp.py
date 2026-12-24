@@ -718,7 +718,7 @@ class Server:
             elif on_note is not None:
                 on_note(msg)
 
-    def _answer(self, msg, end):
+    def _answer(self, msg, end=float("inf")):
         """A request from the server: ping and elicitation/create are
         answered; anything else (sampling, roots) is not a method here."""
         method, rid = msg.get("method"), msg.get("id")

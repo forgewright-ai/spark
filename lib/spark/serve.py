@@ -450,9 +450,13 @@ def cmd_show():
     for label, value in rows:
         say("  %-8s %s" % (label, value))
     if cfg.base_url or cfg.client:
+        if brain and not brain.forge and brain.url.startswith("http://"):
+            say("  engine   raw HTTP -- no transport encryption")
         return 0
     engine_is = {"ok": "serving at %s" % url, "loading": "loading at %s" % url}.get(st, "not running")
     say("  %-8s %s (%s)" % ("engine", engine_is, UNIT_WORD[units[0]]))
+    if st in ("ok", "loading"):
+        say("  network  raw HTTP -- no transport encryption")
     from . import forgeserve
     page_is = ("%s/login" % forgeserve.link_url(cfg, furl)) if isinstance(fh, dict) else "not running"
     say("  %-8s %s (%s)" % ("page", page_is, UNIT_WORD[units[1]]))

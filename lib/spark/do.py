@@ -345,6 +345,9 @@ def _driver(cfg, url, model, is_forge):
     """The stem of the model that drives the run: the ember role's when
     two models serve at the resolved url, else the brain's own stem.
     Nothing is hardcoded; the answer is whatever the server reports."""
+    roles = wire.brain_roles(cfg, url, is_forge)
+    if roles:
+        return roles.get("ember", model)
     try:
         rows = wire.models(cfg, url, forge=is_forge)
     except wire.BrainError:
@@ -813,6 +816,9 @@ def hold(text, command=""):
     CHECKSUM_LINE whose digest is one of DIGEST_LENGTHS is read as
     blanks."""
     seen = text
+    match = FEEDBACK_HEAD.match(text)
+    if not command and match:
+        command = match.group(1)
     if _checksum_tool(command):
         seen = CHECKSUM_LINE.sub(lambda m: ("-" * len(m.group(1)) if len(m.group(1)) in DIGEST_LENGTHS
                                             else m.group(1)) + m.group(2), text)
@@ -1728,7 +1734,7 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
             gone = sandbox.lost(box, now, before[1]) if now is not None and box.get("keep") else []
             text = feedback(command, rc, tail, proposed, proof if prc is not None else "", prc, man,
                             told(before, cwd, box, now))
-            text, more, shapes = hold(text)
+            text, more, shapes = hold(text, command)
             held += more
             names = list(dict.fromkeys(names + shapes))
             extra = {}

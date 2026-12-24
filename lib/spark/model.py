@@ -612,7 +612,10 @@ def cmd_model(args):
         bad = False
         width = max(12, max(len(r["name"]) for r in rows))
         for r in rows:
-            if r["status"] == "ok":
+            if r["status"] == "unverified":
+                bad = True
+                say("unknown %s unverified -- no catalog digest" % r["name"])
+            elif r["status"] == "ok":
                 say("%-7s%-*s intact (%.1f GB)" % ("ok", width, r["name"], r["bytes"] / 2**30))
             else:
                 bad = True

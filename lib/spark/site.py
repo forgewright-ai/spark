@@ -409,6 +409,8 @@ def share_facts(cfg):
         return [("shared engine", not cfg.share, why)]
     import grp
     facts = []
+    if os.path.exists(TOKEN_FILE + ".revoking"):
+        facts.append(("revocation", False, "incomplete -- repeat spark serve share off"))
     try:
         mem = grp.getgrnam("spark").gr_mem
         facts.append(("spark group", True, "%d member%s%s" % (len(mem), "" if len(mem) == 1 else "s",
@@ -439,6 +441,97 @@ def share_facts(cfg):
     return facts
 
 
+def _key_status(host, port, token):
+    """Direct to our owned listener only. No proxy, discovery or redirects."""
+    import http.client
+    conn = http.client.HTTPConnection(host, port, timeout=5)
+    try:
+        conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + token})
+        with conn.getresponse() as response:
+            return response.status
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0
+    finally:
+        conn.close()
+
+
+def _unshare(cfg):
+    """Unpublish first, then retire the managed bearer. Leave a private
+    retry marker until both the owner and refusal probes have passed."""
+    import secrets
+    from . import engine, own_address, serve, vault, wire
+    pending = TOKEN_FILE + ".revoking"
+    if cfg.client or cfg.base_url:
+        say("! this is a client -- turn sharing off on the engine's machine")
+        return 2
+    published = cfg.share or any(os.path.lexists(p) for p in (SHARE_TOKEN, SHARE_URL))
+    retry = os.path.exists(pending)
+    if not published and not retry:
+        return 0
+    if cfg.local_token_file != TOKEN_FILE or os.path.islink(TOKEN_FILE):
+        set_keys(SITE_SHARE="no")
+        apply(SHARE_ROWS, settings_saved=True)
+        say("! external key unchanged -- revoke it at its source and restart the engine")
+        return 1
+    try:
+        host = urlsplit(wire.serve_url()).hostname
+        pids = engine.server_pids(cfg.port)
+        mine = engine.pidfile_pid()
+        running = bool(pids)
+        if running and (pids != [mine] or not host or not own_address(host)
+                        or " --api-key-file %s " % TOKEN_FILE not in " " + engine.pid_cmdline(mine) + " "):
+            say("! cannot confirm engine ownership -- sharing may still be active")
+            return 1
+        if not retry:
+            old = wire._read_file(TOKEN_FILE)
+            if not old or (running and _key_status(host, cfg.port, old) != 200):
+                say("! cannot verify the managed engine key -- sharing may still be active")
+                return 1
+            # Only the old bearer, already held in the private engine store,
+            # is needed for a retry after interruption.
+            vault.write_private(pending, ((host if running else "-") + "\n" + old).encode(), durable=True)
+        with open(pending, encoding="utf-8") as f:
+            previous, old = f.read().split("\n", 1)
+        set_keys(SITE_SHARE="no")
+        if apply(SHARE_ROWS, settings_saved=True) or any(os.path.lexists(p) for p in (SHARE_TOKEN, SHARE_URL)):
+            say("! shared files may remain -- repeat spark serve share off")
+            return 1
+        unit = engine.service_state(cfg) == "loaded"
+        if running:
+            if unit:
+                engine.service_stop(noreload=False)
+            else:
+                engine.terminate([mine])
+            if engine.wait_gone([mine], 20) or engine.server_pids(cfg.port):
+                say("! managed engine still running -- repeat spark serve share off")
+                return 1
+            engine.forget()
+        with engine.launch_lock():
+            if engine.server_pids(cfg.port):
+                say("! engine changed during revocation -- repeat spark serve share off")
+                return 1
+            new = secrets.token_urlsafe(32)
+            vault.write_private(TOKEN_FILE, (new + "\n").encode(), durable=True)
+            wire.drop_cache()
+        if running or previous != "-":
+            host = host if running else previous
+            if not own_address(host):
+                raise OSError("address unavailable")
+            rc = serve.cmd_serve([] if unit else ["--host", host], by_hand=not unit)
+            if (rc or engine.pidfile_pid() not in engine.server_pids(cfg.port)
+                    or _key_status(host, cfg.port, old) not in (401, 403)
+                    or _key_status(host, cfg.port, new) != 200):
+                say("! revocation not verified -- repeat spark serve share off")
+                return 1
+        os.unlink(pending)
+        say("ok     share        managed key rotated" + (" and old key refused" if running or previous != "-"
+                                                       else " with engine stopped"))
+        return 0
+    except (OSError, ValueError, engine.EngineError):
+        say("! revocation incomplete -- repeat spark serve share off")
+        return 1
+
+
 def cmd_share(args):
     cfg = config.load()
     if args and args[0] in ("-h", "--help", "help"):
@@ -459,7 +552,12 @@ def cmd_share(args):
     if args[0] == "on" and why:
         say("%s serve share -- %s" % (MARK, why))
         return 2
-    set_keys(SITE_SHARE="yes" if args[0] == "on" else "no")
+    if args[0] == "off":
+        return _unshare(cfg)
+    if os.path.exists(TOKEN_FILE + ".revoking"):
+        say("! finish spark serve share off before sharing again")
+        return 1
+    set_keys(SITE_SHARE="yes")
     return apply(SHARE_ROWS, settings_saved=True)
 
 

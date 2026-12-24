@@ -138,15 +138,14 @@ def version():
     try:
         with open(path, encoding="utf-8") as f:
             cached = json.load(f)
-        if cached.get("sha") == sha and cached.get("v"):
+        if isinstance(cached, dict) and cached.get("sha") == sha and isinstance(cached.get("v"), str) and cached["v"]:
             return cached["v"]
     except (OSError, ValueError, KeyError):
         pass
     v = _describe(sha)
     try:
         state_dir()
-        with os.fdopen(vault.open_private(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w", encoding="utf-8") as f:
-            json.dump({"sha": sha, "v": v}, f)
+        vault.write_private(path, json.dumps({"sha": sha, "v": v}).encode())
     except OSError:
         pass
     return v

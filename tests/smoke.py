@@ -4369,6 +4369,7 @@ def model_name_cases(t):
 
 def model_selection_cases(t):
     """The startup resolver must not substitute a file for an explicit choice."""
+    import hashlib
     from pathlib import Path
     from unittest.mock import patch
     from spark import config, engine, wire
@@ -4388,7 +4389,7 @@ def model_selection_cases(t):
         other.write_bytes(b"scratch fixture")
         (conf / "models.env").write_text("".join(
             'MODEL_%s="%s https://example.invalid/model.gguf 1 %s 1"\nMODEL_%s_LICENSE="MIT"\n'
-            % (key, file, "0" * 64, key) for key, file in (
+            % (key, file, hashlib.sha256(b"scratch fixture").hexdigest(), key) for key, file in (
                 ("NAMED_LINE", primary.name), ("NAMED_CHAT", chat.name), ("SAME_FILE", primary.name))))
         env = {"HOME": tmp, "PATH": os.defpath, "SPARK_MODELS_DIR": str(weights), "SPARK_ENGINE_DIR": tmp,
                "SPARK_SERVE_HOST": "127.0.0.1", "SPARK_NO_REFRESH": "1", "PYTHONDONTWRITEBYTECODE": "1"}
@@ -4422,7 +4423,7 @@ def model_selection_cases(t):
 
             scenario("", "selected model named-line is unavailable", SITE_AI_MODEL="named-line")
             scenario("", "no answer from SPARK_BASE_URL", SITE_AI_MODEL="named-line", SPARK_BASE_URL="http://127.0.0.1:9")
-            scenario(str(other), SITE_AI_MODEL="auto")
+            scenario("", SITE_AI_MODEL="auto")
             scenario("", SITE_AI_MODEL="none")
             scenario(str(other), SITE_AI_MODEL="named-line", SPARK_MODEL=other.name)
             scenario(str(other), SITE_AI_MODEL="none", SPARK_MODEL=str(other))

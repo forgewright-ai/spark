@@ -29,49 +29,64 @@ def _hash_file(path):
 def _load_cache():
     try:
         with open(VERIFY_JSON, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
 def _save_cache(cache):
     state_dir()
-    fd = vault.open_private(VERIFY_JSON, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(cache, f)
+    vault.write_private(VERIFY_JSON, json.dumps(cache).encode())
 
 
-def verify_all(cfg, force=False):
-    """[{name, file, path, bytes, status: ok|bad, cached, at}] -- one entry
-    per config.model_tables() row whose file exists under cfg.models_dir,
-    catalog order. sha256 in 1 MiB chunks; the result is cached in
-    ~/.local/state/spark/verify.json, keyed by file name, as {sha, mtime,
-    size, at}. force=False (the check row) re-hashes a file only when its
-    mtime or size differs from the cached entry, or the entry is older
-    than a day; force=True (spark model verify) always re-hashes. A file
-    not on disk is skipped, never reported. Never deletes anything."""
-    cache = _load_cache()
-    now = time.time()
-    changed = False
-    out = []
+def inventory(cfg):
+    """Catalog pins plus every installed or explicitly selected local weight."""
+    known = {}
     for row in config.model_tables():
-        name, fname, _url, _bytes, sha = row[0], row[1], row[2], row[3], row[4]
-        path = os.path.join(cfg.models_dir, fname)
-        if not os.path.isfile(path):
+        known.setdefault(row[1], []).append((row[0], row[4]))
+    paths = [os.path.join(cfg.models_dir, name) for name in known]
+    try:
+        paths += [os.path.join(cfg.models_dir, name) for name in sorted(os.listdir(cfg.models_dir))
+                  if name.endswith(".gguf") and name not in known]
+    except FileNotFoundError:
+        pass
+    override = getattr(cfg, "model", "")
+    if override:
+        paths.append(os.path.join(cfg.models_dir, override))
+    for path in dict.fromkeys(paths):
+        if os.path.isfile(path):
+            fname = os.path.basename(path)
+            yield path, known.get(fname, [(fname, "")])
+
+
+def _identity(path):
+    st = os.stat(path)
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def verify_all(cfg, force=False, selected=None):
+    """Hash only pinned files, using the same inventory at launch and verification."""
+    cache, now, changed, out = _load_cache(), time.time(), False, []
+    for path, pins in inventory(cfg):
+        if selected is not None and path not in selected:
             continue
-        st = os.stat(path)
-        entry = cache.get(fname)
-        stale = (force or not entry or entry.get("mtime") != st.st_mtime
-                 or entry.get("size") != st.st_size or now - entry.get("at", 0) > MAX_AGE)
-        if stale:
-            entry = {"sha": _hash_file(path), "mtime": st.st_mtime, "size": st.st_size, "at": now}
-            cache[fname] = entry
+        key = os.path.abspath(path)
+        identity = _identity(path)
+        entry = cache.get(key)
+        cached = bool(not force and isinstance(entry, dict) and entry.get("identity") == identity
+                      and isinstance(entry.get("sha"), str) and type(entry.get("at")) in (float, int)
+                      and now - MAX_AGE <= entry["at"] <= now)
+        if not cached and pins[0][1]:
+            digest = _hash_file(path)
+            if _identity(path) != identity:
+                raise OSError("model changed during verification")
+            cache[key] = entry = {"sha": digest, "identity": identity, "at": now}
             changed = True
-            cached = False
-        else:
-            cached = True
-        out.append({"name": name, "file": fname, "path": path, "bytes": st.st_size,
-                    "status": "ok" if entry["sha"] == sha else "bad", "cached": cached, "at": entry["at"]})
+        for name, sha in pins:
+            status = ("ok" if entry["sha"] == sha else "bad") if sha else "unverified"
+            out.append({"name": name, "file": os.path.basename(path), "path": path, "bytes": identity[2],
+                        "status": status, "cached": cached, "at": entry["at"] if sha else now})
     if changed:
         _save_cache(cache)
     return out

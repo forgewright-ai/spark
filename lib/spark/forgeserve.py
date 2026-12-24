@@ -869,10 +869,12 @@ def _watch_reader(method):
     @wraps(method)
     def run(self, *args):
         token = wire.BODY_PEER.set(self._connected)
+        limit = wire.GENERATION_END.set(None)
         try:
             return method(self, *args)
         finally:
             wire.BODY_PEER.reset(token)
+            wire.GENERATION_END.reset(limit)
     return run
 
 
@@ -1330,6 +1332,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 r = wire._post(cfg, up, body, timeout, stream=stream)
             except wire.BrainError as e:
+                if e.kind == "cut" and not self._connected():
+                    self._status = 499
+                    return None
                 if e.kind == "down":
                     self.server.upstream.resolve(fresh=True)
                 return self._error(502, e.kind, e.hint)
@@ -1568,7 +1573,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "bad", ID_HINT)
         if not st.exists(tid):
             return self._error(404, "missing", "no thread %s" % tid)
-        if self.query.get("context") == ["line"]:
+        if getattr(self, "query", {}).get("context") == ["line"]:
             msgs = [{"role": m["role"], "text": m["content"]} for m in st.history(tid, origin="")]
             return self._json(200, {"id": tid, "messages": msgs})
         # a chat's /read keeps its file's text on the record for the model
@@ -1776,6 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
             queue.wait(ticket, self._connected,
                        (lambda: self._emit("queued", {})) if sse else None)
             acquired = True
+            wire.GENERATION_END.set(time.monotonic() + wire.BODY_SECONDS)
             return ticket
         except ConnectionAbortedError:
             self._status = 499

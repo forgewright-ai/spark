@@ -225,11 +225,8 @@ def model_file(cfg, role="spark"):
         return os.path.join(cfg.models_dir, chosen)
     if choice != "auto":
         return ""    # a named choice is not permission to serve a different file
-    try:
-        files = [os.path.join(cfg.models_dir, f) for f in os.listdir(cfg.models_dir) if f.endswith(".gguf")]
-    except OSError:
-        return ""
-    files = [f for f in files if os.path.isfile(f)]
+    from . import verify
+    files = [path for path, pins in verify.inventory(cfg) if pins[0][1]]
     return max(files, key=os.path.getmtime) if files else ""
 
 
@@ -258,6 +255,7 @@ def resolve_for_spawn(cfg):
     m = model_file(cfg)
     if not m:
         raise EngineError(unavailable_model_hint(cfg) or "no model downloaded -- spark update", EX_CONFIG)
+    _check_files(cfg, roles(cfg))
     ec = cfg.ember_model
     if ec not in ("auto", "none"):
         chosen = chosen_model_name(cfg, "ember")
@@ -275,6 +273,18 @@ def resolve_for_spawn(cfg):
         if not os.path.isfile(os.path.join(cfg.models_dir, chosen)):
             raise EngineError("selected chat model %s is unavailable -- spark update" % ec, EX_CONFIG)
     return b, m
+
+
+def _check_files(cfg, files):
+    from . import verify
+    paths = set(filter(None, files.values()))
+    try:
+        rows = verify.verify_all(cfg, selected=paths)
+    except OSError as exc:
+        raise EngineError("cannot verify the selected model -- spark model verify", EX_CONFIG) from exc
+    if (paths != {r["path"] for r in rows} or any(
+            r["status"] == "bad" or (r["status"] == "unverified" and not cfg.model) for r in rows)):
+        raise EngineError("selected model damaged or unavailable -- spark model verify", EX_CONFIG)
 
 
 def tuning_args(cfg):
@@ -373,13 +383,15 @@ def host_cache_budget(cfg):
     return str(CACHE_RAM_MIB)
 
 
-def server_cmd(cfg, host):
+def server_cmd(cfg, host, *, launch=False):
     """The llama-server argv. With an ember: the router (one process, one
     port; a child per model on demand, presets.ini giving each its args;
     the request's `model` field picks spark or ember). Without: the single
     server as v0.3, aliased spark and by its file stem, so `model: spark`
     (or anything) is accepted and /v1/models still names the file."""
     files = roles(cfg)
+    if launch:
+        _check_files(cfg, files)
     # the prompt cache in RAM is host_cache_budget's: off unless the
     # machine has the memory (llama-server's own default, 8 GiB, is more
     # than a small box has). SPARK_EXTRA_ARGS comes last and may set a
@@ -997,7 +1009,7 @@ def spawn_locked(cfg, host):
     _rotate_log()
     log = vault.open_private(SERVE_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
     try:
-        p = subprocess.Popen(render_wrap(server_cmd(cfg, host)), env=server_env(cfg), stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(render_wrap(server_cmd(cfg, host, launch=True)), env=server_env(cfg), stdin=subprocess.DEVNULL,
                              stdout=log, stderr=log, start_new_session=True)
     finally:
         os.close(log)
@@ -1010,7 +1022,7 @@ def exec_foreground(cfg, host):
     # The private lock descriptor closes on exec, after the PID is recorded.
     with launch_lock():
         write_pidfile(os.getpid())
-        argv = render_wrap(server_cmd(cfg, host))
+        argv = render_wrap(server_cmd(cfg, host, launch=True))
         if argv[0] == "sg":
             os.execvpe("sg", argv, server_env(cfg))
         else:

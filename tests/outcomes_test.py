@@ -177,6 +177,120 @@ class Commands(unittest.TestCase):
             forge._write_chat_history(Mock(get_current_history_length=lambda: 1, get_history_item=lambda i: "old"), before)
             self.assertFalse((root / "chat-history").exists())
 
+    def test_inventory(self):
+        import hashlib
+        home = Path(self.home)
+        config = home / ".config/spark"
+        config.mkdir(parents=True)
+        launcher = home / "llama-server"
+        launcher.write_text("#!/bin/sh\nexit 42\n")
+        launcher.chmod(0o700)
+        model = home / "fixture.gguf"
+        model.write_bytes(b"model")
+        env = dict(SPARK_MODELS_DIR=str(home), SPARK_ENGINE_DIR=str(home), SPARK_SERVE_HOST="127.0.0.1",
+                   SPARK_BASE_URL="", SITE_EMBER_MODEL="none")
+        self.assertIn("unverified", self.spark("model", "verify", **env).stdout)
+        self.assertEqual(self.spark("serve", "--foreground", **env).returncode, 78)
+        (config / "models.env").write_text('MODEL_FIXTURE="fixture.gguf https://example.invalid/m 5 %s 1"\n'
+                                           'MODEL_FIXTURE_LICENSE="MIT"\n' % hashlib.sha256(b"model").hexdigest())
+        env["SITE_AI_MODEL"] = "fixture"
+        self.assertEqual(self.spark("model", "verify", **env).returncode, 0)
+        stamp = model.stat()
+        model.write_bytes(b"wrong")
+        os.utime(model, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(self.spark("serve", "--foreground", **env).returncode, 78)
+        self.assertEqual(self.spark("model", "verify", **env).returncode, 1)
+
+    def test_cache_shapes(self):
+        state = Path(self.home, ".local/state/spark")
+        state.mkdir(parents=True)
+        for f in ("verify.json", "version", "brain"):
+            (state / f).write_text("[]")
+        self.spark("ver")
+        self.spark("model", "verify")
+        self.spark("brain")
+
+    def test_metadata_counts(self):
+        self.task({"kind": "done", "hint": "nothing needed"})
+        self.assertEqual(self.server.lookups, 1)
+
+    def test_revoke(self):
+        from serve_smoke import STUB_SERVER, free_port
+        import urllib.error
+        import urllib.request
+        root = Path(self.home)
+        port = free_port()
+        token = root / ".local/state/spark/api-token"
+        launcher = root / "llama-server"
+        launcher.write_text(STUB_SERVER)
+        launcher.chmod(0o700)
+        (root / "stub.gguf").write_text("fixture")
+        for name in ("systemctl", "launchctl"):
+            stub = root / name
+            stub.write_text("#!/bin/sh\nexit 1\n")
+            stub.chmod(0o700)
+        env = dict(SPARK_NO_APPLY="1", SPARK_ENGINE_DIR=self.home, SPARK_MODELS_DIR=self.home,
+                   SPARK_MODEL="stub.gguf", SPARK_PORT=str(port), SPARK_BASE_URL="", PATH=self.home + ":" + os.defpath,
+                   SPARK_SHARE_TOKEN=self.home + "/shared", SPARK_SHARE_URL=self.home + "/url",
+                   SPARK_SERVE_HOST="127.0.0.1", SPARK_FORGE_PORT=str(free_port()))
+        def access(value):
+            req = urllib.request.Request("http://127.0.0.1:%d/v1/models" % port,
+                                         headers={"Authorization": "Bearer " + value})
+            try:
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                e.close()
+                return e.code
+        try:
+            p = self.spark("serve", "--host", "127.0.0.1", **env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            old = token.read_text().strip()
+            self.assertEqual(access(old), 200)
+            conf = root / ".config/spark/site.env"
+            conf.parent.mkdir(parents=True, exist_ok=True)
+            conf.write_text("SITE_SHARE=yes\n")
+            p = self.spark("serve", "share", "off", **env)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(access(old), 401)
+            current = token.read_text().strip()
+            self.assertEqual(access(current), 200)
+            self.assertEqual(self.spark("serve", "share", "off", **env).returncode, 0)
+            self.assertEqual(token.read_text().strip(), current)
+        finally:
+            self.spark("serve", "off", **env)
+
+    def test_preheaders(self):
+        started, resume, connected = threading.Event(), threading.Event(), threading.Event()
+        connected.set()
+        def slow(h):
+            started.set()
+            resume.wait(4)
+            try:
+                h.send({})
+            except OSError:
+                pass  # cancelled before headers
+        def call():
+            wire.BODY_PEER.set(connected.is_set)
+            try:
+                with wire._post(None, self.server.url, {}, 5):
+                    pass
+            except wire.BrainError as e:
+                errors.append(e.kind)
+        errors = []
+        with patch.object(Model, "do_POST", slow), patch.object(wire, "request_headers", return_value={}):
+            worker = threading.Thread(target=call)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                connected.clear()
+                worker.join(1.5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, ["cut"])
+            finally:
+                resume.set()
+                worker.join(5)
+
     def test_metadata(self):
         self.server.models = [None]
         self.spark("brain")

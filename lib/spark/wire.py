@@ -59,6 +59,7 @@ BODY_SECONDS = 30 * 60
 READ_BYTES = 32 * 1024
 # The active page request only. Ordinary CLI calls have no downstream peer.
 BODY_PEER = ContextVar("body_peer", default=None)
+GENERATION_END = ContextVar("generation_end", default=None)
 PEER_INTERVAL = 0.2
 
 
@@ -84,7 +85,7 @@ class Body:
         self.gone = False
 
     def __enter__(self):
-        self.deadline = time.monotonic() + self.seconds
+        self.deadline = min(time.monotonic() + self.seconds, GENERATION_END.get() or float("inf"))
         peer = BODY_PEER.get()
         # HTTPError wraps HTTPResponse. urllib's HTTP(S) file owns the socket;
         # an in-memory response needs only the monotonic checks below.
@@ -290,6 +291,61 @@ class ForgeTransportError(OSError):
     """A local policy refusal, not a failed connection or a sent request."""
 
 
+class _WatchHeaders:
+    """Watch the owned upstream socket while urllib waits for HTTP headers.
+    Delegate connection creation, including TLS and pinning, unchanged."""
+
+    def do_open(self, factory, req, **kwargs):
+        peer = BODY_PEER.get()
+        if peer is None:
+            return super().do_open(factory, req, **kwargs)
+        stop = threading.Event()
+        end = GENERATION_END.get() or time.monotonic() + BODY_SECONDS
+        reason = []
+
+        def watched(*args, **options):
+            conn = factory(*args, **options)
+
+            def watch():
+                while not stop.wait(min(PEER_INTERVAL, max(0, end - time.monotonic()))):
+                    gone = not peer()
+                    if gone or time.monotonic() >= end:
+                        reason.append("cut" if gone else "timeout")
+                        sock = conn.sock
+                        if sock is not None:
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                            return
+                        if stop.wait(PEER_INTERVAL):
+                            return
+
+            threading.Thread(target=watch, name="spark-headers", daemon=True).start()
+            return conn
+
+        try:
+            response = super().do_open(watched, req, **kwargs)
+            if reason:
+                response.close()
+                raise BrainError(reason[0], "upstream request interrupted")
+            return response
+        except (OSError, http.client.HTTPException):
+            if reason:
+                raise BrainError(reason[0], "upstream request interrupted") from None
+            raise
+        finally:
+            stop.set()
+
+
+class _PageHTTP(_WatchHeaders, urllib.request.HTTPHandler):
+    pass
+
+
+class _PageHTTPS(_WatchHeaders, tls.TrustHandler):
+    pass
+
+
 def open_request(req, timeout, *, forge=False):
     """A known Forge's account, store and model requests are private even
     without a token. Public discovery uses forge_health, not this path."""
@@ -299,6 +355,9 @@ def open_request(req, timeout, *, forge=False):
         req._spark_private_forge = True  # also constrain redirects without a bearer
         if req.type == "http":
             return _LOCAL_FORGE.open(req, timeout=timeout)
+    if BODY_PEER.get() is not None and req.get_method() == "POST":
+        opener = urllib.request.build_opener(_OriginRedirect(), _PageHTTP(), _PageHTTPS())
+        return opener.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -613,11 +672,28 @@ def candidates(cfg):
     return out
 
 
+def _cache_key(cfg, urls):
+    import hashlib
+    # Role aliases belong to the responding principal. Bind the snapshot
+    # without ever writing a bearer or a URL query into the cache key.
+    key = [(url, request_headers(cfg, url).get("Authorization"),
+            request_headers(cfg, url, forge=True).get("Authorization")) for url in urls]
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+
+def _valid_cache(d, key):
+    return (isinstance(d, dict) and d.get("key") == key and type(d.get("t")) in (float, int)
+            and 0 <= time.time() - d["t"] < CACHE_TTL and isinstance(d.get("model"), str)
+            and isinstance(d.get("url"), str) and isinstance(d.get("forge"), bool)
+            and isinstance(d.get("roles"), dict)
+            and all(isinstance(v, str) for v in d["roles"].values()))
+
+
 def _read_cache(key):
     try:
         with open(BRAIN_CACHE, encoding="utf-8") as f:
             d = json.load(f)
-        if d.get("key") == key and time.time() - d["t"] < CACHE_TTL:
+        if _valid_cache(d, key):
             return Brain(d["url"], d["model"], bool(d.get("forge")))
     except (OSError, ValueError, KeyError):
         pass
@@ -634,13 +710,14 @@ def _write_cache(key, url, model, forge, roles=None):
         pass
 
 
-def brain_roles(cfg):
+def brain_roles(cfg, url=None, forge=None):
     """{role: model file stem} of the cached brain, {} when unknown. The
     turn log records the model that answered, not the brain's default."""
     try:
         with open(BRAIN_CACHE, encoding="utf-8") as f:
             d = json.load(f)
-        if d.get("key") == "|".join(candidates(cfg)) and time.time() - d["t"] < CACHE_TTL:
+        if (_valid_cache(d, _cache_key(cfg, candidates(cfg))) and (url is None or d["url"] == url)
+                and (forge is None or forge == d["forge"])):
             return d.get("roles") or {}
     except (OSError, ValueError, KeyError):
         pass
@@ -853,10 +930,10 @@ def resolve_brain(cfg, fresh=False):
     a different SPARK_BASE_URL in this shell is never answered from
     another shell's cache."""
     cands = candidates(cfg)
-    key = "|".join(cands)
+    key = _cache_key(cfg, cands)
     if not fresh:
         hit = _read_cache(key)
-        if hit:
+        if hit and hit.url in cands:
             return hit
     loading = None
     for url in cands:
@@ -878,11 +955,9 @@ def resolve_brain(cfg, fresh=False):
         st = health(url)
         debug("health %s -> %s" % (url, st))
         if st == "ok":
-            model = model_stem(cfg, url)
-            try:
-                rs = dict((a, st) for a, st, _l in models(cfg, url))
-            except (BrainError, Exception):
-                rs = {}
+            rows = models(cfg, url)
+            rs = {a: stem for a, stem, _ in rows}
+            model = rs.get("spark") or (rows[0][1] if rows else "?")
             _write_cache(key, url, model, False, rs)
             note_peer(cfg, url, "engine")
             return Brain(url, model, False)

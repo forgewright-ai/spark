@@ -290,7 +290,11 @@ class Session:
             return messages
         out = []
         for message in messages:
-            content, names = textmod.hold_secrets(message["content"])
+            if self.mode == "do":
+                from . import do
+                content, _, names = do.hold(message["content"])
+            else:
+                content, names = textmod.hold_secrets(message["content"])
             if names and not getattr(self, "_held", False):
                 print("! held back possible secrets from the model", file=sys.stderr)
                 self._held = True
@@ -363,8 +367,8 @@ class Session:
             return self._role_model
         m = self.model
         try:
-            rs = wire.brain_roles(self.cfg)
-            if self.role not in rs:
+            rs = wire.brain_roles(self.cfg, self.url, self.forge)
+            if not rs:
                 rs = dict((a, st) for a, st, _l in wire.models(self.cfg, self.url, forge=self.forge))
             m = rs.get(self.role) or self.model
         except Exception:

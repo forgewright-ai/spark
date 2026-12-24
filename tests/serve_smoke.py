@@ -347,6 +347,15 @@ def main():
         fails += not cond
 
     with tempfile.TemporaryDirectory(prefix="spark-serve-") as tmp:
+        # Use an isolated catalog with real pins for our inert fixtures.
+        import hashlib
+        from pathlib import Path
+        tree = Path(tmp, "tree")
+        for component in ("bin", "lib"):
+            shutil.copytree(Path(REPO, component), tree / component)
+        catalog = Path(REPO, "models.env").read_text()
+        (tree / "models.env").write_text(re.sub(r" [0-9a-f]{64} ", " " + hashlib.sha256(b"").hexdigest() + " ", catalog))
+        SPARK = str(tree / "bin/spark")
         home = os.path.join(tmp, "home")
         eng = os.path.join(tmp, "engine")
         models = os.path.join(tmp, "models")
@@ -367,7 +376,7 @@ def main():
         env = {k: v for k, v in os.environ.items() if not k.startswith(("SPARK_", "XDG_", "SITE_"))}
         env.update({"HOME": home, "XDG_CONFIG_HOME": home + "/.config", "XDG_STATE_HOME": home + "/.local/state",
                     "XDG_DATA_HOME": home + "/.local/share", "PATH": bins + ":" + env.get("PATH", ""),
-                    "SPARK_ENGINE_DIR": eng, "SPARK_MODELS_DIR": models, "SPARK_PORT": str(port),
+                    "SPARK_ENGINE_DIR": eng, "SPARK_MODELS_DIR": models, "SPARK_MODEL": "stub.gguf", "SPARK_PORT": str(port),
                     "SPARK_MEM_NEEDED_GB": "0.05",  # the Python stub, not a real model's RAM
                     "SPARK_SERVE_HOST": "127.0.0.1", "SPARK_NO_REFRESH": "1", "SPARK_TIMEOUT": "5",
                     "SPARK_NO_APPLY": "1", "SPARK_FORGE_HOST": "127.0.0.1", "SPARK_FORGE_PORT": str(fport),
@@ -506,7 +515,7 @@ def main():
         rc, out, err = spark("serve", "--host", "0")
         ok(rc == 78 and "0 is 0.0.0.0, every interface" in err, "0 (the short spelling of 0.0.0.0) refused", err)
         before = kept()
-        rc, out, err = spark("serve", "on", extra={"SPARK_MODELS_DIR": tmp + "/nope"})
+        rc, out, err = spark("serve", "on", extra={"SPARK_MODELS_DIR": tmp + "/nope", "SPARK_MODEL": ""})
         ok(rc == 78 and "spark update" in err, "no model: exit 78 naming spark update", err)
         ok(kept() == before, "no model: serve on keeps nothing (spark.env untouched)", kept())
         rc, out, err = spark("serve", "on", extra={"SPARK_ENGINE_DIR": tmp + "/nope"})
@@ -530,6 +539,7 @@ def main():
         rc, out, _ = spark("serve", "bogus")
         ok(rc == 2 and out.startswith("spark serve -- "), "serve with an unknown word: the usage, exit 2", out)
 
+        del env["SPARK_MODEL"]
         # three models (real rows from models.env, zero bytes): the router
         # form takes the smallest for the line and the first in the list
         # that fits beside it for the chat (18 GB: a 10.8 GB budget, so
@@ -628,8 +638,9 @@ def main():
                          "--foreground with an ember: both roles warmed after /health")
         foreground_warms("fg-single", dict(nenv, STUB_LOAD_S="2"), "warm   spark\n",
                          "--foreground, ember none: spark warmed after /health")
-        for f in (small, big):
+        for f in (small, big, alone):
             os.remove(os.path.join(models, f))
+        env["SPARK_MODEL"] = "stub.gguf"
 
         # A real 503, even with the server's environment allowlist.
         first = subprocess.Popen([sys.executable, SPARK, "serve", "on"],

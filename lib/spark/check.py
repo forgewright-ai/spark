@@ -108,16 +108,14 @@ class Ctx:
             try:
                 with open(path, encoding="utf-8") as f:
                     d = json.load(f)
-                if time.time() - d["t"] < ttl:
+                if isinstance(d, dict) and isinstance(d.get("t"), (int, float)) and 0 <= time.time() - d["t"] < ttl:
                     return d["v"]
             except (OSError, ValueError, KeyError):
                 pass
         v = fn()
         try:
             os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-            fd = vault.open_private(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"t": time.time(), "v": v}, f)
+            vault.write_private(path, json.dumps({"t": time.time(), "v": v}).encode())
         except OSError:
             pass
         return v
@@ -510,6 +508,8 @@ def row_models(ctx):
     if bad:
         names = ", ".join(r["name"] for r in bad)
         return warn("damaged: %s" % names, "spark model rm %s; spark model %s" % (bad[0]["name"], bad[0]["name"]))
+    if any(r["status"] == "unverified" for r in rows):
+        return warn("unverified model outside the catalog", "spark model verify")
     age = _short_age(time.time() - min(r["at"] for r in rows))
     return ok("%d file%s intact, checked %s ago" % (len(rows), "" if len(rows) == 1 else "s", age))
 

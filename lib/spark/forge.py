@@ -400,7 +400,7 @@ class Store:
             return False
         d = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "role": role, "text": text}
         d.update(fields)
-        if isinstance(text, str):
+        if isinstance(text, str) and fields.get("mode") != "do":
             d["text"] = textmod.hold_secrets(text)[0]
         try:
             self._dir(kept)
@@ -1290,7 +1290,7 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
     origin = wire.origin_url(s.url) if mode == "chat" else ""
     s.history = st.history(thread, origin) if thread else (said_history(said, origin) if said else [])
     s.bound_history = bool(s.history or context)
-    source = {"source_origin": origin} if context or any(
+    source = {"source_origin": origin} if (context and mode == "chat") or any(
         m["content"].startswith("/read ") for m in s.history) else {}
     tap = on_delta or (lambda d: None)
     collected = []

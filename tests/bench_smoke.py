@@ -57,7 +57,7 @@ def main():
         env = {k: v for k, v in os.environ.items() if not k.startswith(("SPARK_", "XDG_", "SITE_"))}
         env.update({"HOME": home, "XDG_CONFIG_HOME": home + "/.config", "XDG_STATE_HOME": home + "/.local/state",
                     "XDG_DATA_HOME": home + "/.local/share", "PATH": bins + ":" + env.get("PATH", ""),
-                    "SPARK_ENGINE_DIR": eng, "SPARK_MODELS_DIR": models, "SPARK_SERVICE": "none",
+                    "SPARK_ENGINE_DIR": eng, "SPARK_MODELS_DIR": models, "SPARK_MODEL": "stub.gguf", "SPARK_SERVICE": "none",
                     "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TERM": "xterm-256color"})
         state = home + "/.local/state/spark"
 
@@ -110,6 +110,7 @@ def main():
         for fname in ("Qwen_Qwen3.5-2B-Q4_K_M.gguf", "Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf"):
             with open(os.path.join(models, fname), "w") as f:
                 f.write("gguf" * 64)
+        del env["SPARK_MODEL"]
         roles = {"SITE_AI_MODEL": "qwen3-5-2b", "SITE_EMBER_MODEL": "qwen3-4b", "SPARK_MEM_TOTAL_GB": "64"}
         rc, out, _ = spark("bench", "--porcelain", extra=roles)
         ok(rc == 0 and out.startswith("Qwen_Qwen3-4B"), "bench measures the ember by default", out)
