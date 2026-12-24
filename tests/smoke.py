@@ -623,7 +623,7 @@ def answer_json(messages):
                 return {"kind": "done", "command": "", "hint": "gave up", "danger": False}
             return {"kind": "cmd", "command": "frobnicate --all", "hint": "scan things", "danger": False}
         if "proofleak" in goal:                 # the proof prints a secret and exits 1
-            if "Output of" in user:
+            if "Output of" in user or "The proof exited" in user:
                 return {"kind": "done", "command": "", "hint": "all done", "danger": False}
             return {"kind": "cmd", "command": "echo ok", "hint": "do it", "danger": False,
                     "proof": "head secret.txt /nonexistent"}
@@ -12973,8 +12973,8 @@ def main():
         # when the run stops right there (q at the proof)
         open(work + "/secret.txt", "w").write("SECRET-PROOF-MARK\n")
         rc, out, err = spark("do", "proofleak", stdin="\n\n", extra=dict(hook, SPARK_BASE_URL=url2), cwd=work)
-        _last = req["body"]["messages"][-1]["content"]
-        t.ok(rc == 0 and "check -> exit 1" in out and "SECRET-PROOF-MARK" in out
+        _last = "\n".join(m["content"] for m in req["body"]["messages"] if m["role"] == "user")
+        t.ok(rc == 1 and "the proof exited 1" in out and "check -> exit 1" in out and "SECRET-PROOF-MARK" in out
              and "Proof `head secret.txt /nonexistent` exited 1." in _last
              and "SECRET-PROOF-MARK" not in json.dumps(req["body"]),
              "spark do: a failed proof's exit code goes back, its output never does", _last[-200:] + out + err)

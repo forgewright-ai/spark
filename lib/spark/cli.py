@@ -1463,6 +1463,9 @@ def _cmd_line(args):
             if early.head != "answer":
                 land.keep(early.head, "`%s`" % early.command)
             return 1
+        if err.kind == "bad" and not err.thought and not err.capped:
+            s.record(kind="refused", failed=err.kind, ms=ms, thread=thread, **extra)
+            return 1
         # lines 1 and 2 are whole: the reply stands, without its proof
         reply, extra = dict(early.parse.fields, proof=""), dict(extra, failed=err.kind)
     if early.head is None:

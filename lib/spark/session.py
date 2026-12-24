@@ -273,9 +273,23 @@ class Session:
         # back ("your current working directory is ..."). `now` is the
         # prompt line's [now] block, on its first request alone
         cwd = self.cwd if self.mode in ("line", "do", "explain") else ""
-        return ([{"role": "system", "content": self._system()}]
-                + self.history
-                + [{"role": "user", "content": persona.user_message(text, cwd, context, now)}])
+        messages = ([{"role": "system", "content": self._system()}]
+                    + self.history
+                    + [{"role": "user", "content": persona.user_message(text, cwd, context, now)}])
+        return self.protected(messages)
+
+    def protected(self, messages):
+        """Apply the same holding policy to replay, new input and the system prefix."""
+        if self.mode not in ("line", "do", "chat", "read", "explain"):
+            return messages
+        out = []
+        for message in messages:
+            content, names = textmod.hold_secrets(message["content"])
+            if names and not getattr(self, "_held", False):
+                print("! held back possible secrets from the model", file=sys.stderr)
+                self._held = True
+            out.append(dict(message, content=content))
+        return out
 
     def _retry_fresh(self, fn, can_retry=None):
         """A cached brain may have gone away: on `down`, resolve once more
@@ -286,17 +300,20 @@ class Session:
         except wire.BrainError as e:
             if e.kind != "down" or (can_retry is not None and not can_retry()):
                 raise
+            previous = self.url
             self.url, self.model, self.forge = self._brain(True)
+            if getattr(self, "bound_history", False) and not wire.same_origin(previous, self.url):
+                raise wire.BrainError("bad", "the model address changed -- start a new conversation")
             return fn()
 
-    def ask_json(self, text, schema=None, max_tokens=None, timeout=None, temperature=None):
+    def ask_json(self, text, schema=None, max_tokens=None, timeout=None, temperature=None, messages=None):
         """One JSON reply shaped by `schema` (the line's by default).
         `temperature` None takes the wire's default; 0 is greedy."""
         t0 = time.time()
         schema = schema or persona.LINE_SCHEMA
         kw = {} if temperature is None else {"temperature": temperature}
         reply, self.timings = self._retry_fresh(lambda: wire.chat_json(
-            self.cfg, self.url, self._messages(text), schema, max_tokens=max_tokens or 200,
+            self.cfg, self.url, self._messages(text) if messages is None else messages, schema, max_tokens=max_tokens or 200,
             forge=self.forge, model=self.role, timeout=timeout, **kw))
         self.note_sent(self.timings)        # the one request that answered: its pair is in its timings
         return reply, int((time.time() - t0) * 1000)

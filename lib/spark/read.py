@@ -514,7 +514,7 @@ def context_of(part, question=""):
 
 
 def answer(cfg, data, question, stream, want=None, name="", on_ask=None, thread=None, on_read=None,
-           on_next=None):
+           on_next=None, on_origin=None):
     """Contract 11's core, one law for every caller (spark read, the
     chat's /read): the source `data` held back, cut to the part `want`
     (none named: the parts ranked for the question, the next read only
@@ -541,7 +541,7 @@ def answer(cfg, data, question, stream, want=None, name="", on_ask=None, thread=
             on_next(plan[i - 1], n, total)
         part = part_slice(data, n)
         if _ask(cfg, part, n, total, text, stream, name=name, on_ask=on_ask,
-                thread=thread, on_read=on_read if i == 0 else None, held=held):
+                thread=thread, on_read=on_read if i == 0 else None, held=held, on_origin=on_origin):
             return n, part
     if total == 1 or len(plan) == total:
         raise Refused('the source does not answer -- it opens: "%s"' % opening(part_slice(data, 1)))
@@ -584,7 +584,7 @@ def unsourced(line, have):
     return figures(bare) - have
 
 
-def _ask(cfg, part, want, total, text, stream, name="", on_ask=None, thread=None, on_read=None, held=0):
+def _ask(cfg, part, want, total, text, stream, name="", on_ask=None, thread=None, on_read=None, held=0, on_origin=None):
     """One request: `part` (part `want` of `total`) asked `text`, the
     answer through the gate to `stream`, the turn recorded (`held` the
     source's held spans), the ledger written when a line was kept.
@@ -617,6 +617,8 @@ def _ask(cfg, part, want, total, text, stream, name="", on_ask=None, thread=None
         done()
         raise
     done()
+    if on_origin:
+        on_origin(wire.origin_url(s.url))
     ms = int((time.monotonic() - t0) * 1000)
     if gate.kept and name:
         # the record a second reader sees: what was asked, of which part

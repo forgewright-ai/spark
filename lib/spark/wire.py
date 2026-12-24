@@ -1175,32 +1175,31 @@ def tools_gbnf(tools, steps_max, task=False):
     older callers keep their shape."""
     rules = {}
 
-    def members(props, i, started, name):
-        """The arguments from the i-th on, a comma before each but the
-        first written: an optional one may be left out."""
-        if i == len(props):
-            return ""
-        arg, sch, req = props[i]
-        key = "%s-%d%s" % (name, i, "s" if started else "")
-        if key in rules:
-            return key
-        sep = 'ws "," ws ' if started else ""
-        this = '%s%s ws ":" ws %s' % (sep, _lit(arg), _tool_value(sch, "%s-v%d" % (name, i), rules, task))
-        rest = members(props, i + 1, True, name)
-        with_it = ("%s %s" % (this, rest)).strip()
-        without = "" if req else members(props, i + 1, started, name)
-        if req:
-            rules[key] = with_it
-        elif without:
-            rules[key] = "(%s) | %s" % (with_it, without)
-        else:
-            rules[key] = "(%s)?" % with_it
-        return key
+    def members(props, name):
+        # Build suffixes backwards. The two states indicate whether a
+        # previous member needs a comma. A required key ends the prefix
+        # where the empty state is reachable.
+        first = next((i for i, (_, _, req) in enumerate(props) if req), len(props))
+        rest = {True: "", False: ""}
+        for i in reversed(range(len(props))):
+            arg, sch, req = props[i]
+            value = _tool_value(sch, "%s-v%d" % (name, i), rules, task)
+            following = rest.copy()
+            for started in (True, False):
+                if (started and not i) or (not started and i > first):
+                    continue
+                key = "%s-%d%s" % (name, i, "s" if started else "")
+                sep = 'ws "," ws ' if started else ""
+                item = ('%s%s ws ":" ws %s %s' % (sep, _lit(arg), value, following[True])).strip()
+                skip = following[started]
+                rules[key] = item if req else ("(%s) | %s" % (item, skip) if skip else "(%s)?" % item)
+                rest[started] = key
+        return rest[False]
 
     alts = []
     for n, (tool, props) in enumerate(tools):
         name = "t%d" % n
-        inner = members(list(props), 0, False, name)
+        inner = members(list(props), name)
         args = '"{" ws %s ws "}"' % inner if inner else '"{" ws "}"'
         rules[name + "-args"] = args
         rules[name] = '"{" ws "\\"name\\"" ws ":" ws %s ws "," ws "\\"arguments\\"" ws ":" ws %s ws "}"' % (

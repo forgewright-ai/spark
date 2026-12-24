@@ -138,13 +138,30 @@ def _source(m):
     return src if isinstance(src, str) else ""
 
 
-def _fit(recs):
+def _authorized(recs, origin):
+    """Only a chat at the original endpoint can reuse a grounded exchange.
+    The empty origin means no source authority (line and legacy clients)."""
+    if origin is None:
+        return recs
+    out, withheld = [], False
+    for m in recs:
+        if m["role"] == "user":
+            withheld = bool(_source(m) or "source_origin" in m or m.get("text_sha")) and (
+                not origin or m.get("source_origin") != origin)
+        if withheld or ("source_origin" in m and (not origin or m["source_origin"] != origin)):
+            continue
+        out.append(m)
+    return out
+
+
+def _fit(recs, origin=None):
     """Thread records, oldest first, as chat messages within
     HISTORY_MAX_CHARS. A turn that read a file sends the file's text
     after its words, as the turn itself did, so the turn after it
     answers from the file too. Over the budget the oldest files go
     first, their words and answers kept; then the oldest pairs whole (a
     user and the answer after it)."""
+    recs = _authorized(recs, origin)
     srcs = [_source(m) for m in recs]
     total = sum(len(m["text"]) for m in recs) + sum(len(x) + 2 for x in srcs if x)
     for i, x in enumerate(srcs):
@@ -164,11 +181,11 @@ def _fit(recs):
     return msgs[first:]
 
 
-def said_history(said):
+def said_history(said, origin=None):
     """This chat's own turns (SAID, in memory) as chat messages, capped
     as a thread's are: what a turn goes on with when no thread keeps the
     conversation -- history off, or a client not logged in yet."""
-    return _fit([m for m in said if m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str)])
+    return _fit([m for m in said if m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str)], origin)
 
 
 class Store:
@@ -350,6 +367,8 @@ class Store:
             return False
         d = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "role": role, "text": text}
         d.update(fields)
+        if isinstance(text, str):
+            d["text"] = textmod.hold_secrets(text)[0]
         try:
             self._dir(kept)
             vault.append_sealed(path, self.dk, "thread", tid,
@@ -359,7 +378,7 @@ class Store:
             log_exc("append thread")
             return False
 
-    def history(self, tid):
+    def history(self, tid, origin=None):
         """The thread as chat messages [{"role","content"}], the oldest
         pairs dropped until at most HISTORY_MAX_CHARS remain."""
         if not tid:
@@ -395,7 +414,7 @@ class Store:
         except OSError:
             return []
         recs.reverse()
-        msgs = _fit(recs)
+        msgs = _fit(recs, origin)
         if cut:
             while msgs and msgs[0]["role"] == "assistant":
                 msgs.pop(0)
@@ -410,7 +429,7 @@ class Store:
         if more:
             tid = self.last_thread()
             if tid:
-                return tid, self.history(tid)
+                return tid, self.history(tid, origin="")
         return self.new_thread(cfg), []
 
     def list_threads(self, n=5):
@@ -561,7 +580,7 @@ class _NullStore:
     def append(self, cfg, tid, role, text, **fields):
         return False
 
-    def history(self, tid):
+    def history(self, tid, origin=None):
         return []
 
     def pick(self, cfg, more):
@@ -886,7 +905,7 @@ def peer_append(cfg, tid, role, text, **fields):
     /api/threads/<id>/append, the requester's own store). Quiet on
     failure -- the turn was answered; the record is best-effort, like
     every local append. No cwd ever rides: a client's paths stay home."""
-    body = dict(fields, role=role, text=text)
+    body = dict(fields, role=role, text=textmod.hold_secrets(text)[0])
     body.pop("cwd", None)
     _peer_req(cfg, "POST", "/api/threads/%s/append" % tid, body)
 
@@ -1146,8 +1165,12 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
         thread = st.new_thread(cfg)
     # no thread keeps this conversation (history off, a client not logged
     # in): the chat's own turns in memory are what it goes on with
-    hist = st.history(thread) if thread else (said_history(said) if said else None)
-    s = session.Session(cfg, mode, shell, cwd, hist, brain, mem=mem)
+    s = session.Session(cfg, mode, shell, cwd, None, brain, mem=mem)
+    origin = wire.origin_url(s.url) if mode == "chat" else ""
+    s.history = st.history(thread, origin) if thread else (said_history(said, origin) if said else [])
+    s.bound_history = bool(s.history or context)
+    source = {"source_origin": origin} if context or any(
+        m["content"].startswith("/read ") for m in s.history) else {}
     tap = on_delta or (lambda d: None)
     collected = []
 
@@ -1158,10 +1181,10 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
     def land(e):
         """The user line, and whatever words arrived, on the thread; the
         id rides on the exception so the caller keeps the thread."""
-        st.append(cfg, thread, "user", line, mode=mode, cwd=cwd)
+        st.append(cfg, thread, "user", line, mode=mode, cwd=cwd, **source)
         partial = "".join(collected)
         if partial:
-            st.append(cfg, thread, "assistant", partial, kind="answer", partial=True)
+            st.append(cfg, thread, "assistant", partial, kind="answer", partial=True, **source)
         e.thread = thread
 
     try:
@@ -1190,10 +1213,10 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
     # chars is a count, never the text: with tg_n it is this model's
     # characters a token, what `auto` paces a reply by
     s.record(kind="answer", ms=ms, thread=thread, chars=len(answer))
-    st.append(cfg, thread, "user", line, mode=mode, cwd=cwd)
-    st.append(cfg, thread, "assistant", answer, kind="answer")
+    st.append(cfg, thread, "user", line, mode=mode, cwd=cwd, **source)
+    st.append(cfg, thread, "assistant", answer, kind="answer", **source)
     if said is not None:
-        said.extend([{"role": "user", "text": line}, {"role": "assistant", "text": answer}])
+        said.extend([dict(role="user", text=line, **source), dict(role="assistant", text=answer, **source)])
     return thread, answer, ms
 
 
@@ -1304,9 +1327,8 @@ def _land(cfg, thread, asked, said, user=None, assistant=None):
     if thread:
         append(cfg, thread, "user", asked, **(user or {}))
         append(cfg, thread, "assistant", said, **(assistant or {}))
-    src = (user or {}).get("source")
-    SAID.extend([dict({"role": "user", "text": asked}, **({"source": src} if src else {})),
-                 {"role": "assistant", "text": said}])
+    SAID.extend([dict(role="user", text=asked, **(user or {})),
+                 dict(role="assistant", text=said, **(assistant or {}))])
     return thread
 
 
@@ -2093,8 +2115,9 @@ def _slash_read(cfg, thread, args):
     if thread is None:
         thread = new_thread(cfg)      # made first: the turn record names it, so /last shows this turn
     try:
+        origins = []
         _n, part = readmod.answer(cfg, data, " ".join(words), out, want, on_ask=busy.start, thread=thread,
-                                  on_read=readmod.told(busy))
+                                  on_read=readmod.told(busy), on_origin=origins.append)
     except (readmod.Refused, wire.BrainError) as e:
         busy.stop()
         if wrap.started:
@@ -2128,7 +2151,8 @@ def _slash_read(cfg, thread, args):
         said = said[head.end():]
     source = "File %s%s:\n%s" % (paths[0], ", " + head.group(1) if head else "", part)
     return _land(cfg, thread, ("/read " + " ".join(args)).strip(), said,
-                 {"mode": "read", "cwd": os.getcwd(), "source": source}, {"kind": "read"})
+                 {"mode": "read", "cwd": os.getcwd(), "source": source, "source_origin": origins[-1]},
+                 {"kind": "read", "source_origin": origins[-1]})
 
 
 def _slash_do(cfg, thread, args):

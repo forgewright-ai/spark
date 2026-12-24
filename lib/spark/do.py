@@ -590,12 +590,13 @@ def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=Fals
     server's timings and the stem that answered (Session.record). Never
     runs anything. Raises BrainError."""
     s = session.Session(cfg, "do", shell, cwd, None, brain)
-    room = budget(cfg, len(s._system()))
+    system = s.protected([{"role": "system", "content": s._system()}])
     if history is None:
         history = _thread_messages(thread)
     sent = history if landed else history + [{"role": "user", "content": persona.user_message(text, cwd)}]
-    s.history = fit(sent, room)[:-1]        # the newest message is `text`'s own, rebuilt by ask_json
-    raw, ms = s.ask_json(text, DO_SCHEMA, max_tokens=DO_MAX_TOKENS)
+    fitted = fit(s.protected(sent), budget(cfg, len(system[0]["content"])))
+    s.history = fitted[:-1]
+    raw, ms = s.ask_json(text, DO_SCHEMA, max_tokens=DO_MAX_TOKENS, messages=system + fitted)
     wire.proposal(raw, "done")
     command = step_text(textmod.utf8(str(raw.get("command") or "")))
     hint = _plain(textmod.utf8(str(raw.get("hint") or "")))
@@ -615,8 +616,9 @@ def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=Fals
              "proof": proof if kind == "cmd" and persona.proof_ok(proof) else ""}
     if not landed:
         land(cfg, thread, history, text, cwd)
-    history.append({"role": "assistant", "content": shown(reply)})
-    forge.append(cfg, thread, "assistant", shown(reply), kind="danger" if reply["danger"] else kind)
+    visible = hold(shown(reply))[0]
+    history.append({"role": "assistant", "content": visible})
+    forge.append(cfg, thread, "assistant", visible, kind="danger" if reply["danger"] else kind)
     return reply, ms, s
 
 
@@ -626,6 +628,7 @@ def land(cfg, thread, history, text, cwd):
     step's feedback here the moment the step ran, before any next
     propose, so the record holds what ran even when the run stops there;
     the next propose(landed=True) rides it without appending it again."""
+    text = hold(text)[0]
     history.append({"role": "user", "content": persona.user_message(text, cwd)})
     forge.append(cfg, thread, "user", text, mode="do", cwd=cwd)
 
@@ -1725,6 +1728,9 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
             gone = sandbox.lost(box, now, before[1]) if now is not None and box.get("keep") else []
             text = feedback(command, rc, tail, proposed, proof if prc is not None else "", prc, man,
                             told(before, cwd, box, now))
+            text, more, shapes = hold(text)
+            held += more
+            names = list(dict.fromkeys(names + shapes))
             extra = {}
             if held:
                 print(textmod.held_line(held, names), file=sys.stderr, flush=True)

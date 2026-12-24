@@ -1568,7 +1568,7 @@ class Handler(BaseHTTPRequestHandler):
         # a chat's /read keeps its file's text on the record for the model
         # (`source`, forge._fit); the page shows the words alone, so
         # the file's text never travels to the browser
-        msgs = [{k: v for k, v in m.items() if k != "source"} for m in st.load(tid)]
+        msgs = [{k: v for k, v in m.items() if k not in ("source", "source_origin")} for m in st.load(tid)]
         return self._json(200, {"id": tid, "messages": msgs})
 
     def api_threads_create(self, body):

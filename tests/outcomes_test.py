@@ -102,6 +102,49 @@ class Commands(unittest.TestCase):
                 self.assertNotEqual(p.returncode, 0)
                 self.assertTrue(p.stdout.startswith("error"), p.stdout)
 
+    def test_source_boundary(self):
+        path = Path(self.home, "fixture")
+        path.write_text("The gate opens at nine. Hidden fixture words.")
+        self.server.answers = ['[English, text]\nIt opens "at nine".\n', 'still open']
+        self.spark("chat", stdin="/new\n/read @fixture when\nmore\n:q\n")
+        path.unlink()
+        self.assertIn("Hidden fixture words", json.dumps(self.server.bodies[-1]))
+        other = self.model()
+        other.answers = [{"kind": "answer", "hint": "ok"}]
+        self.spark("line", stdin="?? more", SPARK_BASE_URL=other.url)
+        self.assertNotIn("Hidden fixture words", json.dumps(other.bodies[-1]))
+        self.spark("chat", "more", SPARK_BASE_URL=other.url)
+        self.assertNotIn("Hidden fixture words", json.dumps(other.bodies[-1]))
+
+    def test_feedback(self):
+        secret = "sk-" + "Z" * 27
+        events = self.task(dict(kind="cmd", command="pwd", hint="say", danger=False),
+                           stdin="edit echo " + secret + "\n", goal="check " + secret)
+        self.assertIn("[held]", str(events))
+        self.assertNotIn(secret, json.dumps(self.server.bodies))
+        self.server.answers = [{"kind": "answer", "hint": "ok"}]
+        self.spark("line", stdin="?? " + secret)
+        self.assertNotIn(secret, json.dumps(self.server.bodies[-1]))
+
+    def test_fit(self):
+        Path(self.home, "data").write_text("a" * 1900 + "MIDDLE" + "z" * 1900)
+        self.task(dict(kind="cmd", command="cat data", hint="inspect"), SPARK_CTX="3370")
+        self.assertGreaterEqual(len(self.server.bodies), 2)
+        sent = self.server.bodies[1]["messages"]
+        self.assertIn("zzzz", sent[-1]["content"])
+        self.assertNotIn("MIDDLE", sent[-1]["content"])
+        self.spark("chat", stdin="/save saved.txt\n:q\n")
+        self.assertIn("MIDDLE", Path(self.home, "saved.txt").read_text())
+
+    def test_expired(self):
+        self.server.answers = ["aged answer", "fresh"]
+        self.spark("chat", "aged-question")
+        for path in Path(self.home).rglob("*.sealed"):
+            if path.parent.name == "threads":
+                os.utime(path, (10000, 10000))
+        self.spark("chat", "fresh")
+        self.assertNotIn("aged-question", json.dumps(self.server.bodies[-1]))
+
     def test_metadata(self):
         self.server.models = [None]
         self.spark("brain")
@@ -116,6 +159,10 @@ class Commands(unittest.TestCase):
 
 
 class Responses(unittest.TestCase):
+    def test_wide_catalog(self):
+        props = [("p%d" % i, {"type": "integer"}, False) for i in range(1050)]
+        self.assertIn("p1049", wire.tools_gbnf([("wide", props)], 1))
+
     def test_terminal_error(self):
         partial = []
         with self.assertRaises(wire.BrainError):
