@@ -350,12 +350,10 @@ def _line_ask(s, text, on_delta=None, context="", again=None, now=""):
             again()
         raw, s.timings = counted(lambda: ask(True))
     try:
-        reply = json.loads(raw)
-        if not isinstance(reply, dict):
-            raise ValueError
+        reply = wire.proposal(json.loads(raw), "answer")
         if reply.get("kind") == "cmd" and isinstance(reply.get("command"), str):
             reply["command"] = _called(reply["command"])
-    except ValueError:
+    except (ValueError, RecursionError):
         if s.timings.get("finish") == "length":
             # the cap ended the JSON before it closed: said as chat_json
             # says it, never the raw JSON in the hint row
@@ -983,13 +981,13 @@ class _Early:
 
     def _try_first(self, f):
         """Line 1 when the fields so far make it certain: True once out."""
-        if "kind" not in f:
+        if f.get("kind") not in ("cmd", "answer") or not isinstance(f.get("danger", False), bool):
             return False
         raw = f.get("command")
         if f["kind"] == "cmd":
             if raw is None:
                 return False
-            if not isinstance(raw, str) or raw and not _command(raw):
+            if not isinstance(raw, str) or not _command(raw):
                 self.off = True
                 return False
         command = _command(raw) if f["kind"] == "cmd" else ""

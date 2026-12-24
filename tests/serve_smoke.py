@@ -286,7 +286,9 @@ def entries():
                 for n, d in presets.items()]
     names = opt("--alias").split(",") if opt("--alias") else [opt("-m")]
     return [{"id": names[-1], "aliases": list(reversed(names))}]
-ready_at = time.time() + float(os.environ.get("STUB_LOAD_S", "0"))
+if "--die-now" in args:
+    sys.exit("fixture stopped")
+ready_at = time.time() + float(opt("--fixture-wait", "0"))
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _send(self, code, obj):
@@ -629,10 +631,26 @@ def main():
         for f in (small, big):
             os.remove(os.path.join(models, f))
 
-        # a server that dies while loading
-        rc, out, err = spark("serve", "on", extra={"STUB_LOAD_S": "2", "SPARK_EXTRA_ARGS": "--crash"}, timeout=60)
-        ok(rc == 0 and "ready" in out, "loading (503) is waited out", out + err)
-        spark("serve", "off")
+        # A real 503, even with the server's environment allowlist.
+        first = subprocess.Popen([sys.executable, SPARK, "serve", "on"],
+                                 env=dict(env, SPARK_EXTRA_ARGS="--fixture-wait 4"),
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and get(url + "/health") != 503:
+            time.sleep(0.1)
+        owner = int(open(state + "/serve.pid").read())
+        rc, out, err = spark("serve", "on")
+        log = first.communicate(timeout=30)[0]
+        ok(first.returncode == 0 and "ready" in log and rc == 2 and "lock" in out
+           and int(open(state + "/serve.pid").read()) == owner, "overlap keeps the loading pid", log + out + err)
+        rc, out, err = spark("serve", "off")
+        ok(rc == 0 and get(url + "/health") != 200, "normal off after overlap", out + err)
+        if get(url + "/health") == 200:
+            os.kill(owner, signal.SIGTERM)
+        rc, out, err = spark("serve", "on", extra={"SPARK_EXTRA_ARGS": "--die-now"}, timeout=12)
+        ok(rc == 1 and "fixture stopped" in out + err and not os.path.exists(state + "/serve.pid")
+           and not os.path.exists(state + "/serve-url") and get(furl + "/api/health") != 200,
+           "early child exit is reaped before the loading deadline", out + err)
 
         # foreground: the process IS the server; SIGTERM ends it
         p = subprocess.Popen([sys.executable, SPARK, "serve", "--foreground"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

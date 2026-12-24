@@ -275,28 +275,39 @@ def cmd_serve(args, by_hand=False, wait_unit=False, start_disabled=False):
         rc = _through_unit(cfg, url)
         if rc is not None:
             return rc
-    engine.write_serve_url(url)
     try:
         if fg:
+            engine.write_serve_url(url)
             _spawn_warmer()
             engine.exec_foreground(cfg, host)      # never returns
-        pid = engine.spawn(cfg, host)
+        with engine.launch_lock():
+            # The unit handoff above must run outside this lock. Recheck
+            # inside it before publishing anything for a manual start.
+            if wire.health(url) in ("ok", "loading") or engine.server_pids(cfg.port):
+                return _refuse("another engine is starting at %s -- try again" % url)
+            return _start_locked(cfg, host, url)
     except engine.EngineError as e:
-        if e.code == 2:                 # the start and removal lock
+        if e.code == 2:
             return _refuse(str(e))
         return _die(str(e), e.code)
+
+
+def _start_locked(cfg, host, url):
+    try:
+        child = engine.spawn_locked(cfg, host)
+    except OSError as e:
+        return _die("cannot start the engine: %s" % e.strerror)
+    pid = child.pid
+    engine.write_serve_url(url)
 
     class Exited(Exception):
         pass
 
     def probe():
-        if wire.health(url) == "ok":
-            return True
-        try:
-            os.kill(pid, 0)
-        except OSError:
+        ready = wire.health(url) == "ok"
+        if child.poll() is not None:
             raise Exited()
-        return False
+        return ready and engine.pidfile_pid() == pid and pid in engine.server_pids(cfg.port)
 
     try:
         up = engine.wait_load(cfg, "", probe, 180, 1)
@@ -305,6 +316,8 @@ def cmd_serve(args, by_hand=False, wait_unit=False, start_disabled=False):
         return _die("the engine stopped while loading:\n" + engine.log_tail())
     if not up:
         engine.terminate([pid])
+        if engine.wait_gone([pid], 5):
+            return _die("the engine failed to load and is still running (pid %d)" % pid)
         engine.forget()
         return _die("no answer in 180 s, stopped:\n" + engine.log_tail())
     say("%s serve -- ready (pid %d) at %s" % (MARK, pid, url))
@@ -544,15 +557,18 @@ def main(sub, args):
     word, rest = (args[0], args[1:]) if args else ("status", [])
     if word == "status":
         return cmd_show()
-    if word == "on":
-        return cmd_on(rest)
-    if word == "off":
-        return cmd_off(rest)
+    if word in ("on", "off", "share"):
+        # Manager children take launch_lock independently. Serialize the
+        # public switches across token creation, unit handoff and page start.
+        from . import site
+        try:
+            with engine.launch_lock(".switch"):
+                return {"on": cmd_on, "off": cmd_off, "share": site.cmd_share}[word](rest)
+        except engine.EngineError as e:
+            return _refuse(str(e)) if e.code == 2 else _die(str(e))
     from . import site
     if word == "boot":
         return site.cmd_headless(rest)
-    if word == "share":
-        return site.cmd_share(rest)
     from . import forgeserve
     if word == "--login":
         return forgeserve.cmd_login(rest)

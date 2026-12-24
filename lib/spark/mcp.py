@@ -789,13 +789,29 @@ class Server:
         """[(uri, name, title)] the server lists, its strings scrubbed."""
         if "resources" not in self.caps:
             return []
-        res = self.request("resources/list", {}, LIST_TIMEOUT)
-        out = []
-        rows = res.get("resources") if isinstance(res.get("resources"), list) else []
-        for d in rows[:TOOLS_MAX]:
-            if isinstance(d, dict) and isinstance(d.get("uri"), str):
-                out.append((short(d["uri"], 200), short(d.get("name") or "", 60), short(d.get("title") or "", 80)))
-        return out
+        out, seen, params = [], set(), {}
+        end = time.monotonic() + LIST_TIMEOUT
+        for _ in range(PAGES_MAX):
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            res = self.request("resources/list", params, left)
+            rows = res.get("resources")
+            if not isinstance(rows, list) or len(rows) + len(out) > TOOLS_MAX or time.monotonic() >= end:
+                break
+            for d in rows:
+                if (not isinstance(d, dict) or not isinstance(d.get("uri"), str) or not d["uri"]
+                        or d["uri"] != short(d["uri"], 200) or not isinstance(d.get("name"), str)):
+                    raise Refused("%s: malformed resource -- not run" % self.name)
+                out.append((d["uri"], short(d["name"], 60), short(d.get("title") or "", 80)))
+            if "nextCursor" not in res:
+                return out
+            cursor = res["nextCursor"]
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+            params = {"cursor": cursor}
+        raise Refused("%s: incomplete resources/list -- not run" % self.name)
 
     def read(self, uri):
         """A resource's text, RESOURCE_MAX at most, scrubbed (tab and
@@ -1024,8 +1040,10 @@ def row_documents(srv):
     todo, seen, kids = [(uri, 0) for uri in bases], set(), 0
     while todo:
         uri, depth = todo.pop(0)
-        if uri in seen or (depth and kids >= CHILDREN_MAX):
+        if uri in seen:
             continue
+        if depth and kids >= CHILDREN_MAX:
+            raise Refused("%s: too many row resources -- not run" % srv.name)
         seen.add(uri)
         kids += depth
         try:

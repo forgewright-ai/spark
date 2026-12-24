@@ -596,6 +596,7 @@ def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=Fals
     sent = history if landed else history + [{"role": "user", "content": persona.user_message(text, cwd)}]
     s.history = fit(sent, room)[:-1]        # the newest message is `text`'s own, rebuilt by ask_json
     raw, ms = s.ask_json(text, DO_SCHEMA, max_tokens=DO_MAX_TOKENS)
+    wire.proposal(raw, "done")
     command = step_text(textmod.utf8(str(raw.get("command") or "")))
     hint = _plain(textmod.utf8(str(raw.get("hint") or "")))
     proof = " ".join(textmod.utf8(str(raw.get("proof") or "")).split())
@@ -833,6 +834,17 @@ def feedback(command, rc, tail, proposed="", proof="", prc=None, man="", changed
     if changed:
         s += "\n\n" + changed
     return s
+
+
+def negative(command, rc):
+    """Only a known predicate's false result is a successful observation."""
+    if rc != 1 or re.search(r"[;&|<>$`\n]", command):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return bool(words and words[0] in ("test", "[", "grep", "egrep", "fgrep", "diff", "cmp"))
 
 
 def read_only(command):
@@ -1569,6 +1581,7 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
     early = False                            # a done before any step, asked again once
     wrote, still = False, False              # a step that can write ran; a done with nothing changed, asked again once
     last_rc, failed = None, False            # the last step's exit code; a done after a failed one, asked again once
+    proof_failed = False
     unasked = set()                          # sandboxed deletes the goal did not ask for, held once each
     slow = [False]                           # the copy reads too slowly to tell each step's changes
 
@@ -1603,9 +1616,10 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 if not failed and n < DO_MAX_STEPS:
                     failed = True
                     record(s, kind="reasked", ms=ms)
-                    text = FAILED_AGAIN % last_rc
+                    text = (FAILED_AGAIN % last_rc).replace("last step", "proof" if proof_failed else "last step")
                     continue
-                reply["hint"] = FAILED_DONE % (last_rc, reply["hint"])
+                reply["hint"] = (("the proof exited %d: %s" if proof_failed else FAILED_DONE)
+                                 % (last_rc, reply["hint"]))
             if reply["kind"] == "done" and wrote and box is not None and sandbox.state(box) == {}:
                 # a step that can write ran, and the copy holds nothing new:
                 # the done hears it once, then spark's word leads it (#82)
@@ -1681,9 +1695,8 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 rc, tail = run(command, shell, cwd, echo=face.echo, timeout=timeout, box=box)
             steps += 1
             wrote = wrote or writes
-            # a check whose exit code is its answer (test, grep -q, diff) did
-            # not fail: only a step that could act counts for FAILED_AGAIN
-            last_rc = 0 if read_only(command) else rc
+            proof_failed = failed = False
+            last_rc = 0 if negative(command, rc) else rc
             tail, held, names = hold(tail, command)
             man = man_excerpt(command, rc, tail)
             try:
@@ -1702,6 +1715,8 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 if pchoice == "run":
                     prc, ptail = run(proof, shell, cwd, echo=face.echo, timeout=PROOF_TIMEOUT, box=box)
                     face.proof_ran(prc, hold(ptail, proof)[0])
+                    if prc:
+                        proof_failed, last_rc = True, prc
             # the record of what ran, on the thread now -- not inside the
             # next request, which a quit or the step limit never sends
             # the copy as the step left it, read once: what it changed, and

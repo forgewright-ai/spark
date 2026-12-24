@@ -464,10 +464,18 @@ def warm(cfg, url):
         req = urllib.request.Request(url + "/v1/chat/completions", data=body, headers=wire.request_headers(cfg, url))
         t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=WARM_TIMEOUT) as r:
-                r.read()
+            with wire.open_request(req, WARM_TIMEOUT) as r:
+                reply = json.loads(wire.read_body(r, 65536, WARM_TIMEOUT))
+            if not isinstance(reply, dict) or "error" in reply:
+                continue
+            choices = reply.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                continue
+            msg = choices[0].get("message")
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
+                continue
             done.append(role)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError, wire.BrainError):
             continue
         # the router loads a model on its first request: that request's
         # time is the load (a model already loaded measures nothing)
@@ -959,11 +967,11 @@ def render_wrap(argv):
 
 
 @contextmanager
-def launch_lock():
+def launch_lock(suffix=""):
     """Serialize starts and model removal in this spark state directory."""
     try:
         state_dir()
-        lock = vault.open_private(LOCK_FILE, os.O_WRONLY | os.O_CREAT)
+        lock = vault.open_private(LOCK_FILE + suffix, os.O_WRONLY | os.O_CREAT)
     except OSError as exc:
         raise EngineError("cannot lock engine startup or model removal: %s" % exc.strerror) from exc
     try:
@@ -981,15 +989,20 @@ def launch_lock():
 def spawn(cfg, host):
     """Start llama-server detached, log to serve.log. Returns the pid."""
     with launch_lock():
-        _rotate_log()
-        log = vault.open_private(SERVE_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-        try:
-            p = subprocess.Popen(render_wrap(server_cmd(cfg, host)), env=server_env(cfg), stdin=subprocess.DEVNULL,
-                                 stdout=log, stderr=log, start_new_session=True)
-        finally:
-            os.close(log)
-        write_pidfile(p.pid)
-    return p.pid
+        return spawn_locked(cfg, host).pid
+
+
+def spawn_locked(cfg, host):
+    """The caller owns launch_lock through readiness and reaps a failed start."""
+    _rotate_log()
+    log = vault.open_private(SERVE_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    try:
+        p = subprocess.Popen(render_wrap(server_cmd(cfg, host)), env=server_env(cfg), stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=log, start_new_session=True)
+    finally:
+        os.close(log)
+    write_pidfile(p.pid)
+    return p
 
 
 def exec_foreground(cfg, host):

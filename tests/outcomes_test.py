@@ -1,0 +1,142 @@
+"""Disposable command, wire and provider contracts. No native model."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from fixtures import init_env
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+from spark import engine, mcp, wire
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self.server.lookups += 1
+            self.send({"data": self.server.models})
+        elif self.path == "/health":
+            self.send({"status": "ok"})
+        else:
+            self.send({}, 404)
+
+    def do_POST(self):
+        self.server.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        reply = self.server.answers.pop(0) if self.server.answers else dict(kind="done", hint="finished")
+        content = reply if isinstance(reply, str) else json.dumps(reply)
+        self.send({"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+
+
+class Commands(unittest.TestCase):
+    def model(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        server.bodies, server.answers, server.models, server.lookups = [], [], [{"id": "spark"}], 0
+        thread = threading.Thread(target=server.serve_forever, args=(0.03,))
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        server.url = "http://127.0.0.1:%d" % server.server_port
+        return server
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.server = self.model()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SPARK_", "SITE_", "XDG_"))}
+        self.env.update(init_env(tmp.name), HOME=tmp.name, XDG_CONFIG_HOME=tmp.name + "/.config",
+                        XDG_STATE_HOME=tmp.name + "/.local/state", XDG_DATA_HOME=tmp.name + "/.local/share",
+                        SPARK_BASE_URL=self.server.url, SPARK_NO_REFRESH="1", SPARK_TIMEOUT="5")
+
+    def spark(self, *args, stdin="", **env):
+        p = subprocess.run([sys.executable, str(ROOT / "bin/spark"), *args], cwd=self.home,
+                           input=stdin, capture_output=True, text=True, env=dict(self.env, **env), timeout=20)
+        self.assertNotIn("Traceback", p.stderr)
+        return p
+
+    def task(self, *answers, stdin="run\nrun\n", goal="check fixture", **env):
+        self.server.answers = list(answers)
+        p = self.spark("do", "--porcelain", goal, stdin=stdin, **env)
+        events = [json.loads(l) for l in p.stdout.splitlines()]
+        self.assertEqual([e["rc"] for e in events if e["ev"] == "end"], [p.returncode], p.stderr)
+        return events
+
+    def test_outcomes(self):
+        for cmd, proof, raw, status in (("ls absent", "", 2, 1), ("grep x absent", "", 2, 1),
+                                        ("test -f absent", "", 1, 0), ("grep x /dev/null", "", 1, 0),
+                                        ("pwd", "test -f absent", 1, 1), ("pwd", "ls absent", 2, 1)):
+            with self.subTest(cmd=cmd, proof=proof):
+                events = self.task(dict(kind="cmd", command=cmd, proof=proof, hint="inspect", danger=False))
+                self.assertEqual([e["rc"] for e in events if e["ev"] == "rc"][-1], raw)
+                self.assertEqual(events[-1]["rc"], status)
+                if proof:
+                    self.assertIn("proof", events[-1]["hint"])
+
+    def test_invalid(self):
+        for bad in ({}, [], {"kind": "other"}, {"kind": "cmd", "command": " "},
+                    {"kind": "cmd", "command": 4}, {"kind": "cmd", "command": "pwd", "danger": "no"}):
+            with self.subTest(bad=bad):
+                events = self.task(bad)
+                self.assertEqual(events[-1]["reason"], "error")
+                self.assertNotIn("step", [e["ev"] for e in events])
+                self.server.answers = [bad]
+                p = self.spark("line", stdin="? inspect fixture")
+                self.assertNotEqual(p.returncode, 0)
+                self.assertTrue(p.stdout.startswith("error"), p.stdout)
+
+    def test_metadata(self):
+        self.server.models = [None]
+        self.spark("brain")
+
+    def test_warm(self):
+        self.server.answers = ["ok"]
+        with patch.object(engine, "models_status", return_value={"spark": "loaded"}), \
+                patch.object(engine, "roles", return_value={}), patch.object(wire, "request_headers", return_value={}):
+            self.assertEqual(engine.warm(None, self.server.url), ["spark"])
+            with patch.object(Model, "do_POST", lambda h: h.send({})):
+                self.assertEqual(engine.warm(None, self.server.url), [])
+
+
+class Responses(unittest.TestCase):
+    def test_terminal_error(self):
+        partial = []
+        with self.assertRaises(wire.BrainError):
+            wire._reply_lines([b'data: {"choices":[{"delta":{"content":"{}"}}]}',
+                               b'data: {"error":{"message":"failed"}}', b'data: [DONE]'],
+                              "fixture", 2, partial.append, True)
+        self.assertEqual(partial, ["{}"])
+
+    def test_pages(self):
+        srv = object.__new__(mcp.Server)
+        srv.name, srv.caps = "fixture", {"resources": {}}
+        first = {"resources": [], "nextCursor": "opaque"}
+        last = {"resources": [{"uri": "test://rows", "name": "rows"}]}
+        srv.request = Mock(side_effect=[first, last])
+        self.assertEqual(srv.resources()[0][0], "test://rows")
+        self.assertEqual(srv.request.call_args.args[1], {"cursor": "opaque"})
+        for end in (first, {}, {"resources": [None]}, {"resources": [], "nextCursor": 4}):
+            srv.request = Mock(side_effect=[first, end])
+            with self.assertRaises(mcp.Refused):
+                srv.resources()
+
+
+if __name__ == "__main__":
+    unittest.main()

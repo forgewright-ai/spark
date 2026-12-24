@@ -37,3 +37,4 @@ patch_test.py	0.1
 qr_test.py	0.1
 advisories_test.py	0.1
 architecture_test.py	0.3
+outcomes_test.py	2.8

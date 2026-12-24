@@ -527,6 +527,10 @@ def models(cfg, url, timeout=HEALTH_TIMEOUT, forge=False):
             d = _plain_tree(_metadata(r, timeout))
         out = []
         for e in d["data"]:
+            if not isinstance(e, dict) or not isinstance(e.get("id"), str) or not e["id"].strip():
+                continue
+            if not isinstance(e.get("aliases", []), list):
+                e = dict(e, aliases=[])
             st = e.get("status") if isinstance(e.get("status"), dict) else {}
             args = st.get("args") if isinstance(st.get("args"), list) else []
             stem = _stem(args[args.index("--model") + 1]) if "--model" in args[:-1] else ""
@@ -1270,6 +1274,16 @@ def chat_json(cfg, url, messages, schema, max_tokens=200, temperature=0.2, forge
     return _json_reply(cfg, url, body, max_tokens, timeout, forge)
 
 
+def proposal(reply, terminal):
+    """Validate before coercion. Older providers omit unused fields."""
+    if (not isinstance(reply, dict) or reply.get("kind") not in ("cmd", terminal)
+            or not isinstance(reply.get("danger", False), bool)
+            or any(not isinstance(reply.get(k, ""), str) for k in ("command", "proof", "hint"))
+            or not reply.get("command" if reply["kind"] == "cmd" else "hint", "").strip()):
+        raise BrainError("bad", "the model returned an invalid proposal")
+    return reply
+
+
 def _json_reply(cfg, url, body, max_tokens, timeout, forge):
     """A JSON ask (chat_json, chat_grammar), streamed and joined: (the
     object, timings). Streamed, because a server sends the headers of a
@@ -1285,7 +1299,7 @@ def _json_reply(cfg, url, body, max_tokens, timeout, forge):
         text, timings, thought = _read_reply(r, url, wait, None, True)
     try:
         return json.loads(text), dict(timings, **_sent(url, data))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         if _thought_out(text, timings.get("finish"), thought):
             raise BrainError("bad", THOUGHT_OUT)
         if timings.get("finish") == "length":
@@ -1402,6 +1416,8 @@ def _reply_lines(lines, url, wait, on_delta, json_ask):
                 # a proxy) that answered a streamed request in one piece
                 try:
                     d = json.loads(raw.decode("utf-8", errors="replace"))
+                    if "error" in d:
+                        raise BrainError("bad", "the model server reported an error")
                     choice = d["choices"][0]
                     msg = choice.get("message") or {}
                     text = msg.get("content") or ""
@@ -1432,6 +1448,8 @@ def _reply_lines(lines, url, wait, on_delta, json_ask):
                 continue
             if not isinstance(chunk, dict):
                 continue
+            if "error" in chunk or chunk.get("type") == "error":
+                raise BrainError("bad", "the model server reported an error -- the answer above is incomplete")
             if "timings" in chunk:
                 timings = dict(timings_of(chunk), **({"finish": timings["finish"]} if "finish" in timings else {}))
             try:

@@ -306,6 +306,7 @@ group_rest() {
     # spark's own code judged on real replies to real inputs, no model
     run use_cases.py "$PY" tests/use_cases.py replay
     run voice_test.py "$PY" tests/voice_test.py
+    run outcomes_test.py "$PY" tests/outcomes_test.py
     run policy_test.py "$PY" tests/policy_test.py
     # the widgets at a pty: zsh on a Mac, bash on Linux; the pager on both
     case $os in

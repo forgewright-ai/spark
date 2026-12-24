@@ -89,6 +89,7 @@ python3 tests/qr_test.py
 python3 tests/mcp_test.py
 python3 tests/voice_test.py
 python3 tests/docs_test.py
+python3 tests/outcomes_test.py
 python3 tests/policy_test.py
 python3 tests/widget_pty.py zsh home/.config/spark/widget.zsh --part session   # bash on Linux
 python3 tests/widget_pty.py zsh home/.config/spark/widget.zsh --part living
