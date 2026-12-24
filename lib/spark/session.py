@@ -183,6 +183,7 @@ def reading(cfg, data, shell="", start=0, act="Answer", answer="source"):
     tell = _tell(READING_LINE)
     try:
         s = Session(cfg, "edit-read", shell or "sh", "", role="spark")
+        s.protect_source = answer == "question"
         # greedy: the reading is restated ABOVE the text in the request
         # that follows, so a word sampled differently on the same source
         # breaks the served prompt's cached prefix right before the text
@@ -286,7 +287,8 @@ class Session:
 
     def protected(self, messages):
         """Apply the same holding policy to replay, new input and the system prefix."""
-        if self.mode not in ("line", "do", "chat", "answer", "read", "explain"):
+        if not getattr(self, "protect_source", False) and self.mode not in (
+                "line", "do", "chat", "answer", "read", "read-source", "edit-discuss", "explain"):
             return messages
         out = []
         for message in messages:

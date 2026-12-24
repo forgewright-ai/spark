@@ -58,10 +58,20 @@ def record(action, ip="cli", **fields):
         with forge._directory_lock(os.path.dirname(path)):
             if os.path.exists(path) and os.path.getsize(path) >= bounded.HISTORY_BYTES // 2:
                 # Validate before rotating. Keep the preceding segment too.
+                legacy = False
                 for raw in vault.newest_sealed_records(path, dk, KIND, name):
-                    if not raw:
+                    if raw is False:
                         return NO_OPEN
-                os.replace(path, path + ".previous")
+                    if raw is None:
+                        legacy = True
+                if legacy:
+                    # The omitted prefix is unknown, not corrupt. Preserve
+                    # the entire old file outside ordinary two-file rotation.
+                    if os.path.lexists(path + ".legacy"):
+                        return "audit archive already exists -- preserve audit.legacy before rotating again"
+                    os.rename(path, path + ".legacy")
+                else:
+                    os.replace(path, path + ".previous")
             vault.append_sealed(path, dk, KIND, name, json.dumps(rec, sort_keys=True).encode("utf-8"))
         return ""
     except (OSError, vault.SealError):
@@ -78,7 +88,7 @@ def records(n=DEFAULT_N):
     path, dk, name = st
     out = []
     try:
-        for segment in (path, path + ".previous"):
+        for segment in (path, path + ".previous", path + ".legacy"):
             if not os.path.isfile(segment):
                 continue
             for raw in vault.newest_sealed_records(segment, dk, KIND, name):

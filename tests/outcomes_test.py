@@ -41,7 +41,7 @@ class Model(BaseHTTPRequestHandler):
         self.server.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         reply = self.server.answers.pop(0) if self.server.answers else dict(kind="done", hint="finished")
         content = reply if isinstance(reply, str) else json.dumps(reply)
-        self.send({"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+        self.send({"choices": [{"message": {"content": content}, "finish_reason": getattr(self.server, "finish", "stop")}]})
 
 
 class Commands(unittest.TestCase):
@@ -91,6 +91,145 @@ class Commands(unittest.TestCase):
                 self.assertEqual(events[-1]["rc"], status)
                 if proof:
                     self.assertIn("proof", events[-1]["hint"])
+
+    def test_pending_failures(self):
+        for cmd, proof, then, check, expected in (
+                ("pwd", "test -f absent", "pwd", "", 1),
+                ("ls absent", "", "pwd", "", 1),
+                ("ls absent", "", "ls missing", "", 1),
+                ("pwd", "test -f absent", "touch absent", "test -f absent", 0),
+                ("ls other", "", "touch other", "ls other", 0)):
+            with self.subTest(cmd=cmd, then=then):
+                events = self.task(dict(kind="cmd", command=cmd, proof=proof, hint="check"),
+                                   dict(kind="cmd", command=then, proof=check, hint="next"), stdin="run\n" * 5)
+                self.assertEqual(events[-1]["rc"], expected)
+                self.assertIn(1 if proof else subprocess.run(["ls", "never"], cwd=self.home,
+                              capture_output=True).returncode, [e["rc"] for e in events if e["ev"] == "rc"])
+
+    def test_refused_proposal(self):
+        for bad in (dict(kind="cmd", command="pwd\x1b", hint="bad"),
+                    dict(kind="cmd", command="x" * 4097, hint="bad"),
+                    dict(kind="cmd", command="pwd" + " " * 4097, hint="bad"),
+                    dict(kind="done", command="pwd", hint="finished")):
+            with self.subTest(kind=bad["kind"]):
+                events = self.task(dict(kind="cmd", command="pwd", hint="check"), bad)
+                self.assertNotEqual(events[-1]["rc"], 0)
+                self.assertEqual(len([e for e in events if e["ev"] == "step"]), 1)
+        for field in ("hint", "proof"):
+            self.server.answers = [dict(kind="cmd", danger=False, command="pwd", **{field: 2})]
+            p = self.spark("line", stdin="? inspect fixture")
+            self.assertNotEqual(p.returncode, 0)
+            self.assertTrue(p.stdout.startswith("error"), p.stdout)
+
+    def test_late_refusal(self):
+        def stream(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            for part in ('{"kind":"cmd","danger":false,"command":"pwd",', '"hint":"inspect","proof":4}'):
+                frame = {"choices": [{"delta": {"content": part}}]}
+                handler.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
+                handler.wfile.flush()
+            handler.wfile.write(b"data: [DONE]\n\n")
+        with patch.object(Model, "do_POST", stream):
+            for row in ("1", "2", ""):
+                p = self.spark("line", stdin="? inspect", SPARK_HINT_ROW=row)
+                self.assertEqual(p.returncode, 1)
+                self.assertIn("error", p.stdout.splitlines())
+                if row:
+                    self.assertNotIn("cmd\t", p.stdout)
+
+    def test_failed_finish(self):
+        self.server.finish = "error"
+        tools = [dict(name="wide", title="Wide", inputSchema=dict(type="object", properties={}))]
+        self.server.answers = [dict(answer="", steps=[dict(name="wide", arguments={})])]
+        p = self.spark("steps", "inspect", stdin=json.dumps(tools))
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertNotIn('"name": "wide"', p.stdout)
+        with patch.object(engine, "models_status", return_value={"spark": "loaded"}), \
+                patch.object(engine, "roles", return_value={}), patch.object(wire, "request_headers", return_value={}):
+            self.assertEqual(engine.warm(None, self.server.url), [])
+
+    def test_attached_quotes(self):
+        for command in ([], ["chat"]):
+            with self.subTest(command=command):
+                file = Path(self.home, "words")
+                file.write_text("private words")
+                self.server.answers = ["first_quote", "later_quote", "derived_quote"]
+                self.spark(*command, "@words", "summarize")
+                file.unlink()
+                self.spark("chat", "more")
+                self.assertIn("first_quote", json.dumps(self.server.bodies[-1]))
+                self.spark("chat", "again")
+                self.assertIn("later_quote", json.dumps(self.server.bodies[-1]))
+                other = self.model()
+                other.answers = [dict(kind="answer", hint="ok"), "new"]
+                self.spark("line", stdin="?? continue", SPARK_BASE_URL=other.url)
+                self.spark("chat", "ask", SPARK_BASE_URL=other.url)
+                self.assertEqual(len(other.bodies), 2)
+                self.assertNotIn("_quote", json.dumps(other.bodies))
+                file.write_text("deliberate new input")
+                other.answers = ["ok"]
+                self.spark("chat", "@words", "read", SPARK_BASE_URL=other.url)
+                self.assertIn("deliberate new input", json.dumps(other.bodies[-1]))
+                self.assertNotIn("_quote", json.dumps(other.bodies[-1]))
+
+    def test_kept_and_ephemeral(self):
+        file = Path(self.home, "fixture")
+        file.write_text("words for first endpoint")
+        self.server.answers = ["first_quote", "derived_quote"]
+        self.spark("chat", stdin="@fixture summarize\n/keep\nmore\n:q\n")
+        self.assertIn("first_quote", json.dumps(self.server.bodies[-1]))
+        tid = next(Path(self.home).rglob("kept/*.sealed")).stem
+        file.unlink()
+        other = self.model()
+        other.answers = ["fresh"]
+        self.assertEqual(self.spark("chat", "--thread", tid, "ask", SPARK_BASE_URL=other.url,
+                                    SPARK_HISTORY="0").returncode, 2)
+        self.assertFalse(other.bodies)
+        self.spark("chat", "--thread", tid, "ask", SPARK_BASE_URL=other.url)
+        self.assertTrue(other.bodies)
+        self.assertNotIn("_quote", json.dumps(other.bodies))
+        file.write_text("session only")
+        self.server.answers = ["in_memory_quote", "same"]
+        self.spark("chat", stdin="@fixture summarize\nmore\n:q\n", SPARK_HISTORY="0")
+        self.assertIn("in_memory_quote", json.dumps(self.server.bodies[-1]))
+        self.spark("chat", "new session", SPARK_HISTORY="0")
+        self.assertNotIn("in_memory_quote", json.dumps(self.server.bodies[-1]))
+
+    def test_source_modes(self):
+        token = "sk-" + "M" * 27
+        self.spark("memory", "add", "Remember " + token)
+        for args in (("read", "question " + token), ("edit", "--source", "?", "question " + token)):
+            with self.subTest(mode=args[0]):
+                self.server.bodies.clear()
+                self.server.answers = ['[English, text]\nAnswer.\n', "more"]
+                self.spark(*args, stdin="fixture text " + token)
+                self.assertTrue(self.server.bodies)
+                self.assertIn("[held]", json.dumps(self.server.bodies))
+                self.assertNotIn(token, json.dumps(self.server.bodies))
+
+    def test_inflight_clear(self):
+        self.server.answers = ["earlier", "late_quote", "new"]
+        self.spark("chat", "old")
+        started, resume = threading.Event(), threading.Event()
+        original = Model.do_POST
+        def slow(h):
+            started.set()
+            resume.wait(5)
+            original(h)
+        with patch.object(Model, "do_POST", slow):
+            t = threading.Thread(target=lambda: self.spark("chat", "old question"))
+            t.start()
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.spark("clear", "--history").returncode, 0)
+            finally:
+                resume.set()
+                t.join()
+        self.spark("chat", "fresh")
+        self.assertNotIn("late_quote", json.dumps(self.server.bodies[-1]))
 
     def test_invalid(self):
         for bad in ({}, [], {"kind": "other"}, {"kind": "cmd", "command": " "},
@@ -284,6 +423,25 @@ class Commands(unittest.TestCase):
             wrong = dict(env, SPARK_PORT=str(free_port()))
             self.assertNotEqual(self.spark("serve", "share", "off", **wrong).returncode, 0)
             self.assertEqual(token.read_text().strip(), old)
+            ps = root / "ps"
+            ps.write_text("#!/bin/sh\nexit 1\n")
+            ps.chmod(0o700)
+            self.assertNotEqual(self.spark("serve", "share", "off", **env).returncode, 0)
+            ps.unlink()
+            address = token.parent / "serve-url"
+            saved = address.read_bytes()
+            address.write_text("http://127.0.0.1:%s" % wrong["SPARK_PORT"])
+            self.assertNotEqual(self.spark("serve", "share", "off", **env).returncode, 0)
+            address.write_bytes(saved)
+            self.assertEqual(access(old), 200)
+            pidfile = token.parent / "serve.pid"
+            pid = pidfile.read_bytes()
+            pidfile.unlink()
+            try:
+                self.assertNotEqual(self.spark("serve", "share", "off", **wrong).returncode, 0)
+                self.assertEqual(token.read_text().strip(), old)
+            finally:
+                pidfile.write_bytes(pid)
             p = self.spark("serve", "share", "off", **env)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertEqual(access(old), 401)
@@ -298,6 +456,7 @@ class Commands(unittest.TestCase):
             self.assertNotEqual(self.spark("serve", "share", "off", **env).returncode, 0)
             self.assertEqual(token.read_text().strip(), current)
             shared.unlink()
+            self.assertNotEqual(self.spark("serve", "share", "off", **wrong).returncode, 0)
             self.assertEqual(self.spark("serve", "share", "off", **env).returncode, 0)
             self.assertNotEqual(token.read_text().strip(), current)
             external = root / "external"
@@ -306,6 +465,7 @@ class Commands(unittest.TestCase):
             p = self.spark("serve", "share", "off", SPARK_API_KEY_FILE=str(external), **env)
             self.assertNotEqual(p.returncode, 0)
             self.assertEqual(external.read_text(), "outside")
+            self.assertNotEqual(self.spark("serve", "share", "off", SPARK_API_KEY_FILE=str(external), **env).returncode, 0)
         finally:
             self.spark("serve", "off", **env)
 
@@ -376,6 +536,49 @@ class Responses(unittest.TestCase):
                 with self.assertRaises(audit.Refused):
                     audit.records(1)
 
+    def test_large_audit(self):
+        from spark import audit, vault, users
+        with tempfile.TemporaryDirectory() as d:
+            path, key = Path(d, "audit"), vault.new_key()
+            vault.append_sealed(str(path), key, "audit", "fixture", json.dumps({"n": "a" * 8192}).encode())
+            data = path.read_bytes() + path.read_bytes().splitlines(True)[1] * 100
+            self.assertGreater(len(data), 1024 * 1024)
+            path.write_bytes(data)
+            with patch.object(audit, "_store", return_value=(str(path), key, "fixture")), patch.object(users, "make_dirs"):
+                self.assertEqual(audit.record("run", rc=0), "")
+                self.assertEqual(audit.records(1)[0]["action"], "run")
+                self.assertEqual(Path(d, "audit.legacy").read_bytes(), data)
+
+    def test_sse_audit(self):
+        from spark import forgeserve as fs, audit
+        for verb in ("model", "update"):
+            events = []
+            handler = object.__new__(fs.Handler)
+            handler.client_address = ("127.0.0.1", 0)
+            handler._audit_failed = False
+            handler.server = Mock(run_lock=threading.Lock())
+            handler._sse = lambda: events.append("headers")
+            handler._emit = lambda event, data: events.append((event, data))
+            with patch.object(fs, "log"), patch.object(audit, "_store", return_value=None), \
+                    patch.object(fs, "run_verb", side_effect=lambda *args: events.append("ran") or 0):
+                handler.api_run({"verb": verb})
+            self.assertEqual(events[-1], ("done", {"rc": 0, "audit": "not-recorded"}))
+            if verb == "update":
+                self.assertLess(events.index(("warning", {"audit": "not-recorded"})), events.index("ran"))
+
+    def test_generation(self):
+        from spark import forge, vault
+        with tempfile.TemporaryDirectory() as d:
+            store = forge.Store(os.path.join(d, "threads"), vault.new_key())
+            cfg = Mock(history=30)
+            with patch.object(forge, "state_dir"):
+                old = store.open_thread(cfg, "chat")
+                self.assertTrue(store.append(cfg, old, "user", "old"))
+                self.assertEqual(store.clear(), 1)
+                new = store.open_thread(cfg, "chat")
+                self.assertFalse(store.append(cfg, old, "assistant", "late"))
+                self.assertTrue(store.append(cfg, new, "user", "new"))
+
     def test_mcp_deadlines(self):
         import time
         for method in ("initialize", "tools/call"):
@@ -416,6 +619,31 @@ class Responses(unittest.TestCase):
             lines = ["srv%d\ttool%d\tr\t-\t%s" % (i, n, "a" * 78) for i in range(6) for n in range(128)]
             mcp.write_tools(lines)
             self.assertEqual(len(mcp.tool_lines(on_list=False)), len(lines))
+            with patch.object(mcp, "CACHE_BYTES", 64):
+                Path(mcp.TOOLS_FILE).write_text("server\ttool\tr\t-\t" + chr(0x2603) * 20 + "\n")
+                self.assertEqual(mcp.tool_lines(on_list=False), [])
+
+    def test_bad_targets(self):
+        srv = Mock()
+        srv.resources.return_value = [("fixture://rows", "rows", "")]
+        tool = Mock(schema={"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})
+        tool.name = "select"
+        srv.tools.return_value = ([tool], 0)
+        for row in (None, {"tool": {"name": "select", "arguments": None}}, {"more": [None]},
+                    {"tool": {"name": "select", "arguments": {}}}, {"tool": None}):
+            srv.read.return_value = json.dumps({"rows": [row]})
+            with self.assertRaises(mcp.Refused):
+                mcp.prepare(srv, "select", {"id": "elsewhere"})
+        srv.call.assert_not_called()
+        for rows in ([], [{"text": "informational"}], [{"tool": {"name": "select", "arguments": {"id": "ok"}}}]):
+            srv.read.return_value = json.dumps({"rows": rows})
+            self.assertEqual(mcp.prepare(srv, "select", {"id": "ok"})[1], {"id": "ok"})
+
+    def test_error_delta(self):
+        with self.assertRaises(wire.BrainError):
+            wire._reply_lines([b'data: {"choices":[{"delta":{"content":"{}"}}]}',
+                               b'data: {"choices":[{"finish_reason":"error"}]}', b'data: [DONE]'],
+                              "fixture", 2, None, True)
 
     def test_terminal_error(self):
         partial = []

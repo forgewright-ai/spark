@@ -642,6 +642,13 @@ def main():
             os.remove(os.path.join(models, f))
         env["SPARK_MODEL"] = "stub.gguf"
 
+        if os.path.isfile(state + "/serve.pid"):
+            os.unlink(state + "/serve.pid")
+        os.mkdir(state + "/serve.pid")
+        rc, out, err = spark("serve", "--foreground", timeout=10)
+        ok(rc != 0 and "Traceback" not in err and not os.path.exists(state + "/serve-url"),
+           "foreground publication fails cleanly", out + err)
+        os.rmdir(state + "/serve.pid")
         # A real 503, even with the server's environment allowlist.
         first = subprocess.Popen([sys.executable, SPARK, "serve", "on"],
                                  env=dict(env, SPARK_EXTRA_ARGS="--fixture-wait 4"),
@@ -650,6 +657,8 @@ def main():
         while time.monotonic() < deadline and get(url + "/health") != 503:
             time.sleep(0.1)
         owner = int(open(state + "/serve.pid").read())
+        fr, fo, fe = spark("serve", "--foreground", timeout=10)
+        ok(fr == 2 and "lock" in fo + fe, "unit cannot take over a pending manual start", fo + fe)
         rc, out, err = spark("serve", "on")
         log = first.communicate(timeout=30)[0]
         ok(first.returncode == 0 and "ready" in log and rc == 2 and "lock" in out

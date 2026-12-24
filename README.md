@@ -243,8 +243,9 @@ it on a new install. What each command sends:
   never to the model.
 - `chat`: your soul, your remembered facts and the conversation, with
   the part of a file that answered each `/read` in it. That excerpt
-  and the answer can travel again to the same model address, even
-  after the file is gone. At another address, supply the file again.
+  and answers derived from it or an `@FILE` attachment can travel
+  again to the same model address, even after the file is gone.
+  At another address, supply the file again.
   spark holds back recognized secrets in chat, line, explain, read
   and task messages. It can miss secrets. Check what you supply.
 - `do`: each step's output (the last 4 kB) and the folder's path, and
@@ -271,12 +272,15 @@ it on a new install. What each command sends:
 recorded turns, by destination and day. It is not a network traffic
 meter. On the page, only the admin sees these numbers, under activity.
 
-`read`, `do`, `recall` and `edit ? --source` replace secrets with
-`[held]`. They
-catch a private key, an AWS access key, a GitHub token, a Slack token
-and an API key. They also catch a credential line (in a config, an env
-file or JSON), a long base64 run, a one-time code and a link token. The
-other commands send the text as it is.
+The prompt line, chat, bare questions, `explain`, `read`, `do`, `recall`
+and `edit ? --source` replace recognized secrets with `[held]`. This
+includes remembered facts and earlier messages in protected requests.
+The checks catch a private key, an AWS access key, a GitHub token, a
+Slack token and an API key. They also catch a credential line (in a
+config, an env file or JSON), a long base64 run, a one-time code and a
+link token. The checks can miss secrets. Ordinary editor authoring and
+rewriting send your supplied text as written. Approving a local command
+lets it run as approved. Its feedback goes through the checks.
 
 Setup starts the model engine, the page server and a health check. The
 page answers on this machine only by default. Other devices need HTTPS

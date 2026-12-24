@@ -7,7 +7,8 @@
 - A failed step or proof and an incomplete model reply can no longer
   pass as a successful run. Long tasks send the fitted conversation.
 - File follow-ups stay with their model address. Recognized secrets
-  are held back from task feedback, chat and the prompt line.
+  are held back from task feedback, chat, read, editor source
+  discussion and the prompt line.
 - Expired threads stay out of new turns. Clearing history also clears
   prompt recall. Listing long threads and resuming tasks read less.
 - Sharing off rotates the managed key. The page releases a generation

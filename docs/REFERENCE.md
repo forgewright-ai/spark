@@ -1197,6 +1197,10 @@ and may change freely.
    for a recursive `rm`, the files, bytes and git-tracked, read from the
    command with nothing run. The facts lead, so the cut eats the
    model's words first.
+   The widget previews the command in the hint row, then installs
+   it only after the reply passes validation. Direct streaming
+   consumers can display line 1 early. A final error and nonzero
+   exit invalidate a preview, including a bad late hint or proof.
    The widget trims to the terminal's own width. An optional line 3,
    `proof<TAB>command` on a cmd or danger reply, is one read-only check
    that the command did what was asked: `test ! -d build` after `rm -rf
@@ -1246,11 +1250,12 @@ and may change freely.
    its exit code. The event keeps the actual status. A simple test,
    bracket test, grep, egrep, fgrep, diff or cmp returning 1 is a
    negative observation. A proof returning 1 still fails. Other
-   operational failures use the retry (`do.FAILED_AGAIN`). A second
-   one is shown as `the last
-   step exited N: HINT`, and the run exits 1. A step is a line or
-   a block: two or more lines, kept exactly as
-   written and never joined
+   operational failures use the retry (`do.FAILED_AGAIN`). Only a
+   successful repeat of the same command or check clears its failure.
+   A later unrelated success leaves that failure pending. A second
+   done reports the unresolved exit code and the run exits 1. A step is
+   a line or a block: two or more lines, kept exactly as written and
+   never joined
    (`do.step_text`). A here-document that writes a file is the block
    the brief allows (`persona.MODE_DO`). `do.refused` reads a step
    before any pattern does. A line may carry no `do.CONTROL` character:
@@ -1258,9 +1263,9 @@ and may change freely.
    A block may carry the line feed alone (`do.BLOCK_CONTROL`). A line
    is `do.DO_LINE_MAX` (4096) characters at most, a block
    `do.DO_BLOCK_MAX` (16384). A control character in the model's
-   command or proof refuses the reply whole, a `done` with
-   `do.REFUSED_CONTROL`. A step past its cap is a `done` with
-   `do.REFUSED_SIZE`. An edit `do.refused` refuses is skipped. The
+   command or proof or a step past its cap refuses the whole reply
+   with an error and exit 1. The same applies to a terminal proposal
+   carrying an action. An edit `do.refused` refuses is skipped. The
    terminal shows a block whole before the confirm: the step line with
    its first line and `(K lines)`, then every line numbered beneath
    it. A line break cannot carry a second command unseen. `e` on a
@@ -2057,8 +2062,11 @@ and may change freely.
    page share one thread. It is how a program writes its kept thread
    too. The answer tells the truth. Stored is 200 `{ok: true, chars,
    cut}`: `chars` the length stored, `cut` true when the text was cut at
-   `forge.HISTORY_MAX_CHARS`. History off and the thread not kept is
-   409 `{error: {kind: off}}`, nothing stored. A kept thread takes
+   `forge.HISTORY_MAX_CHARS`. When credentials are held, the receipt
+   adds `redacted: true` and `bytes`. Both counts describe the retained
+   text regardless of caller-supplied mode. History off and the thread
+   not kept is 409 `{error: {kind: off}}`, nothing stored. A kept thread
+   takes
    appends with history off. The store failing (a seal or disk error,
    logged) is 500 `{error: {kind: store}}`. `Store.append` returns
    True or False to say which. `GET /api/check` returns `check.json` as
@@ -2070,7 +2078,9 @@ and may change freely.
    the goal, `do.DO_GOAL_MAX` (8 kB) at most, 400 otherwise. On a
    continued thread the text is held before the model sees it
    (`do.hold`). The command is read from its `Output of` first line for
-   the checksum exemption. The proposal is a turn record. `POST
+   the checksum exemption. A done with an unresolved step in the
+   supplied feedback carries `reply.rc` 1. The page marks it failed.
+   The proposal is a turn record. `POST
    /api/do/run` (admin) takes `{command, cwd?, confirmed?}`, runs the
    command as typed through the login shell on `do.STEP_TIMEOUT` (120
    seconds: rc 124, the process group killed) and answers `{rc, tail}`.
@@ -3405,7 +3415,7 @@ and measure grounding for every model `auto` can pick.
 | Local data | Lifetime and behavior with history off | `spark clear --history` |
 |---|---|---|
 | Regular threads | 30 days by default from last write. Off hides existing files and stops new recording. | Removes |
-| Kept threads | Until released. Off stops automatic continuation. Explicit selection by id can still read and append. | Keeps |
+| Kept threads | Until released. Off stops automatic continuation and CLI chat selection. Explicit kept API and editor IDs can still read and append. | Keeps |
 | Chat prompt recall | Up to 500 lines, subject to file age. Off disables automatic recall and saving. | Removes, including legacy recall. Open chats cannot save the old snapshot. |
 | Turn statistics | Day files age with history. Off stops recording. | Removes |
 | Check changes | Up to 2000 changes within the configured days. Off stops recording. | Removes |
@@ -3418,14 +3428,25 @@ These controls act on the local account. A shell's own history and
 copies made elsewhere are separate. Deletion does not guarantee secure
 erasure. Expired regular files cannot supply a new turn, even before
 the next pruning pass. Unlocked keys are unnecessary for age checks.
+A reply in flight can still finish on screen after a clear. Its
+regular thread cannot take the late reply, even if its ID is reused.
 
-A fresh file argument authorizes sending that input. A chat can reuse
-a retained `/read` excerpt and its reply at the same scheme, host and
-port. A different endpoint, a legacy record without an origin or a
-prompt-line follow-up lacks that authority. Supply the file again to
-move the conversation. Named editor panes bind to their mode and
-origin. Recognized secrets are held before model requests, including
-task feedback and replay. Local execution approval covers the exact
+On an audit failure, a streamed admin command reports
+`audit: not-recorded` separately from the exit code in its done
+event. A restart warns before running. Rotation preserves an
+oversized older trail in `audit.legacy` beside the active audit.
+Only its bounded suffix is checked. Preserve that archive separately
+before another oversized migration. Normal rotation keeps two segments.
+
+A fresh file argument authorizes sending that input. A chat can reuse a
+retained `/read` excerpt, quotes from `@FILE` and replies derived from
+those exchanges at the same scheme, host and port. A different endpoint,
+a legacy record without an origin or a prompt-line follow-up lacks that
+authority. Supply the file again to move the conversation. Named editor
+panes bind to their mode and origin. The line, chat, bare questions,
+explain, read, task and editor source discussion hold recognized secrets
+across the assembled request. Ordinary editor authoring sends the
+supplied draft as written. Local execution approval covers the exact
 command and grants no further permission to send its contents.
 
 ## Context read limits

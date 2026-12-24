@@ -965,6 +965,11 @@ class _Early:
 
     def feed(self, delta):
         self.parse.feed(delta)
+        fields = self.parse.fields
+        if (self.parse.state == "bad" or any(not isinstance(fields.get(k, ""), str)
+                                              for k in ("hint", "proof", "command"))
+                or (fields.get("kind") == "answer" and (fields.get("command") or fields.get("proof")))):
+            self.off = True
         if not self.off:
             self._advance()
 
@@ -1068,6 +1073,12 @@ class _Early:
         return _capital(_sentence(lambda w: _noted(lead, _tidy(hint, head=head), self.note, w)), head)
 
     def _first(self, head, command=""):
+        if command and os.environ.get("SPARK_HINT_ROW"):
+            # Preview only. The widget installs line 1 into the live shell,
+            # so it must wait until even the last field has been checked.
+            self.busy.tell(command)
+            self.off = True
+            return False
         # the pulse turns to the reply's own mark before the line leaves,
         # so the row never shows the old one beside the landed command
         self.busy.words = ""
@@ -1452,6 +1463,12 @@ def _cmd_line(args):
                 s.record(kind="empty", ms=early.ms(), **extra)
             return 1
         ms = early.ms()
+        if err.kind == "bad" and not err.thought and not err.capped:
+            say("error")
+            say(_reason(err))
+            land.done = land.recorded = True
+            s.record(kind="refused", failed=err.kind, ms=ms, thread=thread, **extra)
+            return 1
         if early.hint is None:
             # line 1 is out: the reason is line 2, and the exit says so.
             # The model's own end (a thought, the cap) is said as what
@@ -1462,9 +1479,6 @@ def _cmd_line(args):
             s.record(kind=early.head, failed=err.kind, cmd_ms=early.cmd_ms, ms=ms, thread=thread, **extra)
             if early.head != "answer":
                 land.keep(early.head, "`%s`" % early.command)
-            return 1
-        if err.kind == "bad" and not err.thought and not err.capped:
-            s.record(kind="refused", failed=err.kind, ms=ms, thread=thread, **extra)
             return 1
         # lines 1 and 2 are whole: the reply stands, without its proof
         reply, extra = dict(early.parse.fields, proof=""), dict(extra, failed=err.kind)

@@ -1346,11 +1346,24 @@ def chat_json(cfg, url, messages, schema, max_tokens=200, temperature=0.2, forge
     return _json_reply(cfg, url, body, max_tokens, timeout, forge)
 
 
+def check_finish(choice, structured=True):
+    """An explicit failed generation outranks even a complete JSON delta."""
+    reason = choice.get("finish_reason")
+    if reason is None:
+        return
+    if (not isinstance(reason, str) or reason.strip().lower() in (
+            "error", "abort", "aborted", "cancelled", "canceled", "failure", "failed",
+            "timeout", "content_filter", "refusal", "blocked", "interrupted")
+            or (structured and reason not in ("", "stop", "length", "eos", "end_turn"))):
+        raise BrainError("bad", "model generation failed -- the answer is incomplete")
+
+
 def proposal(reply, terminal):
     """Validate before coercion. Older providers omit unused fields."""
     if (not isinstance(reply, dict) or reply.get("kind") not in ("cmd", terminal)
             or not isinstance(reply.get("danger", False), bool)
             or any(not isinstance(reply.get(k, ""), str) for k in ("command", "proof", "hint"))
+            or (reply["kind"] == terminal and (reply.get("command", "").strip() or reply.get("proof", "").strip()))
             or not reply.get("command" if reply["kind"] == "cmd" else "hint", "").strip()):
         raise BrainError("bad", "the model returned an invalid proposal")
     return reply
@@ -1491,6 +1504,7 @@ def _reply_lines(lines, url, wait, on_delta, json_ask):
                     if "error" in d:
                         raise BrainError("bad", "the model server reported an error")
                     choice = d["choices"][0]
+                    check_finish(choice, json_ask)
                     msg = choice.get("message") or {}
                     text = msg.get("content") or ""
                     if not isinstance(text, str):
@@ -1525,6 +1539,7 @@ def _reply_lines(lines, url, wait, on_delta, json_ask):
             if "timings" in chunk:
                 timings = dict(timings_of(chunk), **({"finish": timings["finish"]} if "finish" in timings else {}))
             try:
+                check_finish(chunk["choices"][0], json_ask)
                 fin = chunk["choices"][0].get("finish_reason")
                 if fin and isinstance(fin, str):
                     timings["finish"] = fin      # "stop", or "length": the cap ended it

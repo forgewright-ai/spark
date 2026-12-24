@@ -711,7 +711,9 @@ install line. They share one engine and keep their own soul and memory.
 To stop sharing, run `spark serve share off` as the owner. It removes
 the published files and rotates the managed key. A running engine
 restarts and must reject the old key and accept the new one. A stopped
-engine stays stopped. Repeat the command after an interruption. An
+engine stays stopped. If the saved address, process and configured
+port disagree, restore the original settings and check the owner
+before retrying. Repeat the command after an interruption. An
 external key needs revocation at its source and an engine restart.
 Editing `SITE_SHARE` or removing the published file alone leaves copies
 usable. To revoke membership, run `sudo gpasswd -d NAME spark`, end

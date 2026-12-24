@@ -214,7 +214,7 @@ OWN_SECRET_MIN = 16         # shorter contents are no token of spark's (and woul
 # terminal escape (C0 or C1) can draw a benign fake over what Enter
 # would run, and a bidi control (U+200E/F, U+202A-E, U+2066-9) can show
 # the line's words in another order than the shell reads them -- so the
-# reply is refused whole (a `done` with REFUSED_CONTROL), an edit skipped
+# reply is refused whole (a BrainError), an edit skipped
 CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 REFUSED_CONTROL = "the model's command carried control characters -- refused"
 # ... and a block's: the same, but a line feed separates its lines. A
@@ -580,9 +580,8 @@ def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=Fals
     strict UTF-8 (text.utf8: a lone surrogate in the model's JSON is no
     string to print or store) and the hint _plain (it is printed into a
     live terminal). A command refused() for a control character, or a
-    proof carrying a CONTROL one, is refused whole: the reply is a `done`
-    whose hint is REFUSED_CONTROL (REFUSED_SIZE for a step past its
-    cap). `history` is the run so far
+    proof carrying a CONTROL one, is refused whole with a BrainError,
+    as is a step past its cap. `history` is the run so far
     as chat messages, extended in place; None reads the thread from disk
     (_thread_messages). `landed` says
     `text` is already the newest user message of both (land() put it
@@ -602,15 +601,17 @@ def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=Fals
     s.history = fitted[:-1]
     raw, ms = s.ask_json(text, DO_SCHEMA, max_tokens=DO_MAX_TOKENS, messages=system + fitted)
     wire.proposal(raw, "done")
-    command = step_text(textmod.utf8(str(raw.get("command") or "")))
+    raw_command = textmod.utf8(raw.get("command") or "")
+    command = step_text(raw_command)
     hint = _plain(textmod.utf8(str(raw.get("hint") or "")))
-    proof = " ".join(textmod.utf8(str(raw.get("proof") or "")).split())
+    proof = textmod.utf8(raw.get("proof") or "")
     kind = "cmd" if raw.get("kind") == "cmd" and command else "done"
-    why = refused(command) if kind == "cmd" else ""
-    if kind == "cmd" and (why == "control" or CONTROL.search(proof)):
-        kind, command, hint = "done", "", REFUSED_CONTROL
-    elif why:
-        kind, command, hint = "done", "", REFUSED_SIZE % why
+    why = (refused(raw_command.strip("\n")) or refused(command)) if kind == "cmd" else ""
+    if why == "control" or BLOCK_CONTROL.search(raw_command) or CONTROL.search(proof):
+        raise wire.BrainError("bad", REFUSED_CONTROL)
+    if why:
+        raise wire.BrainError("bad", REFUSED_SIZE % why)
+    proof = " ".join(proof.split())
     # danger is spark's reading, or the model's flag -- lowered when
     # spark's read-only proof holds for every stage, as the prompt line's
     # judge lowers it: the 26B flagged `du -sh * | sort -rh | head` (#83)
@@ -634,7 +635,7 @@ def land(cfg, thread, history, text, cwd):
     the next propose(landed=True) rides it without appending it again."""
     text = hold(text)[0]
     history.append({"role": "user", "content": persona.user_message(text, cwd)})
-    forge.append(cfg, thread, "user", text, mode="do", cwd=cwd)
+    forge.append(cfg, thread, "user", text, mode="do", cwd=cwd, _task=True)
 
 
 _killpg = intake.killpg      # SIGKILL to a leashed step's whole process group (its own session)
@@ -860,6 +861,31 @@ def negative(command, rc):
     except ValueError:
         return False
     return bool(words and words[0] in ("test", "[", "grep", "egrep", "fgrep", "diff", "cmp"))
+
+
+def _result(pending, command, rc, proof=False):
+    """A successful repeat verifies only that same action or condition."""
+    if rc == 0:
+        pending.pop(command, None)
+    elif proof or not negative(command, rc):
+        pending[command] = (rc, proof or pending.get(command, (0, False))[1])
+
+
+def _unresolved(pending):
+    return next((v for v in pending.values() if v[1]), next(iter(pending.values()), (0, False)))
+
+
+def page_status(history):
+    """The page reports raw step exits in feedback. Only its leading
+    envelope counts, never a status printed by the command itself."""
+    pending = {}
+    for message in history:
+        match = FEEDBACK_HEAD.match(message["content"]) if message["role"] == "user" else None
+        if match:
+            if len(match[2]) > 10:
+                return 1
+            _result(pending, match[1], int(match[2]))
+    return _unresolved(pending)[0]
 
 
 def read_only(command):
@@ -1595,8 +1621,9 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
     skipped, reasked = set(), set()          # steps the user skipped; those re-asked once
     early = False                            # a done before any step, asked again once
     wrote, still = False, False              # a step that can write ran; a done with nothing changed, asked again once
-    last_rc, failed = None, False            # the last step's exit code; a done after a failed one, asked again once
-    proof_failed = False
+    last_rc, failed = None, False            # unresolved exit code and whether this done was retried
+    proof_failed, last_command = False, ""
+    pending = {}  # actual command or proof -> (status, is proof)
     unasked = set()                          # sandboxed deletes the goal did not ask for, held once each
     slow = [False]                           # the copy reads too slowly to tell each step's changes
 
@@ -1618,7 +1645,7 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 face.brain(e.hint)
                 return 1, "error", e.hint
             landed = False
-            if reply["kind"] == "done" and not steps and reply["hint"] != REFUSED_CONTROL:
+            if reply["kind"] == "done" and not steps:
                 if not early:
                     early = True
                     record(s, kind="reasked", ms=ms)
@@ -1626,15 +1653,13 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                     continue
                 reply["hint"] = NOTHING_RAN % reply["hint"]
             if reply["kind"] == "done" and last_rc:
-                # the step before the done failed: the done hears its exit
-                # code once, then says it (#104)
+                subject = "proof" if proof_failed else ("last step" if last_command in pending else "earlier step")
                 if not failed and n < DO_MAX_STEPS:
                     failed = True
                     record(s, kind="reasked", ms=ms)
-                    text = (FAILED_AGAIN % last_rc).replace("last step", "proof" if proof_failed else "last step")
+                    text = (FAILED_AGAIN % last_rc).replace("last step", subject)
                     continue
-                reply["hint"] = (("the proof exited %d: %s" if proof_failed else FAILED_DONE)
-                                 % (last_rc, reply["hint"]))
+                reply["hint"] = FAILED_DONE.replace("last step", subject) % (last_rc, reply["hint"])
             if reply["kind"] == "done" and wrote and box is not None and sandbox.state(box) == {}:
                 # a step that can write ran, and the copy holds nothing new:
                 # the done hears it once, then spark's word leads it (#82)
@@ -1710,8 +1735,8 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 rc, tail = run(command, shell, cwd, echo=face.echo, timeout=timeout, box=box)
             steps += 1
             wrote = wrote or writes
-            proof_failed = failed = False
-            last_rc = 0 if negative(command, rc) else rc
+            failed = False
+            _result(pending, command, rc)
             tail, held, names = hold(tail, command)
             man = man_excerpt(command, rc, tail)
             try:
@@ -1730,8 +1755,9 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 if pchoice == "run":
                     prc, ptail = run(proof, shell, cwd, echo=face.echo, timeout=PROOF_TIMEOUT, box=box)
                     face.proof_ran(prc, hold(ptail, proof)[0])
-                    if prc:
-                        proof_failed, last_rc = True, prc
+                    _result(pending, proof, prc, proof=True)
+            last_rc, proof_failed = _unresolved(pending)
+            last_command = command
             # the record of what ran, on the thread now -- not inside the
             # next request, which a quit or the step limit never sends
             # the copy as the step left it, read once: what it changed, and

@@ -2466,6 +2466,13 @@ def main():
                "/api/do/propose done: driver is the ember's stem, unchecked empty", (d.get("driver"), d.get("unchecked")))
             st, _, raw = req(url, "GET", "/api/threads/" + dtid, headers=bearer)
             ok(st == 200 and len(json.loads(raw)["messages"]) == 4, "the do thread holds goal / step / output / done", raw[:300])
+            for cmd, code, expected in (("ls absent", 2, 1), ("pwd", 0, 1), ("ls absent", 0, 0),
+                                        ("test -f absent", 1, 0)):
+                st, _, raw = req(url, "POST", "/api/do/propose", {
+                    "thread": dtid, "text": "Output of `%s` (exit %d):\nfixture" % (cmd, code)}, headers=post, timeout=30)
+                reply = json.loads(raw).get("reply", {})
+                ok(st == 200 and reply.get("kind") == "done" and reply.get("rc", 0) == expected,
+                   "page task status follows unresolved feedback for " + cmd, raw[:160])
             st, _, raw = req(url, "POST", "/api/do/propose", {"text": "badsum count"}, headers=post, timeout=30)
             d = json.loads(raw)
             btid = d.get("thread", "")
@@ -2779,6 +2786,13 @@ def main():
             ms = json.loads(raw).get("messages", [])
             ok(st == 200 and [m["text"][:8] for m in ms] == ["note one", "y" * 8] and len(ms[1]["text"]) == HMAX,
                "the kept thread reads back: 2 messages, the second at the cap", raw[:120])
+            for tag in ("chat", "do"):
+                st, _, raw = req(url, "POST", "/api/threads/notes-1/append", {
+                    "role": "user", "text": "sample: sk-" + "M" * 27, "mode": tag}, headers=upost)
+                last = json.loads(req(url, "GET", "/api/threads/notes-1", headers=ubearer)[2])["messages"][-1]
+                ok(st == 200 and last["text"] == "sample: [held]" and json.loads(raw) ==
+                   {"ok": True, "chars": 14, "bytes": 14, "cut": False, "redacted": True},
+                   "append receipt matches held text even for caller attribution " + tag, raw[:120])
             st, _, raw = req(url, "GET", "/api/threads?n=50", headers=ubearer)
             rows = json.loads(raw)["threads"]
             ok(st == 200 and any(t["id"] == "notes-1" and t["kept"] is True for t in rows)

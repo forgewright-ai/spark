@@ -651,10 +651,12 @@ def answer_json(messages):
             return {"kind": "done", "command": "", "hint": "wrote notes.txt, removed old.txt", "danger": False}
         if "failstep" in goal or "failfix" in goal:   # v1.101 (#104): a done right after a step that failed
             if "The last step exited" in user and "failfix" in goal:
-                return {"kind": "cmd", "command": "true", "hint": "do it right", "danger": False}
+                return {"kind": "cmd", "command": "touch fix-target", "proof": "ls fix-target",
+                        "hint": "do it right", "danger": False}
             if outs:
                 return {"kind": "done", "command": "", "hint": "it worked", "danger": False}
-            return {"kind": "cmd", "command": "false", "hint": "try it", "danger": False}
+            return {"kind": "cmd", "command": "ls fix-target" if "failfix" in goal else "false",
+                    "hint": "try it", "danger": False}
         if "askcheck" in goal:                  # v1.101: a check whose non-zero exit is its answer
             if outs:
                 return {"kind": "done", "command": "", "hint": "nginx is not active", "danger": False}
@@ -12821,9 +12823,9 @@ def main():
              "spark do: a block whose second line is rm -rf is danger; `no` does not run it", out2 + err2)
         # a lone CR in a block: refused whole, like an escape in a line
         rc2, out2, err2 = spark("do", "blockcr", stdin="", extra=hook, cwd=work)
-        t.ok(rc2 == 0 and "done  " + _do.REFUSED_CONTROL in out2 and "Enter runs it" not in out2
+        t.ok(rc2 == 1 and _do.REFUSED_CONTROL in out2 + err2 and "Enter runs it" not in out2
              and "\r" not in out2 and os.path.isdir(work + "/junk"),
-             "spark do: a block carrying a CR is refused as done (do.BLOCK_CONTROL); nothing ran", repr(out2) + err2)
+             "spark do: a block carrying a CR is refused with an error (do.BLOCK_CONTROL); nothing ran", repr(out2) + err2)
         os.rmdir(work + "/junk")
         # danger(): the one step read past is a here-document writing ONE
         # new file and nothing else; every other step keeps v1.69's
@@ -12990,12 +12992,12 @@ def main():
              and len(lines) == 3 and lines[2]["role"] == "user"
              and lines[2]["text"].startswith("Output of `echo 26` (exit 0):") and "Proof" not in lines[2]["text"],
              "spark do: q at the proof skips it, and the last step is on the thread anyway", str(lines) + out)
-        # a control character in the model's command: refused whole, a done
+        # a control character in the model's command: refused whole, an error
         os.mkdir(work + "/junk2")
         rc, out, err = spark("do", "ctrlchar", stdin="\n", extra=hook, cwd=work)
-        t.ok(rc == 0 and "done  the model's command carried control characters -- refused" in out
+        t.ok(rc == 1 and "the model's command carried control characters -- refused" in out + err
              and "Enter runs it" not in out and "\x1b" not in out and os.path.isdir(work + "/junk2"),
-             "spark do: a command carrying an escape is refused as done; nothing ran, nothing printed raw", repr(out) + err)
+             "spark do: a command carrying an escape is refused with an error; nothing ran, nothing printed raw", repr(out) + err)
         # the leash on a proof: rc 124 with the tail so far, the group killed
         from spark import do as _do
         _t0 = time.time()
@@ -13035,7 +13037,7 @@ def main():
              and "done  the last step exited 1: it worked" in out,
              "spark do: a done right after a failed step is asked again once, then said with the exit code",
              repr(_users[1:]) + out + err)
-        rc, out, err = spark("do", "failfix", stdin="\n\n", extra=hook, cwd=work)
+        rc, out, err = spark("do", "failfix", stdin="\n\n\n", extra=hook, cwd=work)
         t.ok(rc == 0 and "done  it worked" in out and "last step exited" not in out,
              "spark do: the step it proposes after the question works, and the done is plain", out + err)
         rc, out, err = spark("do", "--porcelain", "failstep", stdin="run\n", cwd=work)
@@ -13380,9 +13382,9 @@ def main():
         # a C1 control or a bidi override in a command: refused whole
         for _g in ("c1char", "bidichar"):
             rc, out, err = spark("do", _g, stdin="\n", extra=hook, cwd=work)
-            t.ok(rc == 0 and "done  " + _do.REFUSED_CONTROL in out and "Enter runs it" not in out
+            t.ok(rc == 1 and _do.REFUSED_CONTROL in out + err and "Enter runs it" not in out
                  and "\x9b" not in out and "\u202e" not in out,
-                 "spark do: a %s in the model's command is refused as done (do.CONTROL)" % _g, repr(out) + err)
+                 "spark do: a %s in the model's command is refused with an error (do.CONTROL)" % _g, repr(out) + err)
         rc, out, err = spark("do", "--porcelain", "forever", stdin="edit echo \u202e hi\nquit\n", cwd=work)
         t.ok("an edit is one line of printable text" in out and "output" not in kinds(events(out)),
              "spark do --porcelain: an edit carrying a bidi control is skipped", out + err)

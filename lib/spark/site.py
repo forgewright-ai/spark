@@ -456,6 +456,39 @@ def _key_status(host, port, token):
         conn.close()
 
 
+def _sharing_pid(cfg):
+    """One verified local listener or none. A failed inventory, stale
+    address or managed bearer on a different port is never 'stopped'."""
+    from . import engine, own_address, wire
+    rc, out = engine.run(["ps", "-axww", "-o", "pid=,command="])
+    if rc or not out.strip():
+        raise ValueError("process inventory unavailable")
+    pids = engine.pids_in_ps(out, cfg.port)
+    mine = engine.pidfile_pid()
+    mark = " --api-key-file %s " % TOKEN_FILE
+    for line in out.splitlines():
+        words = line.split()
+        if (words and "llama-server" in [os.path.basename(w) for w in words[1:3]]
+                and mark in line + " " and int(words[0]) not in pids):
+            raise ValueError("managed key on another port")
+    saved = wire.serve_url()
+    host = urlsplit(saved).hostname
+    if saved or os.path.lexists(engine.SERVE_URL_FILE):
+        if (not host or saved != "http://%s:%d" % (host, cfg.port)
+                or (cfg.serve_host and cfg.serve_host != host) or not own_address(host)):
+            raise ValueError("saved listener differs")
+    if not pids and not mine:
+        if saved:
+            raise ValueError("untracked listener")
+        return None, None
+    if pids != [mine] or not host:
+        raise ValueError("ambiguous listener")
+    command = " " + engine.pid_cmdline(mine) + " "
+    if mark not in command or " --host %s " % host not in command:
+        raise ValueError("different listener")
+    return mine, host
+
+
 def _unshare(cfg):
     """Unpublish first, then retire the managed bearer. Leave a private
     retry marker until both the owner and refusal probes have passed."""
@@ -467,25 +500,17 @@ def _unshare(cfg):
         return 2
     published = cfg.share or any(os.path.lexists(p) for p in (SHARE_TOKEN, SHARE_URL))
     retry = os.path.exists(pending)
-    if not published and not retry:
-        return 0
     if cfg.local_token_file != TOKEN_FILE or os.path.islink(TOKEN_FILE):
-        set_keys(SITE_SHARE="no")
-        apply(SHARE_ROWS, settings_saved=True)
+        if published:
+            set_keys(SITE_SHARE="no")
+            apply(SHARE_ROWS, settings_saved=True)
         say("! external key unchanged -- revoke it at its source and restart the engine")
         return 1
+    if not published and not retry:
+        return 0
     try:
-        host = urlsplit(wire.serve_url()).hostname
-        pids = engine.server_pids(cfg.port)
-        mine = engine.pidfile_pid()
-        running = bool(pids)
-        if mine and mine not in pids:
-            say("! tracked engine is not on the configured port -- sharing may still be active")
-            return 1
-        if running and (pids != [mine] or not host or not own_address(host)
-                        or " --api-key-file %s " % TOKEN_FILE not in " " + engine.pid_cmdline(mine) + " "):
-            say("! cannot confirm engine ownership -- sharing may still be active")
-            return 1
+        mine, host = _sharing_pid(cfg)
+        running = bool(mine)
         if not retry:
             old = wire._read_file(TOKEN_FILE)
             if not old or (running and _key_status(host, cfg.port, old) != 200):
@@ -493,10 +518,15 @@ def _unshare(cfg):
                 return 1
             # Only the old bearer, already held in the private engine store,
             # is needed for a retry after interruption.
-            vault.write_private(pending, ((host if running else "-") + "\n" + old).encode(), durable=True)
+            vault.write_private(pending, ("%s:%d\n%s" % (host or "-", cfg.port, old)).encode(), durable=True)
         from . import bounded
         with bounded.regular(pending, nofollow=True) as f:
             previous, old = f.read(4097).decode().split("\n", 1)
+            previous, port = previous.rsplit(":", 1)
+            if (port != str(cfg.port) or (previous != "-" and
+                    ((host and previous != host) or (cfg.serve_host and previous != cfg.serve_host)
+                     or not own_address(previous)))):
+                raise ValueError("retry listener differs")
             if not old or len(old) > 4096 or "\n" in old:
                 raise ValueError("invalid token")
         set_keys(SITE_SHARE="no")
@@ -505,6 +535,8 @@ def _unshare(cfg):
             return 1
         unit = engine.service_state(cfg) == "loaded"
         if running:
+            if _sharing_pid(cfg) != (mine, host):
+                raise ValueError("engine changed")
             if unit:
                 engine.service_stop(noreload=False)
             else:
@@ -514,7 +546,7 @@ def _unshare(cfg):
                 return 1
             engine.forget()
         with engine.launch_lock():
-            if engine.server_pids(cfg.port):
+            if _sharing_pid(cfg)[0]:
                 say("! engine changed during revocation -- repeat spark serve share off")
                 return 1
             new = secrets.token_urlsafe(32)
@@ -525,7 +557,7 @@ def _unshare(cfg):
             if not own_address(host):
                 raise OSError("address unavailable")
             rc = serve.cmd_serve([] if unit else ["--host", host], by_hand=not unit)
-            if (rc or engine.pidfile_pid() not in engine.server_pids(cfg.port)
+            if (rc or _sharing_pid(cfg)[1] != host
                     or _key_status(host, cfg.port, old) not in (401, 403)
                     or _key_status(host, cfg.port, new) != 200):
                 say("! revocation not verified -- repeat spark serve share off")

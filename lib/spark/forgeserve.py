@@ -1616,6 +1616,8 @@ class Handler(BaseHTTPRequestHandler):
         when the store failed."""
         from . import forge
         st = self._ustore()
+        if isinstance(st, forge.Store):
+            tid = st.bind(tid)
         if not forge.valid_id(tid) or not (st.exists(tid) or (
                 self.server.cfg.history <= 0 and isinstance(st, forge.Store) and forge._current(st._path(tid)))):
             return self._error(404, "missing", "no thread %s" % tid)
@@ -1631,11 +1633,16 @@ class Handler(BaseHTTPRequestHandler):
         if cfg.history <= 0 and not st.is_kept(tid):
             return self._error(409, "off", "history is off and thread %s is not kept -- "
                                            "POST /api/threads with its id keeps it" % tid)
-        stored = text[:forge.HISTORY_MAX_CHARS]
+        from . import text as textmod
+        excerpt = text[:forge.HISTORY_MAX_CHARS]
+        stored, names = textmod.hold_secrets(excerpt)
         if not st.append(cfg, tid, role, stored, **fields):
             return self._error(500, "store", "thread %s did not take the message -- see state/debug.log" % tid)
         log("%s thread append %s" % (self._ip(), tid))
-        return self._json(200, {"ok": True, "chars": len(stored), "cut": len(stored) < len(text)})
+        receipt = {"ok": True, "chars": len(stored), "cut": len(excerpt) < len(text)}
+        if names:
+            receipt.update(redacted=True, bytes=len(stored.encode("utf-8")))
+        return self._json(200, receipt)
 
     def api_threads_clear(self):
         """DELETE /api/threads: clear the requester's own regular threads;
@@ -1730,7 +1737,10 @@ class Handler(BaseHTTPRequestHandler):
         if not forge.valid_id(tid):
             self._error(400, "bad", ID_HINT)
             return None, False
-        if not self._ustore().exists(tid):
+        st = self._ustore()
+        if isinstance(st, forge.Store):
+            tid = st.bind(tid)
+        if not st.exists(tid):
             self._error(404, "missing", "no thread %s" % tid)
             return None, False
         return tid, True
@@ -1960,7 +1970,13 @@ class Handler(BaseHTTPRequestHandler):
             if thread is None:
                 thread = forge.new_thread(cfg)
             try:
-                reply, ms, s = do.propose(cfg, thread, text, _shell(), cwd, brain=self.server.upstream.brain)
+                history = do._thread_messages(thread)
+                reply, ms, s = do.propose(cfg, thread, text, _shell(), cwd, history=history,
+                                          brain=self.server.upstream.brain)
+                if reply["kind"] == "done":
+                    status = do.page_status(history)
+                    if status:
+                        reply.update(rc=1, hint="an unresolved step exited %d: %s" % (status, reply["hint"]))
             except wire.BrainError as e:
                 if e.kind == "down":
                     self.server.upstream.resolve(fresh=True)
@@ -2039,7 +2055,6 @@ class Handler(BaseHTTPRequestHandler):
         log("%s run %s" % (self._ip(), verb))
         env = dict(os.environ, TERM="dumb", SPARK_ASCII="1")
         env.pop("TMUX", None)
-        self._sse()
         argv = [sys.executable, os.path.join(REPO, "bin", "spark"), verb] + args
         restarts = RESTARTS.get(verb, lambda a: False)(args)
         if restarts:
@@ -2047,11 +2062,17 @@ class Handler(BaseHTTPRequestHandler):
             # server before a record after it could be written: the record
             # goes first, without an rc (the next start is its outcome)
             self._audit("run", verb=verb)
+        self._sse()
+        if self._audit_failed:
+            self._emit("warning", {"audit": "not-recorded"})
         with self.server.run_lock:
             rc = run_verb(argv, env, lambda s: self._emit("line", {"s": s}))
         if not restarts:
             self._audit("run", verb=verb, rc=rc)
-        return self._emit("done", {"rc": rc})
+        result = {"rc": rc}
+        if self._audit_failed:
+            result["audit"] = "not-recorded"
+        return self._emit("done", result)
 
 
 

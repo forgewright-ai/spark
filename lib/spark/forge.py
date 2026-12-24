@@ -178,7 +178,7 @@ def _authorized(recs, origin):
     return out
 
 
-def _fit(recs, origin=None):
+def _fit(recs, origin=None, grounded=None):
     """Thread records, oldest first, as chat messages within
     HISTORY_MAX_CHARS. A turn that read a file sends the file's text
     after its words, as the turn itself did, so the turn after it
@@ -202,14 +202,20 @@ def _fit(recs, origin=None):
         if first < len(msgs) and msgs[first]["role"] == "assistant":
             total -= len(msgs[first]["content"])
             first += 1
+    if grounded is not None and origin and any(m.get("source_origin") == origin for m in recs[first:]):
+        grounded.add(origin)
     return msgs[first:]
 
 
-def said_history(said, origin=None):
+def said_history(said, origin=None, grounded=None):
     """This chat's own turns (SAID, in memory) as chat messages, capped
     as a thread's are: what a turn goes on with when no thread keeps the
     conversation -- history off, or a client not logged in yet."""
-    return _fit([m for m in said if m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str)], origin)
+    return _fit([m for m in said if m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str)], origin, grounded)
+
+
+class _ThreadId(str):
+    """Carry the regular history generation across a pending request."""
 
 
 class Store:
@@ -222,6 +228,23 @@ class Store:
     def __init__(self, tdir, dk, name=""):
         self.tdir, self.dk, self.name = tdir, dk, name
         self.kdir = os.path.join(os.path.dirname(tdir), "kept")
+
+    def _generation(self):
+        try:
+            with bounded.regular(self.tdir + ".generation", nofollow=True) as f:
+                return f.read(32)
+        except FileNotFoundError:
+            return b""
+
+    def bind(self, tid):
+        if isinstance(tid, _ThreadId) or not tid or self.is_kept(tid):
+            return tid
+        bound = _ThreadId(tid)
+        try:
+            bound.generation = self._generation()
+        except OSError:
+            bound.generation = None
+        return bound
 
     def _dir(self, kept=False):
         if self.name:
@@ -290,7 +313,8 @@ class Store:
         if cfg.history <= 0:
             return None
         try:
-            return self._mint(self._dir(), self.kdir)
+            with _directory_lock(self._dir()):
+                return self.bind(self._mint(self.tdir, self.kdir))
         except OSError:
             log_exc("new thread")
         return None
@@ -319,7 +343,7 @@ class Store:
                     fd = vault.open_private(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
                     with os.fdopen(fd, "w") as f:
                         f.write(vault.header("thread", tid) + "\n")
-            return tid
+                return self.bind(tid)
         except OSError:
             log_exc("open thread")
             return None
@@ -353,7 +377,7 @@ class Store:
         what `??` goes on with."""
         for _, tid, kept in sorted(self._files(kept_only), reverse=True):
             if _written(self._in(self.kdir if kept else self.tdir, tid), tid):
-                return tid
+                return self.bind(tid)
         return None
 
     def load(self, tid):
@@ -388,7 +412,7 @@ class Store:
             skipped_line(self._path(tid), tid, bad)
         return out
 
-    def append(self, cfg, tid, role, text, **fields):
+    def append(self, cfg, tid, role, text, *, _task=False, **fields):
         """One sealed message onto a thread: True when it was stored.
         False when history is off and the thread is not kept, or when the
         store failed (a seal or disk error, logged)."""
@@ -403,12 +427,17 @@ class Store:
             return False
         d = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "role": role, "text": text}
         d.update(fields)
-        if isinstance(text, str) and fields.get("mode") != "do":
+        if isinstance(text, str) and not _task:
             d["text"] = textmod.hold_secrets(text)[0]
         try:
             self._dir(kept)
             with _directory_lock(os.path.dirname(path)):
-                if _current(path, None if kept else cfg.history) is False:
+                current = _current(path, None if kept else cfg.history)
+                if current is False:
+                    return False
+                if isinstance(tid, _ThreadId) and (not current or (not kept and tid.generation != self._generation())):
+                    return False
+                if not current and not kept and self._generation():
                     return False
                 vault.append_sealed(path, self.dk, "thread", tid,
                                     json.dumps(textmod.clean(d), ensure_ascii=False).encode("utf-8"))
@@ -417,7 +446,7 @@ class Store:
             log_exc("append thread")
             return False
 
-    def history(self, tid, origin=None):
+    def history(self, tid, origin=None, grounded=None):
         """The thread as chat messages [{"role","content"}], the oldest
         pairs dropped until at most HISTORY_MAX_CHARS remain."""
         if not tid or not self.exists(tid):
@@ -453,7 +482,7 @@ class Store:
         except OSError:
             return []
         recs.reverse()
-        msgs = _fit(recs, origin)
+        msgs = _fit(recs, origin, grounded)
         if cut:
             while msgs and msgs[0]["role"] == "assistant":
                 msgs.pop(0)
@@ -618,10 +647,12 @@ class Store:
         """Remove every regular thread; how many. A kept thread stays."""
         n = 0
         try:
-            for name in os.listdir(self.tdir):
-                if name.endswith(".sealed"):
-                    os.remove(os.path.join(self.tdir, name))
-                    n += 1
+            with _directory_lock(self.tdir):
+                vault.write_private(self.tdir + ".generation", os.urandom(32))
+                for name in os.listdir(self.tdir):
+                    if name.endswith(".sealed"):
+                        os.remove(os.path.join(self.tdir, name))
+                        n += 1
         except OSError:
             pass
         return n
@@ -685,7 +716,7 @@ class _NullStore:
     def append(self, cfg, tid, role, text, **fields):
         return False
 
-    def history(self, tid, origin=None):
+    def history(self, tid, origin=None, grounded=None):
         return []
 
     def pick(self, cfg, more):
@@ -1296,16 +1327,20 @@ def reply(cfg, thread, text, files=(), cwd="", shell="", mode="chat", on_delta=N
     if line is None:
         line = " ".join(["@" + f for f in files] + ([text] if text else []))
     st = store if store is not None else local_store(provision=cfg.history > 0)
+    if isinstance(st, Store):
+        thread = st.bind(thread)
     if thread is None or not st.exists(thread):
         thread = st.new_thread(cfg)
     # no thread keeps this conversation (history off, a client not logged
     # in): the chat's own turns in memory are what it goes on with
     s = session.Session(cfg, mode, shell, cwd, None, brain, mem=mem)
-    origin = wire.origin_url(s.url) if mode in ("chat", "answer") else ""
-    s.history = st.history(thread, origin) if thread else (said_history(said, origin) if said else [])
+    origin = wire.origin_url(s.url) if files or mode in ("chat", "answer") else ""
+    grounded = set()
+    s.history = st.history(thread, origin, grounded) if thread else said_history(said or [], origin, grounded)
     s.bound_history = bool(s.history or context)
-    source = {"source_origin": origin} if (context and mode == "chat") or any(
-        m["content"].startswith("/read ") for m in s.history) else {}
+    # A later answer can quote anything in the projected history, even
+    # after the original attachment has fallen out of its token budget.
+    source = {"source_origin": origin} if files or (origin and context) or grounded else {}
     tap = on_delta or (lambda d: None)
     collected = []
 
@@ -1899,8 +1934,9 @@ def resolve_thread(tok, threads=None):
         threads = list_threads(5)
     if number(tok):
         n = int(tok)
-        return threads[n - 1]["id"] if 1 <= n <= len(threads) else None
-    return tok if exists(tok) else None
+        tok = threads[n - 1]["id"] if 1 <= n <= len(threads) else None
+    st = local_store()
+    return st.bind(tok) if isinstance(st, Store) and st.exists(tok) else None
 
 
 HELP = ("/new      start a new thread",

@@ -483,6 +483,7 @@ def warm(cfg, url):
             choices = reply.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 continue
+            wire.check_finish(choices[0])
             msg = choices[0].get("message")
             if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
                 continue
@@ -1035,12 +1036,22 @@ def exec_foreground(cfg, host):
     """Become llama-server: the unit's pid is the server's."""
     # The private lock descriptor closes on exec, after the PID is recorded.
     with launch_lock():
-        write_pidfile(os.getpid())
-        argv = render_wrap(server_cmd(cfg, host, launch=True))
-        if argv[0] == "sg":
-            os.execvpe("sg", argv, server_env(cfg))
-        else:
-            os.execve(engine_bin(cfg), argv, server_env(cfg))
+        exec_locked(cfg, host)
+
+
+def exec_locked(cfg, host, url=None, warmer=None):
+    """Publish only after preparing the command, while still owning the lock."""
+    argv = render_wrap(server_cmd(cfg, host, launch=True))
+    env = server_env(cfg)
+    write_pidfile(os.getpid())
+    if url:
+        write_serve_url(url)
+    if warmer:
+        warmer()
+    if argv[0] == "sg":
+        os.execvpe("sg", argv, env)
+    else:
+        os.execve(engine_bin(cfg), argv, env)
 
 
 def log_tail(n=8):

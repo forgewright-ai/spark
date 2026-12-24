@@ -91,6 +91,8 @@ def _warm_when_up(cfg, server):
     t0 = time.monotonic()
     end = time.time() + 180
     while time.time() < end:
+        if engine.pidfile_pid() != server:
+            return 1
         if wire.health(url) == "ok":
             # the unit's load, measured as spark serve's own wait is (a
             # single server answers once its model is in; warm measures
@@ -192,6 +194,18 @@ def _through_unit(cfg, url):
 
 
 def cmd_serve(args, by_hand=False, wait_unit=False, start_disabled=False):
+    if "--foreground" not in args:
+        return _serve(args, by_hand, wait_unit, start_disabled)
+    # A manager can be started under the public switch lock. Take the
+    # independent launch lock before looking for a hand server to replace.
+    try:
+        with engine.launch_lock():
+            return _serve(args, by_hand, wait_unit, start_disabled)
+    except engine.EngineError as e:
+        return _refuse(str(e)) if e.code == 2 else _die(str(e), e.code)
+
+
+def _serve(args, by_hand, wait_unit, start_disabled):
     """The engine's half of `spark serve on`, and the unit's
     `--foreground`. by_hand: a restart of a server spark started by hand
     stays by hand (model, bench) -- it never enables a unit disabled on
@@ -277,9 +291,11 @@ def cmd_serve(args, by_hand=False, wait_unit=False, start_disabled=False):
             return rc
     try:
         if fg:
-            engine.write_serve_url(url)
-            _spawn_warmer()
-            engine.exec_foreground(cfg, host)      # never returns
+            try:
+                engine.exec_locked(cfg, host, url, _spawn_warmer)
+            except (OSError, engine.EngineError) as e:
+                engine.forget()
+                return _die("foreground engine startup failed: %s" % e, getattr(e, "code", 1))
         with engine.launch_lock():
             # The unit handoff above must run outside this lock. Recheck
             # inside it before publishing anything for a manual start.

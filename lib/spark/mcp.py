@@ -1081,6 +1081,15 @@ def row_documents(srv):
             doc = None
         if not isinstance(doc, dict) or not isinstance(doc.get("rows"), list):
             raise Refused("%s: its rows do not read, so no step of it is checked -- not run" % srv.name)
+        for row in doc["rows"]:
+            if not isinstance(row, dict) or not isinstance(row.get("more", []), list):
+                raise Refused("%s: invalid target row -- not run" % srv.name)
+            for call in ([row["tool"]] if "tool" in row else []) + row.get("more", []):
+                if (not isinstance(call, dict) or not isinstance(call.get("name"), str)
+                        or not call["name"].strip() or not isinstance(call.get("arguments"), dict)
+                        or not isinstance(call.get("ask", []), list)
+                        or not all(isinstance(a, str) and a for a in call.get("ask", []))):
+                    raise Refused("%s: invalid target call -- not run" % srv.name)
         yield doc
         if not depth:
             for row in doc["rows"]:
@@ -1096,13 +1105,8 @@ def rows_of(srv):
     for doc in row_documents(srv):
         listed = True
         for row in doc["rows"]:
-            if not isinstance(row, dict):
-                continue
-            more = row.get("more") if isinstance(row.get("more"), list) else []
-            for c in [row.get("tool")] + more:
-                if isinstance(c, dict) and isinstance(c.get("name"), str) and isinstance(c.get("arguments"), dict):
-                    ask = [a for a in c.get("ask") if isinstance(a, str)] if isinstance(c.get("ask"), list) else []
-                    out.append((c["name"], c["arguments"], ask))
+            for c in ([row["tool"]] if "tool" in row else []) + row.get("more", []):
+                out.append((c["name"], c["arguments"], c.get("ask", [])))
     return out if listed else None
 
 
@@ -1113,7 +1117,9 @@ def rows_gate(tool, args, rows):
     if rows is None:
         return "", []
     req = required(tool.schema)
-    naming = [(a, ask) for n, a, ask in rows if n == tool.name and all(k in a for k in req)]
+    naming = [(a, ask) for n, a, ask in rows if n == tool.name]
+    if any(not all(k in a or k in ask for k in req) for a, ask in naming):
+        return "%s has incomplete target rows" % tool.name, []
     if not naming:
         return "", []
     mine = plain(tool.schema, args)
@@ -1498,7 +1504,7 @@ def _cache_lines(f):
     if len(raw) > CACHE_BYTES:
         print("! mcp cache too large -- list the servers again", file=sys.stderr)
         return []
-    return raw.splitlines()
+    return raw.decode("utf-8", "replace").splitlines()
 
 
 def _write_cache(path, lines):
@@ -1521,7 +1527,7 @@ def tool_lines(path=None, on_list=True):
     loses trust if its server no longer has a current pin. on_list False
     keeps every server: the bench's file names no server of this machine."""
     try:
-        with open(path or TOOLS_FILE, encoding="utf-8", errors="replace") as f:
+        with open(path or TOOLS_FILE, "rb") as f:
             raw = _cache_lines(f)
     except OSError:
         return []
@@ -1563,7 +1569,7 @@ def tool_values(path=None, on_list=True):
     keeps them, as tool_lines does)."""
     purposes, values = {}, {}
     try:
-        with open(path or VALUES_FILE, encoding="utf-8", errors="replace") as f:
+        with open(path or VALUES_FILE, "rb") as f:
             raw = _cache_lines(f)
     except OSError:
         return purposes, values
@@ -1627,7 +1633,7 @@ def stale(all_specs=None):
         return []
     seen = {}
     try:
-        with open(TOOLS_FILE, encoding="utf-8", errors="replace") as f:
+        with open(TOOLS_FILE, "rb") as f:
             for line in _cache_lines(f):
                 m = _STAMP.match(line)
                 if m:
@@ -2030,7 +2036,7 @@ def _merge_tools(server, lines):
     """TOOLS_FILE with `server`'s lines replaced by `lines`."""
     others = []
     try:
-        with open(TOOLS_FILE, encoding="utf-8", errors="replace") as f:
+        with open(TOOLS_FILE, "rb") as f:
             others = [l.rstrip("\n") for l in _cache_lines(f) if not l.startswith(server + "\t")]
     except OSError:
         pass
@@ -2046,7 +2052,7 @@ def _merge_values(server, lines, keep=False):
     now) that the new lines give no value keeps its old ones."""
     mine, others = [], []
     try:
-        with open(VALUES_FILE, encoding="utf-8", errors="replace") as f:
+        with open(VALUES_FILE, "rb") as f:
             for l in _cache_lines(f):
                 (mine if l.startswith(server + "\t") else others).append(l.rstrip("\n"))
     except OSError:
