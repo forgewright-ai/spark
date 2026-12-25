@@ -400,6 +400,63 @@ def test_apply_stage_failure():
                   n == 3 and not problems and sorted(os.listdir(root)) == ["a", "b"] and gone(run))
 
 
+def test_selective_review():
+    from spark import do
+    root, run, src = linux_run({"a": "old", "b": "old"}, {"a": "first", "b": "blocked", "c": "last"})
+    place = sandbox._place
+
+    def deny(fd, tmp, path):
+        if path == "b":
+            raise OSError(errno.EACCES, "permission denied")
+        return place(fd, tmp, path)
+
+    with patch.object(sandbox, "_place", side_effect=deny):
+        err = refused("recovery: stop by default", lambda: sandbox.apply(run), "place")
+        check("recovery: names blocked path and counts incomplete work",
+              err.applied == 1 and err.paths == ["b"] and "2 remaining" in str(err), err)
+    sandbox.release(run)
+
+    def review(path, answer):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out), patch("builtins.input", return_value=answer), \
+                patch.dict(os.environ, {do.STDIN_HOOK: "1", "PAGER": "cat"}):
+            rc = do.cmd_do(["--review", run["id"], path])
+        return rc, out.getvalue()
+
+    rc, out = review("c", "no")
+    check("recovery: no means wait", rc == 0 and not os.path.exists(os.path.join(root, "c")), out)
+    rc, out = review("c", "yes")
+    check("recovery: only the reviewed bytes land, the blocked entry waits",
+          rc == 0 and "+last" in out and "+blocked" not in out and "1 change" in out and "waits" in out
+          and read(os.path.join(root, "c")) == "last" and read(os.path.join(root, "b")) == "old", out)
+    box = sandbox.claim(run["id"])
+    pending = sandbox.changes(box)
+    check("recovery: one pending path", [e["path"] for e in pending] == ["b"])
+    sandbox.apply(box, pending)
+    check("recovery: repaired and closed", read(os.path.join(root, "b")) == "blocked" and gone(box))
+
+
+def test_review_group():
+    root, run, src = linux_run({}, {"new/a": "a", "new/b": "b", "other": "c", ".git/config": "held"})
+    entries = sandbox.changes(run)
+    group = sandbox.group(run, entries, "new/a")
+    check("review group: a new parent goes with its children", [e["path"] for e in group] == ["new", "new/a", "new/b"])
+    for bad in ("", "../new", "missing", ".git/config"):
+        refused("review group: an invalid selection cannot apply everything", lambda: sandbox.group(run, entries, bad))
+    refused("review group: no unattended selection", lambda: sandbox.apply(run, only="other"))
+    put(src, "new/b", "changed")
+    refused("review group: a stale review cannot apply a sibling",
+            lambda: sandbox.apply(run, entries, only="new/a"), sandbox.CHANGED)
+    n, _ = sandbox.apply(run, sandbox.changes(run), only="new/a")
+    check("review group: no unreviewed sibling outside the group", n == 3 and not os.path.exists(os.path.join(root, "other"))
+          and read(os.path.join(root, "new/b")) == "changed" and run["state"] == "waiting")
+    sandbox.discard(run)
+    root, run, src = linux_run({"file": "old"}, {"file/new": "replacement", "other": "c"})
+    refused("review group: a type change cannot be split",
+            lambda: sandbox.group(run, sandbox.changes(run), "file/new"))
+    sandbox.discard(run)
+
+
 def test_apply_place_retry():
     for make in (linux_run, manifest_run):
         root, run, src = make({"a": "old a\n", "b": "old b\n"},
@@ -1783,7 +1840,7 @@ def main():
     parser.add_argument("--require-real", action="store_true")
     args = parser.parse_args()
     tests = (test_required_capability, test_upper_walk, test_visible, test_whiteout_and_opaque, test_overlay_marks, test_review_max,
-              test_apply, test_apply_stage_failure, test_apply_place_retry, test_apply_delete_retry,
+              test_apply, test_selective_review, test_review_group, test_apply_stage_failure, test_apply_place_retry, test_apply_delete_retry,
               test_apply_copy_missing, test_apply_delete_retry_linux, test_apply_partial_delete_conflict, test_apply_retry_conflict, test_apply_exclusions_and_output, test_unapplied_visible,
               test_apply_create_and_mode_retry, test_apply_failure_record, test_apply_hash_failure,
               test_reviewed, test_lock_refused, test_conflict_refused, test_git, test_gitfile_bypass,

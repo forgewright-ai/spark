@@ -437,10 +437,14 @@ class ApplyError(SandboxError):
     The failing operation may itself be partial (a directory deletion).
     `problems` are intentional exclusions, never the operational error."""
 
-    def __init__(self, action, path, err, applied, problems):
-        super().__init__("could not %s %s (%s) -- %d change%s completed; the copy is kept"
-                         % (action, visible(path), err.strerror or err, applied,
-                            "" if applied == 1 else "s"), [path])
+    def __init__(self, action, path, err, applied, problems, remaining=None):
+        count = "%d change%s completed" % (applied, "" if applied == 1 else "s")
+        if remaining is not None:
+            count += ", %d remaining" % remaining
+        if action == "delete":
+            count += " (deletion may be partial)"
+        super().__init__("could not %s %s (%s) -- %s" % (action, visible(path), err.strerror or err, count), [path])
+        self.remaining = remaining
         self.applied = applied
         self.problems = list(problems)
 
@@ -1857,6 +1861,26 @@ def count(entries):
     return len(_flatten(entries))
 
 
+def group(run, entries, path):
+    """One reviewed write and its structural dependencies. An added
+    parent, or one whose mode changes, needs all its children. Deletions
+    can be part of moves, and links and Git metadata can refer across
+    subtrees. Leave those for a whole review."""
+    paths = {e["path"] for e in entries}
+    if path not in paths:
+        raise SandboxError("no pending change at that path")
+    root = path
+    while "/" in path:
+        path = os.path.dirname(path)
+        if path in paths:
+            root = path
+    selected = [e for e in entries if e["path"] == root or e["path"].startswith(root + "/")]
+    if (any(e["git"] or e["kind"] == "link" or e["status"] in ("deleted", "held", "refused") for e in selected)
+            or (run.get("keep") and any(e["status"] == "deleted" for e in entries))):
+        raise SandboxError("review these changes together")
+    return selected
+
+
 def fingerprint(entries):
     """What a review showed, as one sha256 hex: every entry's path, status,
     kind, modes and sha -- apply(run, reviewed) applies only a copy that
@@ -2116,7 +2140,7 @@ def _conflicts(run, flat):
     return out
 
 
-def apply(run, reviewed=None):
+def apply(run, reviewed=None, *, only=None):
     """Apply the run's changes to its project: (applied, problems); the
     run's dir goes only on success. An I/O error raises ApplyError with
     the completed count, stops further operations and keeps the run.
@@ -2134,7 +2158,12 @@ def apply(run, reviewed=None):
     skipped and reported."""
     acquired = _take(run)
     try:
-        applied, problems = _apply(run, reviewed)
+        applied, problems, left = _apply(run, reviewed, only)
+        if left:
+            mark(run, "waiting")
+            if acquired:
+                release(run)
+            return applied, problems
     except BaseException:
         try:
             mark(run, "waiting")
@@ -2149,7 +2178,7 @@ def apply(run, reviewed=None):
     return applied, problems
 
 
-def _apply(run, reviewed):
+def _apply(run, reviewed, only):
     if run["state"] not in ("running", "waiting"):
         raise SandboxError("run %s is %s already" % (run["id"], run["state"]))
     entries = changes(run)
@@ -2166,6 +2195,14 @@ def _apply(run, reviewed):
         named = ", ".join(visible(c) for c in conflicts[:3]) + (", ..." if n > 3 else "")
         raise SandboxError("%d file%s changed here since the run began (%s) -- nothing applied; spark do "
                            "--discard %s" % (n, "" if n == 1 else "s", named, run["id"]), conflicts)
+    total = sum(e["status"] not in ("held", "refused") for e in flat)
+    left = 0
+    if only is not None:
+        if reviewed is None:
+            raise SandboxError("review a selection before applying it")
+        selected = group(run, flat, only)
+        left = len(flat) - len(selected)
+        flat = selected
     problems = ["%s %s -- %s" % ("held back" if e["status"] == "held" else "refused", visible(e["path"]),
                                  e["reason"]) for e in flat if e["status"] in ("held", "refused")]
     todo = [e for e in flat if e["status"] not in ("held", "refused")]
@@ -2182,7 +2219,7 @@ def _apply(run, reviewed):
         try:
             fn(*args)
         except OSError as err:
-            raise ApplyError(action, e["path"], err, applied, problems) from err
+            raise ApplyError(action, e["path"], err, applied, problems, total - applied) from err
         return 1
 
     try:
@@ -2200,7 +2237,7 @@ def _apply(run, reviewed):
             try:
                 staged[e["path"]] = _stage(root_fd, src_fd, e["path"], e["mode_new"], e["sha"])
             except OSError as err:
-                raise ApplyError("stage", e["path"], err, applied, problems) from err
+                raise ApplyError("stage", e["path"], err, applied, problems, total - applied) from err
         # deletes, deepest first
         for e in sorted((e for e in todo if e["status"] == "deleted"), key=depth, reverse=True):
             applied += attempt("delete", _delete, e, root_fd, e["path"])
@@ -2226,7 +2263,7 @@ def _apply(run, reviewed):
         os.close(root_fd)
         if src_fd is not None:
             os.close(src_fd)
-    return applied, problems
+    return applied, problems, left
 
 
 def discard(run):

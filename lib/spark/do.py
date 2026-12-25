@@ -272,6 +272,7 @@ DO_USAGE = """%s do -- a task, step by step
                                the same with nobody there: the changes
                                wait for spark do --review
   spark do --review [ID]       list the waiting runs, or review one
+  spark do --review ID PATH    review a path with its dependent changes
   spark do --accept ID         apply a waiting run without asking
   spark do --discard ID        drop a waiting run
   spark do --porcelain [--sandbox] <words>
@@ -1793,7 +1794,7 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
     return 0, "quit", "stopped after %s" % _plural(steps, "step")
 
 
-def _settle(face, box):
+def _settle(face, box, only=None):
     """The review of a sandboxed run: (rc, reason, hint). Nothing changed:
     said, and the run goes. Else the face shows the changes and asks;
     yes applies what it showed (sandbox.apply's `reviewed`), discard
@@ -1801,24 +1802,25 @@ def _settle(face, box):
     --review."""
     try:
         entries = sandbox.changes(box)
+        shown = sandbox.group(box, entries, only) if only is not None else entries
     except sandbox.SandboxError as e:
         _wait(box)
         face.unapplied(box, str(e), e.paths)
         return 1, "error", str(e)
-    n = sandbox.count(entries)
+    n = sandbox.count(shown)
     if not n:
         sandbox.discard(box)
         face.nothing(box)
         return 0, "done", "nothing changed"
-    answer = face.review(box, entries, n)
+    answer = face.review(box, shown, n)
     if answer == "yes":
-        return _apply(face, box, entries)
+        return _apply(face, box, entries, only)
     if answer == "discard":
         sandbox.discard(box)
         face.discarded(box)
         return 0, "done", "discarded run %s" % box["id"]
     _wait(box)
-    face.waits(box, n)
+    face.waits(box, sandbox.count(entries))
     return 0, "quit", "the run waits: spark do --review %s" % box["id"]
 
 
@@ -1846,7 +1848,7 @@ def _leave(face, box):
     return True
 
 
-def _apply(face, box, reviewed=None):
+def _apply(face, box, reviewed=None, only=None):
     """sandbox.apply, told: (rc, reason, hint). `reviewed` is what the
     face showed (None: --accept, nothing shown). A refusal -- the copy
     changed after the review, a git lock, a conflict, a project that does
@@ -1854,13 +1856,20 @@ def _apply(face, box, reviewed=None):
     marks it so itself, once). An I/O error may leave a partial apply; its
     completed count is said, its copy kept."""
     try:
-        n, problems = sandbox.apply(box, reviewed=reviewed)
+        n, problems = sandbox.apply(box, reviewed=reviewed, only=only)
     except (sandbox.SandboxError, OSError) as e:
         for problem in getattr(e, "problems", ()):
             face.note(problem)
-        face.unapplied(box, str(e), getattr(e, "paths", []))
+        paths = getattr(e, "paths", [])
+        if isinstance(e, sandbox.ApplyError):
+            paths = []      # the error already names the blocked path
+            if (e.remaining or 0) > 1:
+                face.note("add a path after the run id to review it separately")
+        face.unapplied(box, str(e), paths)
         return 1, "error", "%s -- the run waits: spark do --review %s" % (e, box["id"])
     face.applied(box, n, problems)
+    if only is not None and box["state"] == "waiting":
+        face.waits(box, sandbox.count(reviewed) - n)
     return 0, "done", "applied %s" % _plural(n, "change")
 
 
@@ -2055,7 +2064,7 @@ def _runs_verb(flags, verbs, words):
     run is claimed (sandbox.claim: its lock held here; a run still
     running is refused) and let go at the end."""
     verb = verbs[0]
-    if len(verbs) > 1 or len(flags) > 1 or len(words) > 1 or (verb != "--review" and len(words) != 1):
+    if len(verbs) > 1 or len(flags) > 1 or len(words) > 2 or (verb != "--review" and len(words) != 1):
         say("%s do -- %s takes one run's id: spark do --review lists them" % (MARK, verb))
         return 2
     if verb == "--review" and not words:
@@ -2074,10 +2083,13 @@ def _runs_verb(flags, verbs, words):
         if verb == "--accept":
             return _apply(face, box)[0]
         if not sys.stdin.isatty() and os.environ.get(STDIN_HOOK) != "1":
+            if len(words) == 2:
+                say("%s do -- review a path at a terminal" % MARK)
+                return 2
             say("%s do -- --review asks at a terminal; spark do --accept %s applies without asking"
                 % (MARK, box["id"]))
             return 2
-        return _settle(face, box)[0]
+        return _settle(face, box, words[1] if len(words) == 2 else None)[0]
     finally:
         sandbox.release(box)
 
