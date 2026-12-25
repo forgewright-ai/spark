@@ -407,6 +407,21 @@ esac
                                       "--keep-packages").returncode, 0)
         self.assertTrue(run.read_text().endswith("# local\n"))
 
+    def test_manager_terminal_state_after_timer_unlink(self):
+        from spark import lifecycle, engine
+        name = "spark-check.timer"
+        with patch.object(lifecycle, "USER", self.units), patch.object(engine, "sysctl") as ctl:
+            # Debian 13 reports failed/4 while the stopped timer fragment
+            # is absent. A bus error or an active unit is never equivalent.
+            for rc, word in ((4, "inactive"), (4, "failed"), (1, ""), (1, "failed"), (0, "active")):
+                with self.subTest(rc=rc, word=word):
+                    ctl.side_effect = [(4, "not-found", ""), (rc, word, "")]
+                    if rc == 4:
+                        lifecycle.verify_stopped(name)
+                    else:
+                        with self.assertRaises(ValueError):
+                            lifecycle.verify_stopped(name)
+
     def test_client_interruption_keeps_tool_until_timer_removed(self):
         from spark import lifecycle
         h = self.home

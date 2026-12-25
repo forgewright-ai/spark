@@ -188,7 +188,9 @@ def unit_state(name):
         return enabled, active
     if active in ("inactive", "failed", "activating", "deactivating") and rc == 3:
         return enabled, active
-    if active == "inactive" and rc == 4 and enabled == "not-found":
+    # After disable --now removes the linked fragment, systemd can
+    # report failed/4 for the stopped timer, inactive/4 for a service.
+    if active in ("inactive", "failed") and rc == 4 and enabled == "not-found":
         return enabled, active
     raise ValueError("cannot confirm activity of " + name)
 
