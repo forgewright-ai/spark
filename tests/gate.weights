@@ -13,6 +13,8 @@ forge_smoke.py	57.3
 voice_test.py	56.3
 smoke tree	44.2
 install_test.sh	38.2
+# Installed service suite measured on Linux.
+service_test.py	20.1
 chaos	15.0
 get_test.sh	13.5
 use_cases.py	12.9

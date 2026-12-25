@@ -285,6 +285,7 @@ group_rest() {
     run selftest "$PY" bin/spark check --selftest
     run chaos "$PY" bin/spark check --chaos
     run install_test.sh sh tests/install_test.sh
+    run service_test.py "$PY" tests/service_test.py
     run get_test.sh sh tests/get_test.sh
     run update_test.sh sh tests/update_test.sh
     run uninstall_test.sh sh tests/uninstall_test.sh

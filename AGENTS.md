@@ -74,6 +74,7 @@ sh tests/gate.sh full rest
 python3 bin/spark check --selftest
 python3 bin/spark check --chaos
 sh tests/install_test.sh
+python3 tests/service_test.py
 sh tests/get_test.sh
 sh tests/update_test.sh
 sh tests/uninstall_test.sh
