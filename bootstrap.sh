@@ -715,6 +715,10 @@ elif [ "$OS" = Darwin ]; then
         fi
     }
     unit() {   # unit LABEL WANTED [WHY] -- a daemon when headless, else a login agent; never both
+        if [ "${SPARK_UPDATING:-}" = 1 ] && [ "$1" != spark.check ] && [ "$2" = 1 ]; then
+            ok "$1" "startup unchanged"
+            return 0
+        fi
         if [ "$headless" = 1 ]; then daemon "$@"; return 0; fi
         remove_daemon "$1"
         agent "$@"
@@ -862,6 +866,10 @@ else
             sv_row() {
                 d="$svdir/$1"
                 if [ "$2" = 1 ]; then
+                    if [ "${SPARK_UPDATING:-}" = 1 ] && [ "$1" != spark-check ]; then
+                        ok "$1" "startup unchanged"
+                        return 0
+                    fi
                     first=$(sv_first "$d")
                     if [ ! -f "$d/down" ] && [ "$first" = run: ]; then ok "$1" "supervised (run)"
                     elif [ ! -f "$d/down" ] && [ "$first" = finish: ]; then
@@ -914,16 +922,15 @@ else
                 state=$(lifecycle state "$unit")
                 en=${state% *}; active=${state#* }
                 if [ "$wanted" = 1 ]; then
-                    # A manually started linked unit has no permission
-                    # to start at login. Keep its existing activation.
+                    # Updating software grants no startup permission, even
+                    # for an enabled unit that has stopped or failed.
                     if [ "${SPARK_UPDATING:-}" = 1 ] && [ "$unit" != spark-check.timer ]; then
-                        case "$en:$active" in
-                            *:active) ok "$label" "$en, active"; return 0 ;;
-                            linked:inactive|linked-runtime:inactive|disabled:inactive)
-                                skip "$label" "off -- spark serve on to start"
-                                return 0 ;;
-                            *:deactivating) echo "! $label is stopping -- retry spark update" >&2; exit 1 ;;
+                        case "$active" in
+                            active) ok "$label" "$en, active" ;;
+                            inactive) skip "$label" "$en, stopped" ;;
+                            *) echo "! $label is $active -- run spark check services" >&2; exit 1 ;;
                         esac
+                        return 0
                     fi
                     if [ "$en" != enabled ]; then
                         need "$label" "systemctl --user enable --now $unit" || return 0

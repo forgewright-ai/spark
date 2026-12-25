@@ -1010,6 +1010,11 @@ an upgrade from an implicit network address stops before setup.
 An older updater may already have installed the new release. Existing
 services may still run at the old address. Run `spark update` again
 to finish setup. Check `spark serve` and test the intended clients.
+
+An update restarts running servers without enabling them at login.
+Stopped servers stay stopped. If a scheduled server is inactive
+during the first migration, start or disable it before retrying.
+Use `spark check services` to inspect its state.
 Raw HTTP carries keys in plaintext. Prefer the authenticated HTTPS
 page for other machines. Group sharing and starting at boot grant
 no network access by themselves.

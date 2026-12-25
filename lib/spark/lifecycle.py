@@ -110,6 +110,7 @@ def offline(witness=None):
 
 
 def check_units(witness=None, *, applying=False):
+    states = {}
     shape = init_shape()
     if shape == "systemd":
         from .engine import sysctl
@@ -119,7 +120,7 @@ def check_units(witness=None, *, applying=False):
                 raise ValueError("unrecognized user unit %s -- inspect it before continuing" % name)
             if owned(name) or scheduled(name):
                 if sysctl(["show-environment"], timeout=5)[0] == 0:
-                    unit_state(name)
+                    states[name] = unit_state(name)
                     managed = True
                 else:
                     # systemctl start works on a linked unit without
@@ -146,6 +147,7 @@ def check_units(witness=None, *, applying=False):
         check_supervisor(Path(os.environ.get("SPARK_ETC_SV") or "/etc/sv", "runsvdir-" + user))
         for base in {Path(CONFIG_DIR), Path(HOME, ".config/spark")}:
             check_runit(base / "sv")
+    return states
 
 
 DAEMONS = Path("/Library/LaunchDaemons")
@@ -484,13 +486,13 @@ class AddressChoice(ValueError):
                          "or set SPARK_SERVE_HOST in spark.env")
 
 
-def activation(apply, witness=None):
+def activation(apply, witness=None, *, updating=False):
     """Never turn the old auto default into new permission to start."""
     from . import config, engine, site, SPARK_ENV, TOKEN_FILE
     cfg = config.load()
     if cfg.client or cfg.base_url:
         return "client"
-    check_units(witness, applying=apply)
+    states = check_units(witness, applying=apply)
     policy = Path(STATE_DIR, "service-policy")
     if not policy.is_symlink() and policy.is_file() and policy.stat().st_size == len(POLICY) and policy.read_bytes() == POLICY:
         return "configured"
@@ -516,6 +518,14 @@ def activation(apply, witness=None):
             changes["SPARK_SERVICE"] = "none"
     if cfg.own("SPARK_FORGE", "auto") != "off" and engine.unit_state(cfg, "forge")[0] != "run":
         changes["SPARK_FORGE"] = "off"
+    if updating or os.environ.get("SPARK_UPDATING") == "1":
+        # A stopped, scheduled legacy service is ambiguous. Do not turn
+        # an observation into a permanent opt-out or an implicit start.
+        for key, name in (("SPARK_SERVICE", UNITS[0]), ("SPARK_FORGE", UNITS[1])):
+            if key in changes and name in states:
+                enabled, active = states[name]
+                if active != "inactive" or enabled in ("enabled", "enabled-runtime"):
+                    raise ValueError("%s is %s -- start or disable it before updating" % (name, active))
     if apply:
         if changes:
             site.set_keys(_file=SPARK_ENV, _quiet=True, **changes)

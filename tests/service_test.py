@@ -173,7 +173,7 @@ lifecycle.main(["activation", "apply"])
                     patch.object(update, "_ready", return_value=True), \
                     patch.dict(os.environ, {"SPARK_NO_APPLY": ""}):
                 self.assertEqual(update._restart_units(cfg, restart=False), 1)
-                start.assert_called_once_with(cfg, "serve", restart=True)
+                start.assert_called_once_with(cfg, "serve", restart=True, only_running=True)
 
     def test_preview_address_and_defer(self):
         (self.home / ".local/bin/spark").symlink_to(REPO + "/bin/spark")
@@ -189,6 +189,29 @@ sys.exit(update.cmd_update(["--converge"]))
         self.assertIn("setup pending", p.stdout)
         self.assertIn("SPARK_SERVE_HOST", p.stdout)
         self.assertFalse((self.home / ".config/spark/spark.env").exists())
+
+    def test_choice_does_not_replace_concurrent_edit(self):
+        path = self.home / ".config/spark/spark.env"
+        path.write_text("SPARK_SERVE_HOST=\n")
+        p = self.call(sys.executable, "-c", """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, "lib")
+from spark import engine, update, SPARK_ENV
+engine.unit_state = lambda *_: ("run", 22)
+engine.live_args = lambda *_: ["engine", "--host", "192.0.2.7"]
+def answer(prompt):
+    with open(SPARK_ENV, "w") as f:
+        f.write("# changed")
+    return "local"
+with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
+    with patch("builtins.input", side_effect=answer):
+        sys.exit(update.cmd_update(["--converge"]))
+""", SPARK_NO_APPLY="")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(path.read_text(), "# changed")
+        self.assertIn("settings changed", p.stdout + p.stderr)
+        self.assertIn("setup pending", p.stdout)
 
     def test_guided_choice(self):
         for answer, live, saved in (("local", True, "127.0.0.1"), ("keep", True, "192.0.2.7"),
@@ -255,6 +278,8 @@ with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdo
                 patch.object(site, "_key_status", return_value=401) as status:
             self.assertFalse(update._ready(cfg, "serve"))
             status.return_value = 200
+            self.assertFalse(update._ready(cfg, "serve"))
+            status.side_effect = lambda host, port, key: 401 if key is None else 200
             self.assertTrue(update._ready(cfg, "serve"))
             status.reset_mock()
             for url, host in ((cfg.loopback_url(), "192.0.2.7"), ("http://192.0.2.7:8080", "127.0.0.1")):
@@ -262,6 +287,43 @@ with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdo
                 with patch("time.monotonic", side_effect=[0, 1, 181]), patch("time.sleep"):
                     self.assertFalse(update._ready(cfg, "serve"))
             status.assert_not_called()
+
+    def test_readiness_rejects_anonymous_models(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from spark import config, engine, update, wire
+        requests = []
+
+        class Listener(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                key = self.headers.get("Authorization")
+                requests.append((self.path, key))
+                self.send_response(401 if self.path == "/v1/models" and not key and self.server.secure else 200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+        with HTTPServer(("127.0.0.1", 0), Listener) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+            thread.start()
+            try:
+                cfg = config.load()
+                with patch.dict(os.environ, {"SPARK_PORT": str(server.server_port), "no_proxy": "127.0.0.1"}), \
+                        patch.object(engine, "unit_state", return_value=("run", 123)), \
+                        patch.object(engine, "bound_host", return_value="127.0.0.1"), \
+                        patch.object(wire, "serve_url", return_value=cfg.loopback_url()), \
+                        patch.object(wire, "_read_file", return_value="fixture"):
+                    for secure in (False, True):
+                        requests.clear()
+                        server.secure = secure
+                        self.assertEqual(update._ready(cfg, "serve"), secure)
+                        self.assertEqual([k for path, k in requests if path == "/v1/models"],
+                                         [None, "Bearer fixture"] if secure else [None])
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_restart_lost_manager_and_recovery(self):
         from spark import config, engine, lifecycle, update, wire
@@ -307,12 +369,71 @@ with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdo
 
 
     @unittest.skipIf(sys.platform == "darwin", "systemd apply on Linux")
-    def test_installed_no_serve_and_timer_recovery(self):
+    def installed_model(self):
         import hashlib
         h = self.home
         (h / "os").write_text("ID=debian\n")
         self.stub("dpkg-query", 'echo "install ok installed"')
         self.stub("llama-server", "exit 77")
+        self.env.update(SPARK_NO_APPLY="", SPARK_OS_RELEASE=str(h / "os"), SPARK_ENGINE_DIR=str(h / "bin"),
+                        SPARK_MODELS_DIR=str(h / "models"), SITE_EMBER_MODEL="none", SHELL="/bin/bash",
+                        SPARK_MEM_TOTAL_GB="2", SPARK_SYSFS_DRM=str(h / "none"))
+        (h / "models").mkdir()
+        (h / "models/fixture.gguf").write_bytes(b"model")
+        (h / ".config/spark/models.env").write_text(
+            'MODEL_FIXTURE="fixture.gguf https://example.invalid/m 5 %s 1"\nMODEL_FIXTURE_LICENSE="MIT"\n'
+            % hashlib.sha256(b"model").hexdigest())
+
+    def test_update_preserves_startup(self):
+        from spark.lifecycle import POLICY
+        self.installed_model()
+        h = self.home
+        self.stub("uname", 'echo Linux')
+        (h / ".config/spark/site.env").write_text("SITE_AI_MODEL=fixture\n")
+        (h / ".config/spark/spark.env").write_text("SPARK_SERVICE=auto\nSPARK_FORGE=on\n")
+        state = h / ".local/state/spark"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "service-policy").write_bytes(POLICY)
+        self.stub("systemctl", """
+echo "$*" >> "$HOME/log"
+case "$3" in
+    spark-serve.service) en=$SERVER; ac=$SSTATE ;;
+    spark-forge.service) en=$PAGE; ac=$PSTATE ;;
+    *) en=enabled; ac=active ;;
+esac
+case "$2" in
+    is-enabled) echo "$en"; case "$en" in enabled*) exit 0;; *) exit 1;; esac ;;
+    is-active) echo "$ac"; [ "$ac" = active ] || exit 3 ;;
+    show) echo ActiveState=inactive ;;
+    enable|start|restart|try-restart|disable) exit 1 ;;
+esac
+""")
+        for server, sa, page, pa, code in (
+                ("linked", "failed", "disabled", "inactive", 1),
+                ("linked-runtime", "inactive", "disabled", "activating", 1),
+                ("enabled-runtime", "inactive", "enabled", "inactive", 0),
+                ("disabled", "inactive", "enabled-runtime", "inactive", 0)):
+            with self.subTest(server=server, page=page):
+                (h / "log").write_text("")
+                p = self.call(sys.executable, "bin/spark", "update", "--converge",
+                              SERVER=server, PAGE=page, SSTATE=sa, PSTATE=pa)
+                self.assertNotRegex((h / "log").read_text(), r" (enable|start|restart|try-restart|disable) ")
+                self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                if code:
+                    self.assertIn("setup pending", p.stdout)
+
+        # Even without a migration receipt, an existing boot schedule
+        # must not be silently removed or converted to permanent startup.
+        (state / "service-policy").unlink()
+        p = self.call(sys.executable, "bin/spark", "update", "--converge",
+                      SERVER="enabled-runtime", PAGE="linked", SSTATE="inactive", PSTATE="inactive")
+        self.assertEqual(p.returncode, 1)
+        self.assertFalse((state / "service-policy").exists())
+        self.assertIn("SPARK_SERVICE=auto", (h / ".config/spark/spark.env").read_text())
+
+    def test_installed_no_serve_and_timer_recovery(self):
+        h = self.home
+        self.installed_model()
         self.stub("systemctl", """
 echo "$*" >> "$HOME/log"
 case "$2" in
@@ -329,14 +450,6 @@ case "$2" in
     start) test "$3" = spark-check.timer && touch "$HOME/running" ;;
 esac
 """)
-        self.env.update(SPARK_NO_APPLY="", SPARK_OS_RELEASE=str(h / "os"), SPARK_ENGINE_DIR=str(h / "bin"),
-                        SPARK_MODELS_DIR=str(h / "models"), SITE_EMBER_MODEL="none", SHELL="/bin/bash",
-                        SPARK_MEM_TOTAL_GB="2", SPARK_SYSFS_DRM=str(h / "none"))
-        (h / "models").mkdir()
-        (h / "models/fixture.gguf").write_bytes(b"model")
-        (h / ".config/spark/models.env").write_text(
-            'MODEL_FIXTURE="fixture.gguf https://example.invalid/m 5 %s 1"\nMODEL_FIXTURE_LICENSE="MIT"\n'
-            % hashlib.sha256(b"model").hexdigest())
         p = self.call(sys.executable, "bin/spark", "setup", "--yes", "--no-demo", "--no-serve", "--model", "fixture")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue((h / "running").exists())

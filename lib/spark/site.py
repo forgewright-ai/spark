@@ -137,7 +137,7 @@ def set_keys(_file=None, _quiet=False, _seed=None, _expected=None, **kv):
             except UnicodeError:
                 die("%s: existing settings are not UTF-8 -- not saved" % label, 2)
             if _expected is not None and (snapshot[0] if snapshot else "") != _expected:
-                die("settings changed -- retry spark update")
+                raise ValueError("settings changed -- retry spark update")
             if not changes and snapshot is not None:
                 return False             # only seed; preserve existing user choices
             if snapshot is None and _seed is not None:
@@ -480,7 +480,8 @@ def _key_status(host, port, token):
     import http.client
     conn = http.client.HTTPConnection(host, port, timeout=5)
     try:
-        conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + token})
+        headers = {} if token is None else {"Authorization": "Bearer " + token}
+        conn.request("GET", "/v1/models", headers=headers)
         with conn.getresponse() as response:
             return response.status
     except (OSError, ValueError, http.client.HTTPException):

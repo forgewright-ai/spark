@@ -203,7 +203,7 @@ def _preflight(dry):
     if os.environ.get("SPARK_NO_APPLY"):
         return
     try:
-        lifecycle.activation(False)
+        lifecycle.activation(False, updating=True)
         if dry:
             cfg = config.load()
             if not (cfg.client or cfg.base_url) and engine.own_pids(cfg):
@@ -271,7 +271,8 @@ def _ready(cfg, unit):
                 if wire.serve_url() == url and engine.bound_host(cfg) == host and wire.health(url) == "ok":
                     from . import site
                     key = wire._read_file(cfg.local_token_file)
-                    if key and site._key_status(host, cfg.port, key) == 200:
+                    if (key and site._key_status(host, cfg.port, None) in (401, 403)
+                            and engine.bound_host(cfg) == host and site._key_status(host, cfg.port, key) == 200):
                         return True
                     break
             else:
@@ -284,7 +285,7 @@ def _ready(cfg, unit):
     return False
 
 
-def _restart_units(cfg, *, restart=True, expected=()):
+def _restart_units(cfg, *, restart=True, expected=(), states=None):
     """Check or restart each loaded unit on this tree: the engine, the page,
     and on runit spark-check too (runit has no timer: that loop holds the
     old tree and its environment until runsv restarts it)."""
@@ -302,12 +303,13 @@ def _restart_units(cfg, *, restart=True, expected=()):
                 return 1
             continue
         loaded = engine.service_state(cfg, unit) == "loaded"
-        if not loaded and engine.init_shape() == "systemd":
-            from . import lifecycle
-            name = engine.unit_name(unit)
-            # Linked, running on demand: restart without enabling at login.
-            loaded = (lifecycle.owned(name) and not lifecycle.conflict(name)
-                      and engine.unit_state(cfg, unit)[0] == "run")
+        name = engine.unit_name(unit)
+        if states and name in states:
+            # A boot schedule does not authorize starting a stopped unit.
+            _, state = states[name]
+            if state not in ("active", "inactive"):
+                raise ValueError("%s is %s -- run spark check services" % (name, state))
+            loaded = state == "active"
         bounce = restart
         if unit == "serve" and verify and (engine.unit_state(cfg, unit)[0] == "run" or engine.own_pids(cfg)):
             host = cfg.own("SPARK_SERVE_HOST", "127.0.0.1")
@@ -322,7 +324,7 @@ def _restart_units(cfg, *, restart=True, expected=()):
                 say("! cannot confirm %s service -- spark check services" % unit)
                 return 1
             continue
-        if bounce and not engine.kickstart(cfg, unit, restart=True):
+        if bounce and not engine.kickstart(cfg, unit, restart=True, only_running=True):
             failed = True
             continue
         if verify:
@@ -384,14 +386,15 @@ def _finish(moved):
                 pass
         _notice()
         _door()
+        states = None
         if not (cfg.client or cfg.base_url or os.environ.get("SPARK_NO_APPLY")):
-            lifecycle.check_units(applying=True)
+            states = lifecycle.check_units(applying=True)
         stale = not moved and not (cfg.client or cfg.base_url) and _page_is_stale()
         if stale and engine.service_state(cfg, "forge") != "loaded":
             say("%s update -- the page runs an older spark, started by hand: "
                 "spark serve off; spark serve on" % MARK)
         # The page can be this process's parent, so restart it last.
-        if _restart_units(cfg, restart=moved or stale, expected=expected):
+        if _restart_units(cfg, restart=moved or stale, expected=expected, states=states):
             return _pending()
     except (ValueError, OSError) as exc:
         say("! %s" % (exc if isinstance(exc, ValueError) else "cannot read service settings"))

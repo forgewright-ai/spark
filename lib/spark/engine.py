@@ -1441,7 +1441,7 @@ def service_start(cfg, unit="serve"):
     return False
 
 
-def kickstart(cfg, unit="serve", restart=False):
+def kickstart(cfg, unit="serve", restart=False, *, only_running=False):
     """(Re)start a loaded unit the way its manager does. A LaunchDaemon needs
     sudo, which no page or script can give: say so (a todo line) and return
     False instead of failing quietly. `restart=True` bounces a RUNNING
@@ -1452,10 +1452,14 @@ def kickstart(cfg, unit="serve", restart=False):
         say(daemon_note(cfg, unit))
         return False
     if IS_MAC:
-        _launchd_load(unit)
+        if only_running:
+            if unit_state(cfg, unit)[0] != "run":
+                return False
+        else:
+            _launchd_load(unit)
         return run(["launchctl", "kickstart", "-k", service_target(cfg, unit)], timeout=30)[0] == 0
     if _runit():
-        verb = "restart" if restart else "up"
+        verb = "try-restart" if only_running else "restart" if restart else "up"
         rc, out, err = svctl([verb, service_dir(unit)], timeout=30)
         if rc == 0:
             return True
@@ -1466,7 +1470,7 @@ def kickstart(cfg, unit="serve", restart=False):
     from . import lifecycle
     if not lifecycle.owned(unit_name(unit)) or lifecycle.conflict(unit_name(unit)):
         return False
-    verb = "restart" if restart else "start"
+    verb = "try-restart" if only_running else "restart" if restart else "start"
     rc, out, err = sysctl([verb, unit_name(unit)], timeout=30)
     if rc == 0:
         return True
