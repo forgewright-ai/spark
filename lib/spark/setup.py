@@ -222,13 +222,15 @@ def _sudo(plan, yes):
         say("* sudo is needed for %s" % ", ".join(steps))
     if not pkgs:
         return ""
-    if not yes:
-        say("* packages to install -- %s" % pkgs)
-        if subprocess.run(["sudo", "-v"]).returncode != 0:
-            raise Abort("no sudo -- %s, then spark setup again" % packages.install_line(pkgs.split()))
-        return ""
-    if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
-        return pkgs
+    try:
+        if not yes:
+            say("* packages to install -- %s" % pkgs)
+            if subprocess.run(["sudo", "-v"]).returncode != 0:
+                raise Abort("no sudo -- %s, then spark setup again" % packages.install_line(pkgs.split()))
+        elif subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+            return pkgs
+    except OSError as exc:
+        raise Abort("sudo unavailable -- ask an administrator to install %s, then spark setup again" % pkgs) from exc
     return ""
 
 

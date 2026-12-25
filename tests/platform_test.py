@@ -270,6 +270,31 @@ lifecycle.main(["activation", "apply"])
             self.assertEqual(update._restart_units(cfg), 1)
 
 
+    def test_absent_sudo(self):
+        from spark import setup
+        with patch("subprocess.run", side_effect=FileNotFoundError()):
+            with self.assertRaises(setup.Abort):
+                setup._sudo(["would  packages     install: libgomp1 (sudo)"], True)
+
+    @unittest.skipIf(sys.platform == "darwin", "apt fixture on Linux")
+    def test_translated_apt(self):
+        (self.home / "os").write_text("ID=debian\n")
+        self.stub("dpkg-query", 'case "$*" in *libgomp1*) exit 1;; esac; echo "install ok installed"')
+        self.stub("apt-cache", 'if [ "$LC_ALL" = C ]; then echo "  Candidate: 1"; else echo "  Candidato: 1"; fi')
+        p = self.call("sh", "bootstrap.sh", "--dry-run", SPARK_OS_RELEASE=str(self.home / "os"),
+                      SITE_AI_MODEL="none", SPARK_SYSFS_DRM=str(self.home / "none"))
+        self.assertIn("install: libgomp1", p.stdout)
+        self.assertNotIn("6 packages installed", p.stdout)
+
+
+        self.stub("apt-cache", 'echo "  Candidate: (none)"')
+        p = self.call("sh", "bootstrap.sh", SPARK_OS_RELEASE=str(self.home / "os"),
+                      SITE_AI_MODEL="none", SPARK_SYSFS_DRM=str(self.home / "none"))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no apt candidate: libgomp1", p.stdout)
+        self.assertNotIn("6 packages installed", p.stdout)
+
+
 if __name__ == "__main__":
     try:
         unittest.main()

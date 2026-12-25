@@ -357,7 +357,7 @@ pkg_installed() {
 }
 pkg_available() {
     case $PM in
-        apt) apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [^(]' ;;
+        apt) LC_ALL=C apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [^(]' ;;
         pacman) pacman -Sp "$1" >/dev/null 2>&1 ;;
         xbps) xbps-query -R -p pkgver "$1" >/dev/null 2>&1 ;;
         dnf) dnf -q repoquery --whatprovides "$1" 2>/dev/null | grep -q . ;;
@@ -383,17 +383,31 @@ elif [ "$OS" = Darwin ]; then
 elif [ -z "$PM" ]; then
     row todo packages "no package list for $(sed -n 's/^PRETTY_NAME=//p' "${SPARK_OS_RELEASE:-/etc/os-release}" 2>/dev/null | tr -d '"') -- install git curl python3 and libgomp by hand"
 else
-    missing=''; absent=''
+    missing=''; absent=''; installed=0
     for p in $(list_packages); do
-        if pkg_installed "$p"; then continue; fi
+        if pkg_installed "$p"; then installed=$((installed + 1)); continue; fi
         if pkg_available "$p"; then missing="$missing $p"; else absent="$absent $p"; fi
     done
-    [ -z "$absent" ] || skip packages "not in this $PM:$absent (spark targets $PM_TARGET)"
+    if [ -n "$absent" ]; then
+        if [ "$PM" = apt ]; then
+            row todo packages "$installed installed; no apt candidate:$absent -- check sources and run sudo apt-get update"
+            if [ "$MODE" = apply ]; then echo "! packages unavailable:$absent" >&2; exit 1; fi
+        else
+            skip packages "not in this $PM:$absent (spark targets $PM_TARGET)"
+        fi
+    fi
     if [ -z "$missing" ]; then
-        ok packages "$(list_packages | wc -l | tr -d ' ') packages installed"
+        [ -n "$absent" ] || ok packages "$installed packages installed"
     elif need packages "install:$missing (sudo)"; then
         # shellcheck disable=SC2086
         if pkg_install $missing > "$TMP/pkg.log" 2>&1; then
+            if [ "$PM" = apt ]; then
+                for p in $missing; do
+                    if ! pkg_installed "$p"; then
+                        echo "! $p still missing after apt install -- check dpkg" >&2; exit 1
+                    fi
+                done
+            fi
             ok packages "installed:$missing"
         elif [ "$PM" = pacman ]; then
             # the sync database is stale, most often: the fix is the full
