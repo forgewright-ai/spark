@@ -100,7 +100,10 @@ printf '%s\n' "$out" | grep -q 'would pull' && ok "--dry-run says it would pull"
 # that moved the tree must RESTART both units and say so -- without it
 # the API keeps serving the old code with every row green
 if [ "$(uname -s)" != Darwin ]; then
-    mkdir -p "$T/bin"
+    mkdir -p "$T/bin" "$HOME/.config/systemd/user"
+    for n in serve forge; do
+        ln -s "$T/work/linux/home/.config/systemd/user/spark-$n.service" "$HOME/.config/systemd/user/"
+    done
     cat > "$T/bin/systemctl" <<'SH'
 #!/bin/sh
 echo "systemctl $*" >> "$SYSCTL_LOG"

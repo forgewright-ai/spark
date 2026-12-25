@@ -2,6 +2,7 @@
 """Synthetic platform facts and safety rules, independent of host ownership."""
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -135,6 +136,74 @@ class PlatformTests(unittest.TestCase):
         self.assertTrue(chat_readline_unavailable("darwin", "no readline"))
         self.assertEqual(chat_readline_unavailable("linux", "GNU readline"), "")
         self.assertEqual(chat_readline_unavailable("darwin", "libedit"), "")
+
+
+
+class ServiceSafety(unittest.TestCase):
+    def setUp(self):
+        import pathlib
+        self.home = h = pathlib.Path(tempfile.mkdtemp(dir=ROOT))
+        self.units = h / ".config/systemd/user"
+        for d in (self.units, h / ".config/spark", h / ".local/bin", h / "bin"):
+            d.mkdir(parents=True)
+        self.env = dict(HOME=str(h), PATH=str(h / "bin") + ":" + os.environ["PATH"],
+                        XDG_CONFIG_HOME=str(h / ".config"), XDG_STATE_HOME=str(h / ".local/state"),
+                        XDG_DATA_HOME=str(h / ".local/share"), SPARK_NO_APPLY="1", SPARK_NO_REFRESH="1",
+                        SPARK_OS="Linux", SPARK_ETC_RUNIT=str(h / "no-runit"), TERM="dumb")
+        self.stub("systemctl", 'echo "$*" >> "$HOME/log"; case "$*" in *is-enabled*) echo enabled;; esac')
+        self.stub("sudo", "exit 1")
+
+    def stub(self, name, body):
+        f = self.home / "bin" / name
+        f.write_text("#!/bin/sh\n" + body + "\n")
+        f.chmod(0o700)
+
+    def call(self, *args, **env):
+        p = subprocess.run(args, cwd=REPO, text=True, capture_output=True, input="",
+                           env=dict(self.env, **env), timeout=45)
+        self.assertNotIn("Traceback", p.stderr)
+        return p
+
+    def test_foreign_units(self):
+        for name in ("spark-serve.service", "spark-forge.service", "spark-check.service", "spark-check.timer"):
+            (self.units / name).write_text("mine")
+        for args in (("client", "http://127.0.0.1:39112"), ("update", "--converge"),
+                     ("uninstall", "--yes", "--keep-packages")):
+            self.call(sys.executable, "bin/spark", *args, SPARK_NO_APPLY="" if args[0] == "uninstall" else "1")
+            self.assertEqual([p.read_text() for p in self.units.iterdir()], ["mine"] * 4)
+            if (self.home / "log").exists():
+                self.assertNotRegex((self.home / "log").read_text(), r"disable|restart|reset-failed| stop ")
+
+    def test_client_never_restarts(self):
+        self.call(sys.executable, "bin/spark", "update", "--converge",
+                  SITE_AI_MODEL="none", SITE_PEER_AI_URL="http://127.0.0.1:39112")
+        if (self.home / "log").exists():
+            self.assertNotIn("restart", (self.home / "log").read_text())
+
+    def test_backup_and_drift(self):
+        from spark import lifecycle
+        dest = self.home / ".local/bin/explain"
+        dest.write_text("my tool")
+        with patch.object(lifecycle, "BIN_DIR", str(dest.parent)), patch.object(
+                lifecycle, "STATE_DIR", str(self.home)):
+            lifecycle.tool("explain", "install")
+            self.assertTrue(dest.is_symlink())
+            lifecycle.tool("explain", "remove")
+            self.assertEqual(dest.read_text(), "my tool")
+            lifecycle.tool("explain", "install")
+            backup = dest.with_name("explain.before-spark")
+            backup.write_text("changed")
+            with self.assertRaises(ValueError):
+                lifecycle.tool("explain", "remove")
+            self.assertTrue(dest.is_symlink())
+            self.assertEqual(backup.read_text(), "changed")
+
+    def test_unrelated_symlink(self):
+        path = self.units / "spark-serve.service"
+        path.symlink_to(self.home / "elsewhere")
+        result = self.call(sys.executable, "bin/spark", "client", "http://127.0.0.1:39112")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(path.is_symlink())
 
 
 if __name__ == "__main__":

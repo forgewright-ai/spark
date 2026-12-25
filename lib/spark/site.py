@@ -803,6 +803,12 @@ def cmd_client(args):
     from . import engine
     # spark's own engine as this machine ran it, read before the keys
     # change (a machine that served under a key file of its own)
+    from . import lifecycle
+    try:
+        lifecycle.check_units()
+    except (ValueError, OSError) as exc:
+        say("! client -- %s" % exc)
+        return 1
     ran = engine.own_pids(cfg)
     if key_file:
         set_keys(_file=SPARK_ENV, SPARK_API_KEY_FILE=key_file, SPARK_API_KEY_ORIGIN=origin)
@@ -848,15 +854,10 @@ def cmd_client(args):
             else:
                 # the check's timer is what is enabled; its service rides it
                 for name in (["spark-check.timer", name] if unit == "check" else [name]):
-                    link = os.path.join(HOME, ".config", "systemd", "user", name)
-                    on = (engine.sysctl(["is-enabled", name], timeout=5)[1].strip() == "enabled"
-                          if name.endswith(".timer") else engine.service_state(cfg, unit) == "loaded")
-                    if on or os.path.lexists(link):
-                        engine.sysctl(["disable", "--now", name])
-                        done = True
-                    if os.path.lexists(link):
-                        os.remove(link)
-                        engine.sysctl(["daemon-reload"])
+                    try:
+                        done = lifecycle.detach(name) or done
+                    except (ValueError, OSError) as exc:
+                        die("client transition incomplete -- %s" % exc)
             return done
 
         stopped = drop("serve")

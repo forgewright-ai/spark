@@ -25,7 +25,7 @@ import sys
 
 from . import (BIN_DIR, CONFIG_DIR, DATA_DIR, FORGE_PID, FORGE_URL_FILE, HOME, IS_MAC, MARK, REPO, STATE_DIR,
                VAR_SERVICE, config, init_shape, is_wsl, run, say)
-from . import vault
+from . import lifecycle, vault
 from . import handback
 from . import packages as pkg
 
@@ -49,7 +49,6 @@ KEEP_STATE = ("users", "account", "account-key")
 # loads.json go with the whole state dir); the personality is the soul's
 SPARK_CONFIG = ("site.env", "spark.env", "keys.env", "theme.env", "console-colors", "console-colors.rgb", "check.log",
                 "words", "faces", "voice")
-UNITS_LINUX = ("spark-serve.service", "spark-forge.service", "spark-check.timer", "spark-check.service")
 SV_UNITS = ("forge", "serve", "check")            # runit: ~/.config/spark/sv/spark-<unit>, the same three
 ETC_SV = os.environ.get("SPARK_ETC_SV", "/etc/sv")    # runit's service definitions (bootstrap's seam too)
 SV_USER = re.compile(r"^[a-z_][a-z0-9_-]*$")      # a user name that may ride in a root path (bootstrap's rule)
@@ -171,15 +170,10 @@ def step_services(ctx):
             _rmdir_empty(svdir)
         _runit_root(ctx)
     else:
-        for name in UNITS_LINUX:
-            if not ctx.dry:
-                run(["systemctl", "--user", "disable", "--now", name], timeout=30)
-            link = os.path.join(HOME, ".config", "systemd", "user", name)
-            if _spark_link(link) or os.path.lexists(link):
-                ctx.remove("units", link, "%s stopped, %s removed" % (name, _tilde(link)))
-        if not ctx.dry:
-            run(["systemctl", "--user", "daemon-reload"], timeout=30)
-            run(["systemctl", "--user", "reset-failed"], timeout=30)
+        for name in lifecycle.UNITS:
+            if lifecycle.detach(name, ctx.dry):
+                ctx.row("would" if ctx.dry else "ok", "units", "%s stopped, %s removed" %
+                        (name, _tilde(str(lifecycle.USER / name))))
     # whatever still runs under a pidfile or the port, ours -- the pid
     # file's pid only when its command line is the page's server (a pid
     # long since reused by another program is not signalled)
@@ -432,9 +426,8 @@ def step_headless_leftovers(ctx):
 
 def step_bin(ctx):
     for name in ("spark", "explain"):
-        p = os.path.join(BIN_DIR, name)
-        if _spark_link(p) or os.path.islink(p) and not os.path.exists(p):
-            ctx.remove("tools", p)
+        if lifecycle.tool(name, "plan" if ctx.dry else "remove"):
+            ctx.row("would" if ctx.dry else "ok", "tools", _tilde(os.path.join(BIN_DIR, name)))
 
 
 def _du(path):
@@ -604,7 +597,13 @@ def main(argv):
     purge = "--purge" in flags
     tty = sys.stdin.isatty() and sys.stdout.isatty()
     say("%s uninstall -- the plan%s:" % (MARK, ", with --purge" if purge else ""))
-    plan = walk(Ctx(True, purge, packages))
+    try:
+        if not dry:
+            lifecycle.check_units()
+        plan = walk(Ctx(True, purge, packages))
+    except (ValueError, OSError) as exc:
+        say("! uninstall stopped -- %s" % exc)
+        return 1
     summary(plan)
     if dry:
         return 0
@@ -624,6 +623,10 @@ def main(argv):
         from . import confirm
         packages = confirm("remove the packages spark installed too")
     say()
-    done = walk(Ctx(False, purge, packages))
+    try:
+        done = walk(Ctx(False, purge, packages))
+    except (ValueError, OSError) as exc:
+        say("! removal incomplete -- %s" % exc)
+        return 1
     summary(done)
     return 0

@@ -209,10 +209,20 @@ def _restart_units(cfg):
     and on runit spark-check too (runit has no timer: that loop holds the
     old tree and its environment until runsv restarts it)."""
     from . import engine
+    if cfg.client or cfg.base_url:
+        return 0
+    failed = False
     units = ["serve", "forge"] + (["check"] if engine.init_shape() == "runit" else [])
     for unit in units:
-        if engine.service_state(cfg, unit) == "loaded" and engine.kickstart(cfg, unit, restart=True):
+        if (unit == "serve" and (cfg.service != "auto" or cfg.model_choice == "none")) or (
+                unit == "forge" and cfg.forge == "off"):
+            continue
+        if engine.service_state(cfg, unit) == "loaded":
+            if not engine.kickstart(cfg, unit, restart=True):
+                failed = True
+                continue
             say("* the %s restarted" % {"serve": "engine", "forge": "page"}.get(unit, unit))
+    return int(failed)
 
 
 def _page_is_stale():
@@ -269,7 +279,7 @@ def cmd_update(args):
                 # parent (update under machine): systemd stops the unit's
                 # whole cgroup, this process in it, and the restart it
                 # was asked for happens all the same
-                _restart_units(cfg)
+                return _restart_units(cfg)
             return rc
         say("%s update -- no word %s; spark update -h lists them" % (MARK, a))
         return 2
@@ -386,5 +396,5 @@ def cmd_update(args):
                 # a page started by hand is nobody's to restart here
                 say("%s update -- the page runs an older spark, started by hand: "
                     "spark serve off; spark serve on" % MARK)
-            _restart_units(cfg)         # last: the page may be this run's parent
+            return _restart_units(cfg)  # last: the page may be this run's parent
     return rc

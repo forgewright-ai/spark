@@ -583,10 +583,18 @@ fi
 
 # =============================================================== 8. tools
 section tools
+tool_link() {
+    python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+from spark.lifecycle import main
+main(sys.argv[1:])
+' "$REPO/lib" install "$1"
+}
 "$0" --list-tools | while IFS='	' read -r rel name; do
     link="$HOME/.local/bin/$name"
     if [ -L "$link" ] && [ "$(readlink "$link")" = "$REPO/$rel" ]; then ok "$name" "$link"
-    elif need "$name" "link $link -> $REPO/$rel"; then ln -sfn "$REPO/$rel" "$link"; ok "$name" "$link"; fi
+    elif need "$name" "link $link -> $REPO/$rel"; then tool_link "$name"; ok "$name" "$link"; fi
 done
 found=$(command -v spark 2>/dev/null || true)
 [ -z "$found" ] || [ "$found" = "$HOME/.local/bin/spark" ] || skip PATH "another spark comes first on PATH: $found"

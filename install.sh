@@ -47,8 +47,14 @@ init=$(SPARK_OS=$OS python3 -I -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from spark import init_shape
+if sys.argv[2] == "0":
+    from spark.lifecycle import check_units
+    try:
+        check_units()
+    except (ValueError, OSError) as exc:
+        sys.exit("! spark -- %s" % exc)
 print(init_shape())
-' "$REPO/lib")
+' "$REPO/lib" "$client")
 changes=0
 : "${VERBOSE:=0}"
 # An apply run says what it CHANGED. `ok` means a file was already in

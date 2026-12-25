@@ -1277,6 +1277,9 @@ def service_state(cfg, unit="serve"):
         if not os.path.isdir(d) or sv_status(unit)[0] == "absent":
             return "absent"
         return "disabled" if os.path.exists(os.path.join(d, "down")) else "loaded"
+    from . import lifecycle
+    if not lifecycle.owned(name) or lifecycle.conflict(name):
+        return "absent"
     rc, out, _err = sysctl(["is-enabled", name], timeout=5)
     st = out.strip()
     if st == "enabled":
@@ -1312,6 +1315,9 @@ def service_stop(noreload, unit="serve"):
                 pass
         svctl(["down", d], timeout=20)
         return undo if noreload else "sv up " + _tilde(d)
+    from . import lifecycle
+    if not lifecycle.owned(name) or lifecycle.conflict(name):
+        return ""
     short = name[:-8]
     undo = "systemctl --user enable --now " + short
     if noreload:
@@ -1370,6 +1376,9 @@ def service_start(cfg, unit="serve"):
         why = ((err or out).strip().splitlines() or ["sv exited %d" % rc])[0]
         say("todo   %-12s sv up %s failed: %s" % (unit, name, why))
         return False
+    from . import lifecycle
+    if not lifecycle.owned(unit_name(unit)) or lifecycle.conflict(unit_name(unit)):
+        return False
     rc, out, err = sysctl(["enable", "--now", name], timeout=30)
     if rc == 0:
         return True
@@ -1400,6 +1409,9 @@ def kickstart(cfg, unit="serve", restart=False):
         from . import say
         why = ((err or out).strip().splitlines() or ["sv exited %d" % rc])[0]
         say("todo   %-12s sv %s %s failed: %s" % (unit, verb, unit_name(unit), why))
+        return False
+    from . import lifecycle
+    if not lifecycle.owned(unit_name(unit)) or lifecycle.conflict(unit_name(unit)):
         return False
     verb = "restart" if restart else "start"
     rc, out, err = sysctl([verb, unit_name(unit)], timeout=30)
