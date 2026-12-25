@@ -165,9 +165,60 @@ def tool(name, action):
 
 def main(args):
     try:
-        if args[0] == "units":
+        if args[0] == "activation":
+            print(activation(args[1] == "apply"))
+        elif args[0] == "units":
             check_units()
         else:
             tool(args[1], args[0])
     except (OSError, ValueError) as exc:
         sys.exit("! spark -- %s" % exc)
+
+
+def remember_activation():
+    from . import state_dir
+    state_dir()
+    vault.write_private(os.path.join(STATE_DIR, "service-policy"), b"local-v1\n", durable=True)
+
+
+def activation(apply):
+    """Never turn the old auto default into new permission to start."""
+    from . import config, engine, site, SPARK_ENV, TOKEN_FILE
+    cfg = config.load()
+    if cfg.client or cfg.base_url:
+        return "client"
+    check_units()
+    if init_shape() == "systemd" and any(
+            any(USER.glob("*.wants/" + name)) for name in UNITS[:2]):
+        if engine.sysctl(["show-environment"])[0]:
+            raise ValueError("cannot confirm enabled servers -- sign in with a user manager and retry")
+    policy = Path(STATE_DIR, "service-policy")
+    if not policy.is_symlink() and policy.is_file() and policy.stat().st_size == 9 and policy.read_bytes() == b"local-v1\n":
+        return "configured"
+    prior = (os.path.lexists(SPARK_ENV) or os.path.lexists(TOKEN_FILE)
+             or any(owned(name) for name in UNITS) or Path(BIN_DIR, "spark").is_symlink())
+    if not prior:
+        if apply:
+            remember_activation()
+        return "fresh"
+    changes = {}
+    if cfg.service == "auto":
+        argv = engine.live_args(cfg)
+        if not cfg.own("SPARK_SERVE_HOST") and argv:
+            hosts = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--host"]
+            if hosts not in (["127.0.0.1"], ["localhost"]):
+                raise ValueError("existing engine address needs a choice -- set SPARK_SERVE_HOST in spark.env "
+                                 "to its exact address or 127.0.0.1 before updating")
+        active = engine.unit_state(cfg)[0] == "run"
+        if active and not cfg.own("SPARK_SERVE_HOST") and not argv:
+            raise ValueError("cannot confirm the running engine address -- set SPARK_SERVE_HOST in spark.env")
+        if not active:
+            changes["SPARK_SERVICE"] = "none"
+    if cfg.forge != "off" and (cfg.service != "auto" and cfg.forge == "auto"
+                               or engine.unit_state(cfg, "forge")[0] != "run"):
+        changes["SPARK_FORGE"] = "off"
+    if apply:
+        if changes:
+            site.set_keys(_file=SPARK_ENV, _quiet=True, **changes)
+        remember_activation()
+    return "held" if changes else "configured"

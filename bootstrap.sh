@@ -250,6 +250,24 @@ if [ "$MODE" = fetch ]; then
     exit 0
 fi
 sudo_upfront
+lifecycle() {
+    SPARK_OS=$OS python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+from spark.lifecycle import main
+main(sys.argv[1:])
+' "$REPO/lib" "$@"
+}
+policy=$(lifecycle activation "$MODE")
+if [ "$policy" = held ]; then
+    row skip migration "inactive servers stay off -- spark serve on to start; check SPARK_SERVE_HOST first"
+    if [ "$MODE" = apply ]; then
+        unset SPARK_SERVICE SPARK_FORGE
+        site_load
+    else
+        SPARK_SERVICE=none; SPARK_FORGE=off
+    fi
+fi
 if loud; then printf 'spark bootstrap | %s %s | %s\n' "$OS" "$ARCH" "$MODE"; fi
 
 # =============================================================== 1. site
@@ -583,18 +601,10 @@ fi
 
 # =============================================================== 8. tools
 section tools
-tool_link() {
-    python3 -I -B -c '
-import sys
-sys.path.insert(0, sys.argv.pop(1))
-from spark.lifecycle import main
-main(sys.argv[1:])
-' "$REPO/lib" install "$1"
-}
 "$0" --list-tools | while IFS='	' read -r rel name; do
     link="$HOME/.local/bin/$name"
     if [ -L "$link" ] && [ "$(readlink "$link")" = "$REPO/$rel" ]; then ok "$name" "$link"
-    elif need "$name" "link $link -> $REPO/$rel"; then tool_link "$name"; ok "$name" "$link"; fi
+    elif need "$name" "link $link -> $REPO/$rel"; then lifecycle install "$name"; ok "$name" "$link"; fi
 done
 found=$(command -v spark 2>/dev/null || true)
 [ -z "$found" ] || [ "$found" = "$HOME/.local/bin/spark" ] || skip PATH "another spark comes first on PATH: $found"
@@ -612,7 +622,7 @@ section services
 have_model=0; ls "$MODELS_DIR"/*.gguf >/dev/null 2>&1 && have_model=1
 engine_bin=$ENGINE_HOME
 serve_ready=0
-[ -x "$engine_bin/llama-server" ] && [ "$have_model" = 1 ] && [ -s "$tok" ] && [ "${SPARK_SERVICE:-auto}" = auto ] && serve_ready=1
+[ "$SITE_AI_MODEL" != none ] && [ -x "$engine_bin/llama-server" ] && [ "$have_model" = 1 ] && [ -s "$tok" ] && [ "${SPARK_SERVICE:-auto}" = auto ] && serve_ready=1
 # why the engine's unit is not wanted, in a few words: what is missing
 serve_why=
 [ -x "$engine_bin/llama-server" ] || serve_why="$serve_why, no engine"
@@ -626,6 +636,10 @@ case ${SPARK_FORGE:-auto} in on) forge_ready=1 ;; auto) forge_ready=$serve_ready
 case ${SPARK_FORGE:-auto} in off) forge_why="SPARK_FORGE=off" ;; *) forge_why="the engine is off" ;; esac
 # a box that is the brain: the units run from boot with nobody logged in
 # and the box never sleeps (SITE_HEADLESS=yes; `spark serve boot on`)
+if [ "$SITE_AI_MODEL" = none ] || [ "$policy" = client ]; then
+    serve_ready=0; forge_ready=0
+    serve_why="no local model"; forge_why="$serve_why"
+fi
 headless=0; [ "$SITE_HEADLESS" = yes ] && headless=1
 if [ "$client" = 1 ]; then
     skip services "$CLIENT_OF"
@@ -877,29 +891,36 @@ EOF
             elif [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ]; then ok linger "units run from boot"
             elif need linger "loginctl enable-linger $(id -un) (sudo)"; then
                 as_root loginctl enable-linger "$(id -un)"; made linger; ok linger "units run from boot"; fi
-            if [ "$(systemctl --user is-enabled spark-check.timer 2>/dev/null)" = enabled ]; then ok spark-check "timer enabled"
-            elif need spark-check "systemctl --user enable --now spark-check.timer"; then
-                systemctl --user enable --now spark-check.timer; ok spark-check "timer enabled"; fi
-            en=$(systemctl --user is-enabled spark-serve.service 2>/dev/null || true)
-            if [ "$serve_ready" = 1 ]; then
-                if [ "$en" = enabled ]; then ok spark-serve "enabled ($(systemctl --user is-active spark-serve.service 2>/dev/null))"
-                elif need spark-serve "systemctl --user enable --now spark-serve.service"; then
-                    systemctl --user enable --now spark-serve.service; ok spark-serve "enabled"; fi
-            else
-                if [ "$en" = enabled ] && need spark-serve "disable ($serve_why)"; then
-                    systemctl --user disable --now spark-serve.service; ok spark-serve "disabled"
-                elif [ "$en" != enabled ]; then skip spark-serve "on demand ($serve_why)"; fi
-            fi
-            en=$(systemctl --user is-enabled spark-forge.service 2>/dev/null || true)
-            if [ "$forge_ready" = 1 ]; then
-                if [ "$en" = enabled ]; then ok spark-forge "enabled ($(systemctl --user is-active spark-forge.service 2>/dev/null))"
-                elif need spark-forge "systemctl --user enable --now spark-forge.service"; then
-                    systemctl --user enable --now spark-forge.service; ok spark-forge "enabled"; fi
-            else
-                if [ "$en" = enabled ] && need spark-forge "disable ($forge_why)"; then
-                    systemctl --user disable --now spark-forge.service; ok spark-forge "disabled"
-                elif [ "$en" != enabled ]; then skip spark-forge "off ($forge_why)"; fi
-            fi
+            user_unit() {
+                unit=$1; label=${unit%.*}; wanted=$2; reason=$3
+                en=$(systemctl --user is-enabled "$unit" 2>/dev/null || true)
+                active=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+                if [ "$wanted" = 1 ]; then
+                    if [ "$en" != enabled ]; then
+                        need "$label" "systemctl --user enable --now $unit" || return 0
+                        systemctl --user enable --now "$unit"
+                    elif [ "$active" != active ]; then
+                        need "$label" "systemctl --user start $unit" || return 0
+                        systemctl --user start "$unit"
+                    fi
+                    if ! systemctl --user is-enabled --quiet "$unit" || ! systemctl --user is-active --quiet "$unit"; then
+                        echo "! $unit failed to start -- spark check services" >&2; exit 1
+                    fi
+                    ok "$label" "enabled (active)"
+                elif [ "$en" = enabled ] || [ "$active" = active ] || [ "$active" = activating ]; then
+                    need "$label" "disable ($reason)" || return 0
+                    systemctl --user disable --now "$unit"
+                    if systemctl --user is-active --quiet "$unit" || systemctl --user is-enabled --quiet "$unit"; then
+                        echo "! $unit is still enabled or running" >&2; exit 1
+                    fi
+                    ok "$label" disabled
+                else
+                    skip "$label" "$reason"
+                fi
+            }
+            user_unit spark-check.timer 1 ""
+            user_unit spark-serve.service "$serve_ready" "on demand ($serve_why)"
+            user_unit spark-forge.service "$forge_ready" "off ($forge_why)"
         fi
     fi
     if [ "$INIT" = runit ]; then

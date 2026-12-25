@@ -194,6 +194,9 @@ def _write(name, user, model, keys_off=None, demo=True):
 def _plan():
     p = subprocess.run(["sh", os.path.join(REPO, "bootstrap.sh"), "--dry-run"], capture_output=True, text=True)
     if p.returncode:
+        for line in p.stderr.splitlines():
+            if line.startswith("! spark -- "):
+                raise Abort(line[11:])
         raise Abort("could not plan setup -- spark check")
     return p.stdout.splitlines()
 
@@ -587,6 +590,10 @@ def _step(n):
 
 def _finish(cfg, opts, voice, remote=False, local=False):
     _step(3)
+    if not opts["serve"] and not remote:
+        # The manager can start both servers during apply, before _start.
+        site.set_keys(_file=SPARK_ENV, _quiet=True, SPARK_SERVICE="none", SPARK_FORGE="off")
+        os.environ.update(SPARK_SERVICE="none", SPARK_FORGE="off")
     waiting = ""
     with tempfile.TemporaryDirectory(prefix="spark-setup-") as tmp:
         from . import progress
@@ -612,7 +619,11 @@ def _finish(cfg, opts, voice, remote=False, local=False):
     if opts["serve"] and (local or remote or cfg.prefer_url):
         cfg = config.load()
         if local and not os.environ.get("SPARK_NO_APPLY"):
-            rc = _start(cfg, opts["demo"])
+            if cfg.service != "auto":
+                say("* serving is off -- spark serve on starts the engine and page")
+                opts["demo"] = False
+            else:
+                rc = _start(cfg, opts["demo"])
         if not rc and opts["demo"]:
             _first_question(cfg)
     if not rc:

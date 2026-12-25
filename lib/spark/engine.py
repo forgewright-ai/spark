@@ -1399,8 +1399,7 @@ def kickstart(cfg, unit="serve", restart=False):
         return False
     if IS_MAC:
         _launchd_load(unit)
-        subprocess.run(["launchctl", "kickstart", "-k", service_target(cfg, unit)], capture_output=True)
-        return True
+        return run(["launchctl", "kickstart", "-k", service_target(cfg, unit)], timeout=30)[0] == 0
     if _runit():
         verb = "restart" if restart else "up"
         rc, out, err = svctl([verb, service_dir(unit)], timeout=30)

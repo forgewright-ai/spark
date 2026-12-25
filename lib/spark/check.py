@@ -647,8 +647,8 @@ def row_serve(ctx):
     h = wire.health(url)
     host = url.split("//")[-1].split(":")[0]
     if h == "ok":
-        ip = lan_ip()
-        if ip and host not in (ip, "127.0.0.1", "localhost"):
+        ip = lan_ip() if host not in ("127.0.0.1", "localhost") else ""
+        if ip and host not in (ip, ctx.cfg.serve_host):
             return warn("serving on %s, but this machine is %s now" % (host, ip),
                         "spark serve off; spark serve on" if st == "absent" else engine.restart_line("serve"))
         try:

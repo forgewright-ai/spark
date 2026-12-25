@@ -206,7 +206,7 @@ class Config:
 
     @property
     def serve_host(self):
-        return self.get("SPARK_SERVE_HOST", "")
+        return self.get("SPARK_SERVE_HOST", "127.0.0.1")
 
     @property
     def engine_dir(self):

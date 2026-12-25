@@ -206,6 +206,70 @@ class ServiceSafety(unittest.TestCase):
         self.assertTrue(path.is_symlink())
 
 
+    def test_no_serve_is_saved(self):
+        p = self.call(sys.executable, "bin/spark", "setup", "--yes", "--no-demo", "--no-serve", "--model", "none")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        f = self.home / ".config/spark/spark.env"
+        self.assertTrue(f.is_file())
+        self.assertIn("SPARK_SERVICE=none", f.read_text())
+        self.assertIn("SPARK_FORGE=off", f.read_text())
+
+    def test_loopback(self):
+        from spark import config
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(config.load().serve_host, "127.0.0.1")
+
+
+    def activation(self, state="down", host=""):
+        return self.call(sys.executable, "-c", """
+import os, sys
+sys.path.insert(0, "lib")
+from spark import engine, lifecycle
+engine.unit_state = lambda *_: (os.environ["STATE"], 0)
+host = os.environ["LIVE_HOST"]
+engine.live_args = lambda *_: ["engine", "--host", host] if host else None
+lifecycle.main(["activation", "apply"])
+""", STATE=state, LIVE_HOST=host)
+
+    def test_prior_inactive_needs_a_choice(self):
+        path = self.home / ".config/spark/spark.env"
+        path.write_text("SPARK_SERVICE=auto\nSPARK_SERVE_HOST=\n")
+        self.assertEqual(self.activation().stdout.strip(), "held")
+        self.assertIn("SPARK_SERVICE=none", path.read_text())
+        self.assertIn("SPARK_FORGE=off", path.read_text())
+        self.assertEqual(self.activation().stdout.strip(), "configured")
+        self.assertIn("SPARK_SERVICE=none", path.read_text())
+
+    def test_live_address_needs_authority(self):
+        path = self.home / ".config/spark/spark.env"
+        path.write_text("SPARK_SERVICE=auto\n")
+        p = self.activation("run", "192.0.2.3")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("SPARK_SERVE_HOST", p.stderr)
+        self.assertEqual(path.read_text(), "SPARK_SERVICE=auto\n")
+        path.write_text("SPARK_SERVE_HOST=192.0.2.3\n")
+        self.assertEqual(self.activation("run", "192.0.2.3").stdout.strip(), "configured")
+        self.assertEqual(path.read_text(), "SPARK_SERVE_HOST=192.0.2.3\n")
+
+    def test_server_launch_requires_model_and_permission(self):
+        for key in (dict(SITE_AI_MODEL="none"), dict(SPARK_SERVICE="none")):
+            p = self.call(sys.executable, "bin/spark", "serve", "--foreground", **key)
+            self.assertEqual(p.returncode, 78)
+            self.assertIn("automatic serving is off", p.stderr + p.stdout)
+
+    def test_failed_restart_is_not_success(self):
+        from spark import engine, update
+        cfg = SimpleNamespace(client=False, base_url="", service="auto", model_choice="auto", forge="off")
+        with patch.object(engine, "service_state", return_value="loaded"), \
+                patch.object(engine, "kickstart", return_value=True) as start, \
+                patch.object(engine, "init_shape", return_value="systemd"), \
+                patch.object(engine, "unit_state", return_value=("down", 0)), \
+                patch.dict(os.environ, {"SPARK_NO_APPLY": ""}):
+            self.assertEqual(update._restart_units(cfg), 1)
+            start.return_value = False
+            self.assertEqual(update._restart_units(cfg), 1)
+
+
 if __name__ == "__main__":
     try:
         unittest.main()

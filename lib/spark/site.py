@@ -207,13 +207,13 @@ def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_qui
         return 1
     if setup_tmp:
         for line in p.stdout.splitlines():
-            if not setup_quiet and line.startswith("todo "):
+            if (not setup_quiet and line.startswith("todo ")) or re.match(r"^skip +migration ", line):
                 say(line)
     elif not live:
         if rows:
             pattern = r"^(ok|would|skip|todo)\s+(%s)\b" % "|".join(rows)
             for line in p.stdout.splitlines():
-                if re.match(pattern, line):
+                if re.match(pattern, line) or re.match(r"^skip +migration ", line):
                     say(line)
         else:
             for line in p.stdout.splitlines():
@@ -475,7 +475,7 @@ def _sharing_pid(cfg):
     host = urlsplit(saved).hostname
     if saved or os.path.lexists(engine.SERVE_URL_FILE):
         if (not host or saved != "http://%s:%d" % (host, cfg.port)
-                or (cfg.serve_host and cfg.serve_host != host) or not own_address(host)):
+                or (cfg.has("SPARK_SERVE_HOST") and cfg.serve_host != host) or not own_address(host)):
             raise ValueError("saved listener differs")
     if not pids and not mine:
         if saved:
@@ -524,7 +524,7 @@ def _unshare(cfg):
             previous, old = f.read(4097).decode().split("\n", 1)
             previous, port = previous.rsplit(":", 1)
             if (port != str(cfg.port) or (previous != "-" and
-                    ((host and previous != host) or (cfg.serve_host and previous != cfg.serve_host)
+                    ((host and previous != host) or (cfg.has("SPARK_SERVE_HOST") and previous != cfg.serve_host)
                      or not own_address(previous)))):
                 raise ValueError("retry listener differs")
             if not old or len(old) > 4096 or "\n" in old:

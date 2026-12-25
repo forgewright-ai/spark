@@ -204,6 +204,28 @@ def _converge():
         return site.apply((), stream=True)
 
 
+def _ready(cfg, unit):
+    """An accepted restart need not produce a running or answering service."""
+    import time
+    from . import engine, forge_url, wire
+    deadline = time.monotonic() + (180 if unit == "serve" else 30)
+    while time.monotonic() < deadline:
+        state = engine.unit_state(cfg, unit)[0]
+        if state == "down" and engine.init_shape() == "systemd":
+            break
+        if state == "run":
+            if unit == "check":
+                return True
+            if unit == "serve":
+                if wire.health(wire.serve_url() or cfg.loopback_url()) == "ok":
+                    return True
+            elif forge_url() and isinstance(wire.forge_health(forge_url()), dict):
+                return True
+        time.sleep(1)
+    say("! %s did not come up -- spark check services" % unit)
+    return False
+
+
 def _restart_units(cfg):
     """Restart every loaded unit on the tree at hand: the engine, the page,
     and on runit spark-check too (runit has no timer: that loop holds the
@@ -215,10 +237,13 @@ def _restart_units(cfg):
     units = ["serve", "forge"] + (["check"] if engine.init_shape() == "runit" else [])
     for unit in units:
         if (unit == "serve" and (cfg.service != "auto" or cfg.model_choice == "none")) or (
-                unit == "forge" and cfg.forge == "off"):
+                unit == "forge" and (cfg.model_choice == "none" or cfg.forge == "off")):
             continue
         if engine.service_state(cfg, unit) == "loaded":
             if not engine.kickstart(cfg, unit, restart=True):
+                failed = True
+                continue
+            if not os.environ.get("SPARK_NO_APPLY") and not _ready(cfg, unit):
                 failed = True
                 continue
             say("* the %s restarted" % {"serve": "engine", "forge": "page"}.get(unit, unit))

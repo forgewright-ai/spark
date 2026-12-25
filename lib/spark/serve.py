@@ -10,11 +10,10 @@ import subprocess
 import sys
 import time
 
-from . import (IS_MAC, MARK, REPO, SPARK_ENV, bind_check, config, forge_url, lan_ip, own_hostnames, say,
-               wait_lan_ip)
+from . import (IS_MAC, MARK, REPO, SPARK_ENV, bind_check, config, forge_url, lan_ip, own_hostnames, say)
 from . import engine, wire
 
-USAGE = """%s serve -- serve the model and the page on your network
+USAGE = """%s serve -- serve the model and the page locally by default
 
   spark serve                 what answers, the models, the page
   spark serve on              start the engine and the page, keep them up
@@ -87,7 +86,7 @@ def _warm_when_up(cfg, server):
     first question after boot does not pay for the model load. Creates
     nothing (no token, no serve-url, no pidfile); gives up quietly when the
     server is gone or never answers -- the unit restarts it anyway."""
-    url = wire.serve_url() or "http://%s:%d" % (cfg.serve_host or lan_ip() or "127.0.0.1", cfg.port)
+    url = wire.serve_url() or "http://%s:%d" % (cfg.serve_host, cfg.port)
     t0 = time.monotonic()
     end = time.time() + 180
     while time.time() < end:
@@ -230,11 +229,11 @@ def _serve(args, by_hand, wait_unit, start_disabled):
         rest = args[args.index("--warm-when-up") + 1:]
         server = int(rest[0]) if rest and rest[0].isdigit() else os.getppid()
         return _warm_when_up(cfg, server)
+    if fg and (cfg.service != "auto" or cfg.model_choice == "none"):
+        return _die("automatic serving is off -- check spark.env and the model choice", engine.EX_CONFIG)
     if cfg.base_url:
         return _die("this machine is a client of %s (SPARK_BASE_URL) -- unset it to serve here" % cfg.base_url, engine.EX_CONFIG)
-    host = host or cfg.serve_host or wait_lan_ip(fg, "serve")
-    if not host:
-        return _die("no LAN address to bind -- set SPARK_SERVE_HOST", engine.EX_CONFIG)
+    host = host or cfg.serve_host
     verdict, why = bind_check(host)
     if verdict == "refuse":
         return _die(why + " -- bind the one address the LAN should reach (--host ADDR)", engine.EX_CONFIG)
@@ -456,7 +455,7 @@ def cmd_show():
         from .check import client_of
         say("%s serve -- %s" % (MARK, client_of(cfg)))
     else:
-        url = wire.serve_url() or "http://%s:%d" % (cfg.serve_host or lan_ip() or "<lan-ip>", cfg.port)
+        url = wire.serve_url() or "http://%s:%d" % (cfg.serve_host, cfg.port)
         st = wire.health(url)
         furl = forge_url()
         fh = wire.forge_health(furl) if furl else "down"
@@ -526,7 +525,10 @@ def cmd_on(args):
         return _die(str(e), e.code)
     from . import site
     wire.ensure_token(cfg)                   # bootstrap enables the unit only once a token exists
+    from . import lifecycle
+    lifecycle.check_units()
     site.set_keys(_file=SPARK_ENV, SPARK_SERVICE="auto", SPARK_FORGE="on")
+    lifecycle.remember_activation()
     rc = site.apply(UNIT_ROWS, settings_saved=True)
     if rc:
         return rc
@@ -593,6 +595,8 @@ def main(sub, args):
                 return {"on": cmd_on, "off": cmd_off, "share": site.cmd_share}[word](rest)
         except engine.EngineError as e:
             return _refuse(str(e)) if e.code == 2 else _die(str(e))
+        except (OSError, ValueError) as e:
+            return _die(str(e))
     from . import site
     if word == "boot":
         return site.cmd_headless(rest)
