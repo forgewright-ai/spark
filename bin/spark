@@ -73,7 +73,7 @@ the model and the server
 USAGE_MACHINE = """the machine
  spark setup [--no-demo]      set up in four steps (-h)
  spark check                  is spark ok: every check, what to fix
- spark update [--dry-run]     update to the newest release
+ spark update [--dry-run]     update and verify server settings
  spark uninstall [--purge]    remove spark from this machine (asks first)
 """
 

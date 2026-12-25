@@ -429,7 +429,9 @@ def row_services(ctx):
         worst = FAIL
     elif sen in ("enabled", "enabled-runtime"):
         if sac != "active":
-            if engine.server_pids(ctx.cfg.port):
+            if sac in ("activating", "deactivating"):
+                parts.append("serve %s" % sac)
+            elif engine.server_pids(ctx.cfg.port):
                 parts.append("serve started by hand")
                 remedies.append("spark serve off; spark serve on")
             else:
@@ -656,6 +658,10 @@ def row_serve(ctx):
     if not url:
         return na({"loaded": "starting", "disabled": "off", "absent": "not running"}[st],
                   "spark serve on" if st != "disabled" else "")
+    if st == "loaded" or ctx.cfg.own("SPARK_SERVE_HOST"):
+        want = ctx.cfg.own("SPARK_SERVE_HOST", "127.0.0.1")
+        if url != "http://%s:%d" % (want, ctx.cfg.port):
+            return warn("engine address differs from spark.env", "spark update")
     h = wire.health(url)
     host = url.split("//")[-1].split(":")[0]
     if h == "ok":

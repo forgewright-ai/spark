@@ -1633,8 +1633,11 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
             try:
                 reply, ms, s = face.think(lambda: propose(cfg, thread, text, shell, cwd, history, landed=landed))
             except wire.BrainError as e:
-                face.brain(e.hint)
-                return 1, "error", e.hint
+                hint = e.hint
+                if steps:
+                    hint += " -- %s ran, last exit %d" % (_plural(steps, "step"), rc)
+                face.brain(hint)
+                return 1, "error", hint
             landed = False
             if reply["kind"] == "done" and not steps:
                 if not early:

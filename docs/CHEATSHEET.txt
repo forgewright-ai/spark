@@ -150,7 +150,7 @@ THE MACHINE
   spark check --fresh | --watch N ask again now, or every N seconds
   spark check --report            a block to paste into a bug report
   spark check --porcelain         every row, tab separated
-  spark update [--dry-run]        the newest signed release
+  spark update [--dry-run]        check server settings and update
   spark uninstall [--dry-run]     remove spark from this machine (asks first)
   spark uninstall --purge         your soul, memory and users too
   spark stats [--week|--all]      how fast the model answers, waits, cache hits

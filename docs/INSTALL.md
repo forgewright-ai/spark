@@ -998,15 +998,18 @@ Schema 2 adds a SHA-256 hash for each file in the signed tree.
 
 ### Server upgrades
 
-Run `spark serve` before updating. Record the engine address, whether
-the servers are kept running and your settings. If another machine
-uses the raw engine intentionally, put its exact listening address in
-`SPARK_SERVE_HOST` in `~/.config/spark/spark.env` before upgrading.
-For local use set `SPARK_SERVE_HOST=127.0.0.1`. A running engine on an
-implicit network address stops the upgrade at setup until you choose.
-The checkout may have moved already. Save the address and rerun
-`spark update`. Apply a changed address with `spark serve off` then
-`spark serve on`. Check both addresses and test the intended clients.
+Run `spark serve` to see the engine address. If an update asks about
+engine access, type `local` for this machine only. Other machines will
+lose access. Type `keep` to keep the exact address shown. Press Enter
+to cancel. If spark cannot verify the address, it cannot offer `keep`.
+
+For unattended updates, save `SPARK_SERVE_HOST=127.0.0.1` in
+`~/.config/spark/spark.env` for local use or set it to the exact
+address you intend other machines to reach. Without a decision,
+an upgrade from an implicit network address stops before setup.
+An older updater may already have installed the new release. Existing
+services may still run at the old address. Run `spark update` again
+to finish setup. Check `spark serve` and test the intended clients.
 Raw HTTP carries keys in plaintext. Prefer the authenticated HTTPS
 page for other machines. Group sharing and starting at boot grant
 no network access by themselves.

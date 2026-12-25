@@ -33,7 +33,9 @@ SIGNERS = "allowed-signers"     # at the repo root: `spark-release namespaces="g
 USAGE = """%s update -- get the newest spark and set it up
 
   spark update             the newest signed release, or main on a branch
-  spark update --dry-run   say what it would do; nothing changes
+  spark update --dry-run   check the release and server settings without applying
+
+  If asked, choose local access, keep the current address or cancel.
 """ % MARK
 
 
@@ -193,15 +195,55 @@ def _voice_pins(cfg):
         pass
 
 
+def _preflight(dry):
+    """Before checkout on new updaters, before bootstrap on old ones.
+    Never take a network decision from a pipe, a default or a model."""
+    from . import SPARK_ENV, config, engine, lifecycle, site
+    if os.environ.get("SPARK_NO_APPLY"):
+        return
+    try:
+        lifecycle.activation(False)
+    except lifecycle.AddressChoice as choice:
+        if dry or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise
+        snapshot = site._config_lines(SPARK_ENV, "spark.env")
+        cfg = config.load()
+        if cfg.own("SPARK_SERVE_HOST"):
+            raise ValueError("settings changed -- retry spark update")
+        old = choice.host if choice.host and engine.bound_host(cfg) == choice.host else ""
+        options = "local (127.0.0.1)"
+        if old:
+            options += ", keep %s (network access)" % old
+        try:
+            answer = input("engine access -- %s or cancel [cancel]? " % options).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer == "local":
+            host = "127.0.0.1"
+        elif answer == "keep" and old and engine.bound_host(cfg) == old:
+            host = old
+        else:
+            raise ValueError("address unchanged") from None
+        site.set_keys(_file=SPARK_ENV, _quiet=True, _expected=snapshot[0] if snapshot else "",
+                      SPARK_SERVE_HOST=host)
+
+
+def _pending():
+    from . import version
+    say("! spark %s installed, setup pending -- services may still run. Run spark update again"
+        % version.version())
+    return 1
+
+
 def _converge():
     """bootstrap.sh over the tree. At a terminal it owns the screen (a
     sudo prompt, curl's bar), so no pulse draws over it; captured, it is
     silent, and the pulse shows the wait."""
     from . import site
     if sys.stdout.isatty():
-        return site.apply((), stream=True)
+        return site.apply((), stream=True, updating=True)
     with _pulse():
-        return site.apply((), stream=True)
+        return site.apply((), stream=True, updating=True)
 
 
 def _ready(cfg, unit):
@@ -217,8 +259,14 @@ def _ready(cfg, unit):
             if unit == "check":
                 return True
             if unit == "serve":
-                if wire.health(wire.serve_url() or cfg.loopback_url()) == "ok":
-                    return True
+                host = cfg.own("SPARK_SERVE_HOST", "127.0.0.1")
+                url = "http://%s:%d" % (host, cfg.port)
+                if wire.serve_url() == url and engine.bound_host(cfg) == host and wire.health(url) == "ok":
+                    from . import site
+                    key = wire._read_file(cfg.local_token_file)
+                    if key and site._key_status(host, cfg.port, key) == 200:
+                        return True
+                    break
             elif forge_url() and isinstance(wire.forge_health(forge_url()), dict):
                 return True
         time.sleep(1)
@@ -226,11 +274,11 @@ def _ready(cfg, unit):
     return False
 
 
-def _restart_units(cfg, *, restart=True):
+def _restart_units(cfg, *, restart=True, expected=()):
     """Check or restart each loaded unit on this tree: the engine, the page,
     and on runit spark-check too (runit has no timer: that loop holds the
     old tree and its environment until runsv restarts it)."""
-    from . import engine
+    from . import engine, wire
     if cfg.client or cfg.base_url:
         return 0
     failed = False
@@ -239,15 +287,36 @@ def _restart_units(cfg, *, restart=True):
         if (unit == "serve" and (cfg.service != "auto" or cfg.model_choice == "none")) or (
                 unit == "forge" and (cfg.model_choice == "none" or cfg.forge == "off")):
             continue
-        if engine.service_state(cfg, unit) == "loaded":
-            if restart and not engine.kickstart(cfg, unit, restart=True):
-                failed = True
-                continue
-            if not os.environ.get("SPARK_NO_APPLY") and not _ready(cfg, unit):
-                failed = True
-                continue
-            if restart:
-                say("* the %s restarted" % {"serve": "engine", "forge": "page"}.get(unit, unit))
+        loaded = engine.service_state(cfg, unit) == "loaded"
+        if not loaded and engine.init_shape() == "systemd":
+            from . import lifecycle
+            name = engine.unit_name(unit)
+            # Linked, running on demand: restart without enabling at login.
+            loaded = (lifecycle.owned(name) and not lifecycle.conflict(name)
+                      and engine.unit_state(cfg, unit)[0] == "run")
+        bounce = restart
+        verify = not os.environ.get("SPARK_NO_APPLY")
+        if unit == "serve" and verify and (wire.serve_url() or engine.unit_state(cfg, unit)[0] == "run"):
+            host = cfg.own("SPARK_SERVE_HOST", "127.0.0.1")
+            url = "http://%s:%d" % (host, cfg.port)
+            changed = wire.serve_url() != url or engine.bound_host(cfg) != host
+            bounce = bounce or changed
+            if not loaded and changed and engine.own_pids(cfg):
+                say("! engine address differs -- check spark serve")
+                return 1
+        if not loaded:
+            if unit in expected:
+                say("! cannot confirm %s service -- spark check services" % unit)
+                return 1
+            continue
+        if bounce and not engine.kickstart(cfg, unit, restart=True):
+            failed = True
+            continue
+        if verify and not _ready(cfg, unit):
+            failed = True
+            continue
+        if bounce:
+            say("* the %s restarted" % {"serve": "engine", "forge": "page"}.get(unit, unit))
     return int(failed)
 
 
@@ -275,7 +344,49 @@ def _lock():
     return fd
 
 
+def _finish(moved):
+    from . import check, config, engine, lifecycle
+    try:
+        if moved:
+            _preflight(False)
+        cfg = config.load()
+        expected = set()
+        if not (cfg.client or cfg.base_url or os.environ.get("SPARK_NO_APPLY")):
+            for unit in ("serve", "forge"):
+                if engine.unit_state(cfg, unit)[0] == "run":
+                    expected.add(unit)
+        if _converge():
+            return _pending()
+        cfg = config.load()
+        _voice_pins(cfg)
+        if moved:
+            try:
+                from . import look
+                look.fresh(cfg)
+            except Exception:       # noqa: BLE001 -- derived state, rebuilt at the next look
+                pass
+        _notice()
+        _door()
+        if not (cfg.client or cfg.base_url or os.environ.get("SPARK_NO_APPLY")):
+            lifecycle.check_units(applying=True)
+        stale = not moved and not (cfg.client or cfg.base_url) and _page_is_stale()
+        if stale and engine.service_state(cfg, "forge") != "loaded":
+            say("%s update -- the page runs an older spark, started by hand: "
+                "spark serve off; spark serve on" % MARK)
+        # The page can be this process's parent, so restart it last.
+        if _restart_units(cfg, restart=moved or stale, expected=expected):
+            return _pending()
+    except (ValueError, OSError) as exc:
+        say("! %s" % (exc if isinstance(exc, ValueError) else "cannot read service settings"))
+        return _pending()
+    if not os.environ.get("SPARK_NO_APPLY"):
+        check.refresh()
+    return 0
+
+
 def cmd_update(args):
+    if list(args) == ["--converge"]:
+        return _finish(True)
     dry = False
     for a in args:
         if a in ("-h", "--help"):
@@ -284,29 +395,6 @@ def cmd_update(args):
         if a == "--dry-run":
             dry = True
             continue
-        if a == "--converge":
-            # internal: the post-move half, running in the new tree
-            from . import config
-            rc = _converge()
-            if rc == 0:
-                cfg = config.load()
-                _voice_pins(cfg)
-                # the look file follows the new tree (an awakened machine only)
-                try:
-                    from . import look
-                    look.fresh(cfg)
-                except Exception:       # noqa: BLE001 -- derived state, rebuilt at the next look
-                    pass
-                _notice()
-                _door()
-                # the tree moved under the running units: without a
-                # restart the API keeps serving the OLD code with every
-                # row green. Last, because the page may be this run's own
-                # parent (update under machine): systemd stops the unit's
-                # whole cgroup, this process in it, and the restart it
-                # was asked for happens all the same
-                return _restart_units(cfg)
-            return rc
         say("%s update -- no word %s; spark update -h lists them" % (MARK, a))
         return 2
     moved = False
@@ -324,6 +412,12 @@ def cmd_update(args):
         say("%s update -- the clone is dirty: commit or stash first (git -C %s status)" % (MARK, REPO))
         return 1
 
+    try:
+        _preflight(dry)
+    except (ValueError, OSError) as exc:
+        say("! %s" % (exc if isinstance(exc, ValueError) else "cannot read service settings"))
+        return 1
+
     with _pulse():
         rc, why = _git_said(["fetch", "-q", "--tags", "origin"], timeout=30)
     if rc != 0:
@@ -333,11 +427,11 @@ def cmd_update(args):
     # a fetched tag can land on the sha already cached: drop the version
     # cache so `spark ver` says the release, not <old>+N (the box said
     # 1.2+29 at the very commit v1.3 pointed to)
-    try:
-        from . import STATE_DIR
-        os.unlink(os.path.join(STATE_DIR, "version"))
-    except OSError:
-        pass
+    if not dry:
+        try:
+            os.unlink(os.path.join(STATE_DIR, "version"))
+        except OSError:
+            pass
 
     rc, _ = _git(["symbolic-ref", "-q", "HEAD"])
     if rc == 0:
@@ -407,21 +501,4 @@ def cmd_update(args):
     if moved:
         os.execv(sys.executable, [sys.executable, os.path.join(REPO, "bin", "spark"),
                                   "update", "--converge"])
-    rc = _converge()
-    if rc == 0:
-        # nothing moved, yet the units may run an older tree (a pull by
-        # hand, an update whose restart failed): the page says which
-        # version it runs, and a stale one is restarted like a move
-        from . import config, engine
-        _voice_pins(config.load())
-        _notice()
-        _door()
-        if _page_is_stale():
-            cfg = config.load()
-            if engine.service_state(cfg, "forge") != "loaded":
-                # a page started by hand is nobody's to restart here
-                say("%s update -- the page runs an older spark, started by hand: "
-                    "spark serve off; spark serve on" % MARK)
-            return _restart_units(cfg)  # last: the page may be this run's parent
-        return _restart_units(config.load(), restart=False)
-    return rc
+    return _finish(False)

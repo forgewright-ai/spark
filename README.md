@@ -306,7 +306,8 @@ and file hashes [offline](docs/INSTALL.md#check-a-release-offline).
 ## On this machine
 
 - The engine and page listen on loopback by default. For other
-  machines use the HTTPS page. Before upgrading a server, check
+  machines use the HTTPS page. If an update asks about engine access,
+  choose `local` for this machine or `keep` for the current address. See
   [server upgrades](docs/INSTALL.md#server-upgrades).
 - An ordinary user's token opens that user's chat and store. The admin
   token can run commands on this machine. With passwordless sudo, that

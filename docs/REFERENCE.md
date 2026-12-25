@@ -3732,7 +3732,16 @@ ssh-keygen (openssh). `get` asks for both before it clones.
    tree, at the newest signed tag. Run its render by hand now (`gh
    workflow run` in the repository that renders it), or let its
    six-hourly run pick the tag up. Nothing in this tree publishes it.
-4. Deploy is `spark update` everywhere. A main checkout pulls, and a
+4. `spark update --dry-run` checks the installed server policy before
+   previewing the release. An older updater can move the checkout
+   before the new code checks that policy. A setup failure leaves the
+   checkout in place. Retry `spark update` to check the running engine
+   against the saved address independently of the page version.
+   The check refresh starts after the restarts. If a later proposal
+   fails in `spark do`, the error includes the number of executed steps
+   and the last exit code. Earlier changes remain in place.
+
+   Deploy is `spark update` everywhere. A main checkout pulls, and a
    checkout on a tag moves to the new one. Either way it converges:
    bootstrap.sh, then `spark check`, must both come back clean. `spark
    ver` there prints exactly `spark X.Y` at the tag, and `spark X.Y+N` N

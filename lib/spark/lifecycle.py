@@ -475,6 +475,15 @@ def remember_activation():
     vault.write_private(os.path.join(STATE_DIR, "service-policy"), POLICY, durable=True)
 
 
+class AddressChoice(ValueError):
+    """An old implicit bind is neither permission to share nor to disconnect."""
+
+    def __init__(self, host=""):
+        self.host = host
+        super().__init__("existing engine address needs a choice -- run spark update at a terminal "
+                         "or set SPARK_SERVE_HOST in spark.env to 127.0.0.1 or the current address")
+
+
 def activation(apply, witness=None):
     """Never turn the old auto default into new permission to start."""
     from . import config, engine, site, SPARK_ENV, TOKEN_FILE
@@ -499,11 +508,10 @@ def activation(apply, witness=None):
         if not cfg.own("SPARK_SERVE_HOST") and argv:
             hosts = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--host"]
             if hosts not in (["127.0.0.1"], ["localhost"]):
-                raise ValueError("existing engine address needs a choice -- set SPARK_SERVE_HOST in spark.env "
-                                 "to its exact address or 127.0.0.1 before updating")
+                raise AddressChoice(hosts[0] if len(hosts) == 1 else "")
         active = engine.unit_state(cfg)[0] == "run"
         if active and not cfg.own("SPARK_SERVE_HOST") and not argv:
-            raise ValueError("cannot confirm the running engine address -- set SPARK_SERVE_HOST in spark.env")
+            raise AddressChoice()
         if not active:
             changes["SPARK_SERVICE"] = "none"
     if cfg.own("SPARK_FORGE", "auto") != "off" and engine.unit_state(cfg, "forge")[0] != "run":

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.125
+
+- Updates ask before changing an existing engine address. A retry
+  checks the running engine even with the page off. Setup no longer
+  asks for sudo when the server settings need a decision first.
+- The check follows the restart. If the model returns an invalid
+  step, `spark do` reports how many steps already ran.
+
 ## v1.124
 
 - Debian with openssh-server skipped systemd services. A systemd

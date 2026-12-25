@@ -110,7 +110,7 @@ def _sync_config_dir(path):
         raise _ConfigDirSyncFailed(e) from None
 
 
-def set_keys(_file=None, _quiet=False, _seed=None, **kv):
+def set_keys(_file=None, _quiet=False, _seed=None, _expected=None, **kv):
     """Publish under the file's lock. A supplied template seeds only a
     missing file. With only a template, keep an existing file's bytes
     and make it private. Return True when a file was published."""
@@ -136,6 +136,8 @@ def set_keys(_file=None, _quiet=False, _seed=None, **kv):
                 die("%s: cannot read existing settings -- not saved" % label)
             except UnicodeError:
                 die("%s: existing settings are not UTF-8 -- not saved" % label, 2)
+            if _expected is not None and (snapshot[0] if snapshot else "") != _expected:
+                die("settings changed -- retry spark update")
             if not changes and snapshot is not None:
                 return False             # only seed; preserve existing user choices
             if snapshot is None and _seed is not None:
@@ -197,7 +199,7 @@ def _package_failure(stderr):
             return
 
 
-def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_quiet=False):
+def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_quiet=False, updating=False):
     """Run bootstrap.sh and show the rows that matter for this change.
     stream=True at a terminal hands bootstrap the terminal unfiltered, so
     a model download shows curl's progress bar live; captured output (a
@@ -239,6 +241,10 @@ def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_qui
                     say(line)
     if p.returncode != 0:
         detail = "setup failed; changes may be partly applied" if settings_saved else "setup failed"
+        if updating:
+            if not live and p.stderr:
+                say(p.stderr.strip()[-800:])
+            return 1
         if setup_quiet:
             from .lifecycle import MANAGER_LOST
             if "! spark -- " + MANAGER_LOST in (p.stderr or "").splitlines():
@@ -252,7 +258,7 @@ def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_qui
         else:
             say(prefix + detail + (" (see above)" if live else ":\n" + (p.stderr or p.stdout)[-800:]))
         return 1
-    if not setup_tmp:
+    if not setup_tmp and not updating:
         from . import check
         check.refresh()
     return 0

@@ -159,6 +159,35 @@ lifecycle.main(["activation", "apply"])
             self.assertEqual(update._restart_units(cfg), 1)
 
 
+    def test_retry_binding_independent_of_page(self):
+        from spark import config, engine, update, wire
+        cfg = config.load()
+        old = "192.0.2.7"
+        for page in ("absent", "disabled", "loaded"):
+            with patch.object(engine, "service_state", side_effect=lambda c, u: "loaded" if u == "serve" else page), \
+                    patch.object(engine, "live_args", return_value=["llama-server", "--host", old]), \
+                    patch.object(wire, "serve_url", return_value="http://%s:%d" % (old, cfg.port)), \
+                    patch.object(engine, "kickstart", return_value=False) as start, \
+                    patch.object(update, "_ready", return_value=True), \
+                    patch.dict(os.environ, {"SPARK_NO_APPLY": ""}):
+                self.assertEqual(update._restart_units(cfg, restart=False), 1)
+                start.assert_called_once_with(cfg, "serve", restart=True)
+
+    def test_preview_address_and_defer(self):
+        (self.home / ".local/bin/spark").symlink_to(REPO + "/bin/spark")
+        p = self.call(sys.executable, "-c", """
+import os, sys
+sys.path.insert(0, "lib")
+from spark import engine, update
+engine.unit_state = lambda *_: ("run", 22)
+engine.live_args = lambda *_: ["engine", "--host", "192.0.2.7"]
+sys.exit(update.cmd_update(["--converge"]))
+""", SPARK_NO_APPLY="", SITE_AI_MODEL="none")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("setup pending", p.stdout)
+        self.assertIn("SPARK_SERVE_HOST", p.stdout)
+        self.assertFalse((self.home / ".config/spark/spark.env").exists())
+
     def test_absent_sudo(self):
         from spark import setup
         with patch("subprocess.run", side_effect=FileNotFoundError()):

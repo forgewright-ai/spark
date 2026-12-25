@@ -166,12 +166,12 @@ made() {   # made STEP -- record a root-side change THIS bootstrap made, so
 }
 root_pending() {
     # The root steps this apply would take, named as the dry run's rows
-    # name them: every row that needs root says (sudo). "hostname",
-    # "packages and linger"; empty when none. A dry run that did not
-    # finish names nothing it can vouch for: "a root step", so the ask
-    # still comes first.
-    dry=$(sh "$REPO/bootstrap.sh" --dry-run 2>/dev/null || true)
-    printf '%s\n' "$dry" | tail -1 | grep -qE '^(Nothing to do|[0-9]+ to do)$' || { echo "a root step"; return 0; }
+    # name them. A failed plan needs attention before any password.
+    dry=$(sh "$REPO/bootstrap.sh" --dry-run) || return 1
+    printf '%s\n' "$dry" | tail -1 | grep -qE '^(Nothing to do|[0-9]+ to do)$' || {
+        echo "! setup plan incomplete -- run bootstrap.sh --dry-run" >&2
+        return 1
+    }
     printf '%s\n' "$dry" | awk '$1 == "would" && /[(]sudo/ && !seen[$2]++ { n[++k] = $2 }
         END { for (i = 1; i <= k; i++) printf "%s%s", n[i], (i == k ? "\n" : (i == k - 1 ? " and " : ", ")) }'
 }
@@ -195,7 +195,7 @@ sudo_upfront() {
         sudo -n true 2>/dev/null && return 0    # passwordless, or already cached
         [ -t 0 ] || return 0                    # nobody to ask: let the root step speak
     fi
-    steps=$(root_pending)
+    steps=$(root_pending) || exit 1
     [ -n "$steps" ] || return 0                 # no step needs root: nothing to ask
     if ! command -v sudo >/dev/null 2>&1; then
         echo "! sudo is needed for $steps, and there is none here -- nothing changed" >&2
@@ -913,6 +913,12 @@ else
                 state=$(lifecycle state "$unit")
                 en=${state% *}; active=${state#* }
                 if [ "$wanted" = 1 ]; then
+                    # A manually started linked unit has no permission
+                    # to start at login. Keep its existing activation.
+                    if [ "$active" = active ] && [ "$unit" != spark-check.timer ]; then
+                        ok "$label" "$en, active"
+                        return 0
+                    fi
                     if [ "$en" != enabled ]; then
                         need "$label" "systemctl --user enable --now $unit" || return 0
                         systemctl --user enable --now "$unit"

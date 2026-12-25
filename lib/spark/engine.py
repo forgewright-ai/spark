@@ -672,6 +672,65 @@ def _loopback(addr):
     return addr.startswith(("127.", "[::1]", "[::ffff:127."))
 
 
+def _sockets(pids):
+    inodes = set()
+    for pid in pids:
+        try:
+            fds = os.listdir("/proc/%d/fd" % pid)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                inodes.add(link[8:-1])
+    return inodes
+
+
+def listening(pid, host, port):
+    """Verify the kernel listener before using the owner's local key.
+    A second bind on this port could be the displaced listener. Never
+    connect back to a formerly local address to find out."""
+    want = "%s:%d" % ("127.0.0.1" if host == "localhost" else host, port)
+    if IS_MAC:
+        rc, out = run(["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-Fpn"])
+        return rc == 0 and out.splitlines() == ["p%d" % pid, "n" + want]
+    inodes = _sockets([pid])
+    found = False
+    for table in ("tcp", "tcp6"):
+        try:
+            with open("/proc/net/" + table, encoding="ascii") as f:
+                for line in f:
+                    fields = line.split()
+                    if len(fields) < 10 or fields[3] != "0A" or int(fields[1].split(":")[1], 16) != port:
+                        continue
+                    if fields[9] not in inodes or _hex_addr(fields[1]) != want:
+                        return False
+                    found = True
+        except FileNotFoundError:
+            if table == "tcp":
+                return False
+        except (OSError, ValueError, IndexError):
+            return False
+    return found
+
+
+def bound_host(cfg):
+    """Only an unambiguous, locally owned live bind can be kept."""
+    from . import bind_check, own_address
+    argv = live_args(cfg) or []
+    hosts = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--host"]
+    if len(hosts) != 1 or any(a.startswith("--host=") for a in argv):
+        return ""
+    host = hosts[0]
+    if host != "localhost" and (not own_address(host) or bind_check(host)[0] == "refuse"):
+        return ""
+    mine = own_pids(cfg)
+    return host if len(mine) == 1 and listening(mine[0], host, cfg.port) else ""
+
+
 def outbound(pids, loopback=False):
     """The established TCP connections those processes hold, the other
     end as "ip:port" each, loopback left out unless asked (a test's own
@@ -687,19 +746,7 @@ def outbound(pids, loopback=False):
             if line.startswith("n") and "->" in line:
                 found.add(line[1:].split("->", 1)[1])
     else:
-        inodes = set()
-        for pid in pids:
-            try:
-                fds = os.listdir("/proc/%d/fd" % pid)
-            except OSError:
-                continue
-            for fd in fds:
-                try:
-                    link = os.readlink("/proc/%d/fd/%s" % (pid, fd))
-                except OSError:
-                    continue
-                if link.startswith("socket:[") and link.endswith("]"):
-                    inodes.add(link[8:-1])
+        inodes = _sockets(pids)
         for name in ("tcp", "tcp6"):
             try:
                 with open("/proc/net/" + name, encoding="ascii", errors="replace") as f:
