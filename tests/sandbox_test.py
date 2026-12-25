@@ -1180,6 +1180,70 @@ def test_seccomp():
 
 
 # ------------------------------------------------------------------ the copy mode (#155)
+def test_reopen_copy():
+    root = project({"kept": "mine"})
+    for action in ("accept", "discard"):
+        run = sandbox.new_run(root, "", platform="copy", keep=True)
+        src = sandbox._copy_dir(run)
+        os.remove(os.path.join(src, "kept"))
+        put(src, action, "pending")
+        sandbox.mark(run, "waiting")
+        sandbox.release(run)
+        # v1.109 through v1.125 recorded these seven fields.
+        old = {k: run[k] for k in ("id", "thread", "cwd", "start", "os", "state", "keep")}
+        sandbox._write_private(os.path.join(run["dir"], "meta.json"), json.dumps(old).encode())
+        check("copy recovery: visible after exit", any(r["id"] == run["id"] for r in sandbox.runs()))
+        box = sandbox.claim(run["id"])
+        if action == "accept":
+            pending = sandbox.changes(box)
+            check("copy recovery: keep survives reload", by_path(pending)["kept"]["status"] == "refused")
+            sandbox.apply(box, pending)
+            check("copy recovery: approved bytes only", read(os.path.join(root, action)) == "pending"
+                  and read(os.path.join(root, "kept")) == "mine" and gone(box))
+        else:
+            sandbox.discard(box)
+            check("copy recovery: discard", gone(box) and not os.path.exists(os.path.join(root, action)))
+
+
+def test_replaced_project():
+    root, run, src = linux_run({}, {"pending": "new"})
+    os.rename(root, root + ".old")
+    os.mkdir(root)
+    refused("replaced project: no write to a new directory", lambda: sandbox.apply(run), "project directory")
+    check("replaced project: the new directory stays empty and the copy waits",
+          not os.listdir(root) and read(os.path.join(src, "pending")) == "new")
+    sandbox.discard(run)
+
+
+def test_invalid_copy():
+    root = project({"kept": "mine"})
+    run = sandbox.new_run(root, "t", platform="copy", keep=True)
+    sandbox.mark(run, "waiting")
+    sandbox.release(run)
+    meta = os.path.join(run["dir"], "meta.json")
+    original = json.loads(read(meta))
+    for bad in ({"cwd": ".."}, {"cwd": "/"}, {"start": True}, {"start": -1}, {"keep": 1},
+                {"thread": []}, {"os": "linux"}):
+        sandbox._write_private(meta, json.dumps(dict(original, **bad)).encode())
+        refused("copy recovery: invalid metadata %s" % bad, lambda: sandbox.load(run["id"]), "record")
+    sandbox._write_private(meta, json.dumps(original).encode())
+    man = os.path.join(run["dir"], "manifest.json")
+    saved = read(man)
+    for bad in ([], {"../bad": ["file", 1, 2, 420, 3]}, {"kept": []}, {"kept": ["file", 1, 2, 420, True]}):
+        sandbox._write_private(man, json.dumps(bad).encode())
+        refused("copy recovery: invalid manifest", lambda: sandbox.changes(run), "manifest")
+    os.unlink(man)
+    os.symlink(put(root, "foreign", saved), man)
+    refused("copy recovery: manifest link", lambda: sandbox.changes(run), "manifest")
+    sandbox._write_private(man, saved.encode())
+    src = sandbox._copy_dir(run)
+    os.rename(src, src + ".saved")
+    os.symlink(root, src)
+    refused("copy recovery: redirected source", lambda: sandbox.apply(run), "copy")
+    check("copy recovery: no edits or lost records", read(os.path.join(root, "kept")) == "mine"
+          and os.path.exists(meta))
+
+
 def test_copy_mode():
     """bwrap before 0.11 has no overlay: the project is copied into the
     run and bound over itself. The review reads the copy against the
@@ -1725,7 +1789,7 @@ def main():
               test_reviewed, test_lock_refused, test_conflict_refused, test_git, test_gitfile_bypass,
               test_git_shapes, test_symlink_redirect, test_discard_mode000, test_run_lock, test_cap_lock,
               test_detach_lock, test_records, test_ids, test_home_and_root, test_waiting_cap,
-              test_step_linux_shape, test_seccomp, test_copy_mode, test_lost_keep, test_step_mac_shape, test_mac_manifest, test_check_row, test_real)
+              test_step_linux_shape, test_seccomp, test_reopen_copy, test_replaced_project, test_invalid_copy, test_copy_mode, test_lost_keep, test_step_mac_shape, test_mac_manifest, test_check_row, test_real)
     for t in ((test_real,) if args.real_only else tests):
         PHASE = "fixtures"
         try:

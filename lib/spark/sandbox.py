@@ -213,7 +213,7 @@ ID_SHAPE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 # what meta.json may hold: numbers and names, never the goal's words.
 # `keep`: the goal asked for no deletion, so what the copy lost is
 # refused in the review (lost, KEPT)
-META_FIELDS = ("id", "thread", "cwd", "start", "os", "state", "keep")
+META_FIELDS = ("id", "thread", "cwd", "start", "os", "state", "keep", "project")
 # A run that keeps (its goal asked for no deletion): what the copy lost
 # against the project never applies, however the run is applied (the
 # review, --accept, a program's accept). Lost is a file, a link or a
@@ -550,7 +550,7 @@ def _rmtree(path):
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _walk(root, cap=None, seconds=None):
+def _walk(root, cap=None, seconds=None, *, strict=False):
     """{rel: lstat} of everything under root, never following a link.
     Over `cap` entries or `seconds` it refuses (the persona.blast bound)."""
     out = {}
@@ -561,6 +561,8 @@ def _walk(root, cap=None, seconds=None):
         try:
             it = os.scandir(os.path.join(root, rel) if rel else root)
         except OSError:
+            if strict:
+                raise
             continue
         with it:
             for e in it:
@@ -568,6 +570,8 @@ def _walk(root, cap=None, seconds=None):
                 try:
                     st = e.stat(follow_symlinks=False)
                 except OSError:
+                    if strict:
+                        raise
                     continue
                 out[r] = st
                 if stat.S_ISDIR(st.st_mode):
@@ -681,20 +685,55 @@ def _save(run):
     _write_private(os.path.join(run["dir"], "meta.json"), json.dumps(meta, sort_keys=True).encode())
 
 
+def _record(path):
+    """Only read a private regular file inside the run, never a link or a pipe."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+            raise ValueError
+        return json.load(f)
+
+
+def _directory(path):
+    st = _lstat(path)
+    return st is not None and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+
+
 def load(rid):
     """The run with this id, its lock not taken -- the id's shape is
     checked before any path is built from it."""
-    if not isinstance(rid, str) or not ID_SHAPE.match(rid):
+    if not isinstance(rid, str) or not ID_SHAPE.fullmatch(rid):
         raise SandboxError("that is not a sandboxed run's id -- spark do --review lists them")
     d = _run_dir(rid)
-    try:
-        with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
-            meta = json.load(f)
-    except (OSError, ValueError):
+    if not os.path.lexists(d):
         raise SandboxError(NO_RUN % rid)
-    if not isinstance(meta, dict) or meta.get("id") != rid or meta.get("state") not in STATES \
-            or meta.get("os") not in ("linux", "macos"):
-        raise SandboxError("run %s's record does not read -- spark do --discard %s" % (rid, rid))
+    try:
+        if not _directory(RUNS_DIR) or not _directory(d) or os.lstat(d).st_mode & 0o077:
+            raise ValueError
+        meta = _record(os.path.join(d, "meta.json"))
+        if not isinstance(meta, dict):
+            raise ValueError
+        cwd, start, platform = meta.get("cwd"), meta.get("start"), meta.get("os")
+        if (meta.get("id") != rid or meta.get("state") not in STATES or platform not in ("linux", "macos", "copy")
+                or not isinstance(meta.get("thread"), str) or type(start) is not int or not 0 < start < 1 << 63
+                or not isinstance(cwd, str) or not os.path.isabs(cwd) or os.path.realpath(cwd) != cwd
+                or _inside(os.path.realpath(d), cwd) or type(meta.get("keep", False)) is not bool):
+            raise ValueError
+        project = meta.get("project")
+        if project is not None and (not isinstance(project, list) or len(project) != 2
+                                    or not all(type(i) is int for i in project)):
+            raise ValueError
+        if platform == "copy":
+            # Copy mode arrived after keep. A missing guard is not consent.
+            if ("keep" not in meta or os.path.lexists(os.path.join(d, "up"))
+                    or os.path.lexists(os.path.join(d, "clone"))
+                    or (meta["state"] != "running" and not _directory(os.path.join(d, "copy")))):
+                raise ValueError
+        elif os.path.lexists(os.path.join(d, "copy")):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        raise SandboxError("run %s's record does not read" % rid) from None
     run = {k: meta.get(k) for k in META_FIELDS}
     run["keep"] = meta.get("keep") is True        # a record from before v1.101 has none
     run["dir"] = d
@@ -810,8 +849,9 @@ def new_run(cwd, thread, platform=None, keep=False):
             except FileExistsError:
                 continue
         os.chmod(d, 0o700)
+        project = os.stat(cwd)
         run = {"id": rid, "thread": thread or "", "cwd": cwd, "start": 0, "os": plat, "state": "running", "dir": d,
-               "keep": bool(keep)}
+               "keep": bool(keep), "project": [project.st_dev, project.st_ino]}
         try:
             fd = _open_lock(os.path.join(d, RUN_LOCK))
             run["lock"] = fd
@@ -1390,10 +1430,17 @@ def _probe_mac(key):
 # ------------------------------------------------------------------ changes
 def _manifest(run):
     try:
-        with open(os.path.join(run["dir"], "manifest.json"), encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        raise SandboxError("run %s's manifest does not read -- spark do --discard %s" % (run["id"], run["id"]))
+        man = _record(os.path.join(run["dir"], "manifest.json"))
+        if not isinstance(man, dict) or len(man) > SANDBOX_MAX_ENTRIES:
+            raise ValueError
+        for path, row in man.items():
+            if (any(p in ("", ".", "..") or "\0" in p for p in path.split("/"))
+                    or not isinstance(row, list) or len(row) != 5 or row[0] not in ("dir", "file", "link", "other")
+                    or not all(type(n) is int for n in row[1:]) or row[1] < 0 or not 0 <= row[3] <= 0o7777):
+                raise ValueError
+        return man
+    except (OSError, ValueError, RecursionError):
+        raise SandboxError("run %s's manifest does not read" % run["id"]) from None
 
 
 def _src_root(run):
@@ -1449,7 +1496,13 @@ def _clone_raw(run):
     lower as it is now."""
     man = _manifest(run)
     clone, low = _copy_dir(run), run["cwd"]
-    now = _walk(clone, SANDBOX_MAX_ENTRIES * 2, SANDBOX_LIST_SECONDS * 3)
+    # An unreadable subtree must never turn into a list of deletions.
+    try:
+        if not _directory(clone):
+            raise OSError
+        now = _walk(clone, SANDBOX_MAX_ENTRIES * 2, SANDBOX_LIST_SECONDS * 3, strict=True)
+    except OSError:
+        raise SandboxError("the run's copy does not open -- nothing applied") from None
     raw = []
     for r, st in now.items():
         m = man.get(r)
@@ -1690,6 +1743,12 @@ def _budget(entries):
             e["reason"] = e["reason"] + "; " + TOO_LARGE if e["reason"] else TOO_LARGE
 
 
+def _check_project(run, st):
+    if (st is None or not stat.S_ISDIR(st.st_mode) or os.path.realpath(run["cwd"]) != run["cwd"]
+            or (run.get("project") and run["project"] != [st.st_dev, st.st_ino])):
+        raise SandboxError("the project directory changed -- nothing applied")
+
+
 def changes(run):
     """The review: entries sorted by path, each {path, status, kind, old,
     new, mode_old, mode_new, exec_added, reason, sha, control, git};
@@ -1698,6 +1757,9 @@ def changes(run):
     None for a delete or a directory); control says the name or the text
     holds a VISIBLE character; git names the git directory an item is in.
     Every git item is its own entry."""
+    _check_project(run, _lstat(run["cwd"]))
+    if not _directory(_src_root(run)):
+        raise SandboxError("the run's copy does not open -- nothing applied")
     raw = _clone_raw(run) if _copy_dir(run) else _upper_raw(os.path.join(run["dir"], "up"), run["cwd"])
     raw.sort(key=lambda t: t[0].split("/"))
     entries = []
@@ -2124,6 +2186,7 @@ def _apply(run, reviewed):
         return 1
 
     try:
+        _check_project(run, os.fstat(root_fd))
         try:
             src_fd = os.open(_src_root(run), _DIR_FLAGS)
         except OSError as err:
