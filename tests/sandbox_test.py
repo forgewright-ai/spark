@@ -534,6 +534,24 @@ def test_apply_copy_missing():
     sandbox.discard(run)
 
 
+def test_incomplete_review():
+    for operation in (sandbox.changes, sandbox.apply):
+        root, run, up = linux_run({"d/original": "mine"}, {"d/pending": "new"})
+        ls = os.listdir
+
+        def deny(path):
+            if path == os.path.join(up, "d"):
+                raise PermissionError(errno.EACCES, "denied")
+            return ls(path)
+
+        with patch.object(os, "listdir", side_effect=deny):
+            refused("overlay: unreadable subtree stops " + operation.__name__, lambda: operation(run), "nothing applied")
+        check("overlay: retain unseen bytes", os.path.isfile(os.path.join(up, "d/pending"))
+              and not os.path.exists(os.path.join(root, "d/pending")))
+        if not gone(run):
+            sandbox.discard(run)
+
+
 def _delete_mark(path):
     """A whiteout at `path`: the overlay's char device 0/0, or the xattr
     kind where a user cannot mknod. False where neither can be made."""
@@ -616,9 +634,12 @@ def test_apply_delete_retry_linux():
 
 
 def test_proven_delete_retry():
-    for change in ("retry", "new child", "link", "edit", "replacement", "directory", "metadata"):
-        root, run, src = manifest_run({"tree/sub/a": "a", "tree/sub/b": "b"}, {"new": "pending"}, ["tree"])
-        path = os.path.join(root, "tree/sub/b")
+    for change in ("retry", "type change", "new child", "link", "edit", "replacement", "directory", "metadata"):
+        parent = "tree" if change == "type change" else "tree/sub"
+        root, run, src = manifest_run({parent + "/a": "a", parent + "/b": "b"}, {"new": "pending"}, ["tree"])
+        if change == "type change":
+            put(src, "tree", "replacement")
+        path = os.path.join(root, parent, "b")
         start = run["start"]
         unlink = os.unlink
 
@@ -629,9 +650,14 @@ def test_proven_delete_retry():
 
         with patch.object(os, "unlink", side_effect=stop):
             refused("tree: a denied child stops this apply", lambda: sandbox.apply(run), "delete")
-        check("tree: only a prefix removed", os.path.isfile(path) and not os.path.exists(os.path.join(root, "tree/sub/a")))
+        check("tree: only a prefix removed", os.path.isfile(path) and not os.path.exists(os.path.join(root, parent, "a")))
         sandbox.release(run)
         box = sandbox.claim(run["id"])
+        if change == "type change":
+            n, _ = sandbox.apply(box, sandbox.changes(box))
+            check("tree: one proof covers the delete part of a type change", n == 3 and gone(box)
+                  and read(os.path.join(root, "tree")) == "replacement")
+            continue
         if change == "retry":
             n, _ = sandbox.apply(box, sandbox.changes(box))
             check("tree: verified retry uses the original start", box["start"] == start and n == 2 and gone(box)
@@ -1390,7 +1416,8 @@ def test_invalid_copy():
     sandbox._write_private(meta, json.dumps(original).encode())
     man = os.path.join(run["dir"], "manifest.json")
     saved = read(man)
-    for bad in ([], {"../bad": ["file", 1, 2, 420, 3]}, {"kept": []}, {"kept": ["file", 1, 2, 420, True]}):
+    for bad in ([], {"../bad": ["file", 1, 2, 420, 3]}, {"kept": []}, {"kept": ["file", 1, 2, 420, True]},
+                {"missing/child": ["file", 1, 2, 420, 3]}):
         sandbox._write_private(man, json.dumps(bad).encode())
         refused("copy recovery: invalid manifest", lambda: sandbox.changes(run), "manifest")
     os.unlink(man)
@@ -1945,7 +1972,7 @@ def main():
     args = parser.parse_args()
     tests = (test_required_capability, test_upper_walk, test_visible, test_whiteout_and_opaque, test_overlay_marks, test_review_max,
               test_apply, test_selective_review, test_review_group, test_apply_stage_failure, test_apply_place_retry, test_apply_delete_retry,
-              test_apply_copy_missing, test_apply_delete_retry_linux, test_apply_partial_delete_conflict, test_proven_delete_retry, test_interrupted_delete, test_concurrent_apply, test_apply_retry_conflict, test_apply_exclusions_and_output, test_unapplied_visible,
+              test_apply_copy_missing, test_incomplete_review, test_apply_delete_retry_linux, test_apply_partial_delete_conflict, test_proven_delete_retry, test_interrupted_delete, test_concurrent_apply, test_apply_retry_conflict, test_apply_exclusions_and_output, test_unapplied_visible,
               test_apply_create_and_mode_retry, test_apply_failure_record, test_apply_hash_failure,
               test_reviewed, test_lock_refused, test_conflict_refused, test_git, test_gitfile_bypass,
               test_git_shapes, test_symlink_redirect, test_discard_mode000, test_run_lock, test_cap_lock,

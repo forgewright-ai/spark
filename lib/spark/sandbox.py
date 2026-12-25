@@ -505,12 +505,14 @@ def _lower(low, rel):
     through a link (it would be some other place's file)."""
     parts = rel.split("/")
     p = low
-    for part in parts[:-1]:
-        p = os.path.join(p, part)
-        st = _lstat(p)
-        if st is None or not stat.S_ISDIR(st.st_mode):
-            return None
-    return _lstat(os.path.join(low, rel))
+    try:
+        for part in parts[:-1]:
+            p = os.path.join(p, part)
+            if not stat.S_ISDIR(os.lstat(p).st_mode):
+                return None
+        return os.lstat(os.path.join(low, rel))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
 
 def _kind(st):
@@ -1442,6 +1444,10 @@ def _manifest(run):
                     or not isinstance(row, list) or len(row) != 5 or row[0] not in ("dir", "file", "link", "other")
                     or not all(type(n) is int for n in row[1:]) or row[1] < 0 or not 0 <= row[3] <= 0o7777):
                 raise ValueError
+        for path in man:
+            parent = os.path.dirname(path)
+            if parent and (parent not in man or man[parent][0] != "dir"):
+                raise ValueError
         return man
     except (OSError, ValueError, RecursionError):
         raise SandboxError("run %s's manifest does not read" % run["id"]) from None
@@ -1466,16 +1472,11 @@ def _upper_raw(up, low):
     while stack:
         rel = stack.pop()
         udir = os.path.join(up, rel) if rel else up
-        try:
-            names = os.listdir(udir)
-        except OSError:
-            continue
+        names = os.listdir(udir)
         for n in names:
             r = rel + "/" + n if rel else n
             p = os.path.join(up, r)
-            st = _lstat(p)
-            if st is None:
-                continue
+            st = os.lstat(p)
             old = _lower(low, r)
             if _is_whiteout(p, st):
                 if old is not None:
@@ -1486,7 +1487,7 @@ def _upper_raw(up, low):
                 stack.append(r)
         if rel and _xattr(udir, OPAQUE_XATTR) == OPAQUE_VALUE:
             ldir = os.path.join(low, rel)
-            lst = _lstat(ldir)
+            lst = _lower(low, rel)
             if lst is not None and stat.S_ISDIR(lst.st_mode):
                 for n in os.listdir(ldir):
                     if n not in names:
@@ -1764,11 +1765,14 @@ def changes(run):
     _check_project(run, _lstat(run["cwd"]))
     if not _directory(_src_root(run)):
         raise SandboxError("the run's copy does not open -- nothing applied")
-    raw = _clone_raw(run) if _copy_dir(run) else _upper_raw(os.path.join(run["dir"], "up"), run["cwd"])
-    raw.sort(key=lambda t: t[0].split("/"))
-    entries = []
-    for r, st, old in raw:
-        entries.extend(_classify(run, r, st, old))
+    try:
+        raw = _clone_raw(run) if _copy_dir(run) else _upper_raw(os.path.join(run["dir"], "up"), run["cwd"])
+        raw.sort(key=lambda t: t[0].split("/"))
+        entries = []
+        for r, st, old in raw:
+            entries.extend(_classify(run, r, st, old))
+    except OSError as err:
+        raise SandboxError("cannot read all changes (%s) -- nothing applied" % err.strerror) from err
     # a deleted directory speaks for everything under it (an opaque one's
     # children, a type change's)
     gone = [e["path"] for e in entries if e["status"] == "deleted" and e["kind"] == "dir"]
@@ -2246,8 +2250,15 @@ def _conflicts(run, flat, trees):
     for e in flat:
         if e["status"] in ("held", "refused"):
             continue
+        # A type change has two entries. The deletion already checked
+        # the entire old tree, and placement requires an absent target.
+        if e["before"] is None and e["path"] in trees:
+            continue
         low = os.path.join(run["cwd"], e["path"])
-        st = _lower(run["cwd"], e["path"])
+        try:
+            st = _lower(run["cwd"], e["path"])
+        except OSError as err:
+            raise SandboxError("cannot inspect %s -- nothing applied" % visible(e["path"])) from err
         if st is None:
             continue
         if e["kind"] == "dir" and e["status"] != "deleted":
