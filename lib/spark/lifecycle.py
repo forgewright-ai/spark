@@ -3,12 +3,13 @@
 import hashlib
 import json
 import os
+import plistlib
 import pwd
 import stat
 import sys
 from pathlib import Path
 
-from . import BIN_DIR, CONFIG_DIR, HOME, IS_MAC, REPO, STATE_DIR, init_shape, say, vault
+from . import BIN_DIR, CONFIG_DIR, HOME, IS_MAC, REPO, STATE_DIR, init_shape, run, say, vault
 
 POLICY = b"local-v1\n"
 UNITS = ("spark-serve.service", "spark-forge.service", "spark-check.timer", "spark-check.service")
@@ -27,6 +28,19 @@ def owned(name):
     return linked(USER / name, unit_source(name)) and unit_source(name).is_file()
 
 
+def unit_trees():
+    runtime = Path("/run/user/%d" % os.getuid())
+    return {USER, Path(os.environ.get("XDG_CONFIG_HOME") or Path(HOME, ".config"), "systemd/user"),
+            runtime / "systemd/user", Path(os.environ.get("XDG_RUNTIME_DIR") or runtime, "systemd/user")}
+
+
+def scheduled(name):
+    # disable can remove a primary link before the manager stops the
+    # service. Even a dangling enablement link must survive for recovery.
+    return any((root != USER and os.path.lexists(root / name)) or any(root.glob("*.wants/" + name))
+               for root in unit_trees())
+
+
 def conflict(name, *, manager=True):
     """An exact link alone cannot authorize a shadowed or overridden unit."""
     path = USER / name
@@ -36,8 +50,7 @@ def conflict(name, *, manager=True):
     # the unit itself and the target specified by its Install section belong here.
     target = {"spark-serve.service": "default.target", "spark-forge.service": "default.target",
               "spark-check.timer": "timers.target"}.get(name)
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "systemd/user")
-    for root in (USER, runtime):
+    for root in unit_trees():
         if root.is_symlink() or os.path.lexists(root / (name + ".d")):
             return True
         if not root.is_dir():
@@ -46,9 +59,12 @@ def conflict(name, *, manager=True):
         for link in root.rglob("*"):
             # enable --runtime also creates a direct link in the runtime
             # tree to the same installed fragment (not an arbitrary alias).
-            if link == path or (link == runtime / name and owned(name) and linked(link, unit_source(name))):
+            if link == path or (link == root / name and linked(link, unit_source(name))):
                 continue
-            if link.name == name or (link.is_symlink() and os.path.realpath(link) == str(unit_source(name))):
+            # systemctl disable also follows the basename of the immediate
+            # target, even when that target is an unrelated ordinary file.
+            if link.name == name or (link.is_symlink() and (
+                    Path(os.readlink(link)).name == name or os.path.realpath(link) == str(unit_source(name)))):
                 if link != wanted or not link.is_symlink() or os.path.realpath(link) != str(unit_source(name)):
                     return True
             if link.is_symlink() and link.name.endswith((".wants", ".requires")) and (link / name).exists():
@@ -64,9 +80,14 @@ def conflict(name, *, manager=True):
                 return True
         if rc and sysctl(["show-environment"], timeout=5)[0] == 0:
             # A manager that cannot inspect a named, installed unit is unsafe.
-            return (owned(name) or sysctl(["is-enabled", name], timeout=5)[1].strip() in ("enabled", "enabled-runtime")
+            return (owned(name) or scheduled(name) or sysctl(["is-enabled", name], timeout=5)[1].strip() in ("enabled", "enabled-runtime")
                     or sysctl(["is-active", name], timeout=5)[1].strip() in ("active", "activating"))
     return False
+
+
+def offline():
+    if any(scheduled(name) for name in UNITS):
+        raise ValueError("user manager unavailable -- sign in and retry")
 
 
 def check_units():
@@ -75,44 +96,93 @@ def check_units():
         for name in UNITS:
             if conflict(name):
                 raise ValueError("unrecognized user unit %s -- inspect it before continuing" % name)
-            if owned(name):
+            if owned(name) or scheduled(name):
                 if sysctl(["show-environment"], timeout=5)[0] == 0:
                     unit_state(name)
-                elif any(USER.glob("*.wants/" + name)):
-                    raise ValueError("user manager unavailable -- sign in and retry")
+                else:
+                    offline()
     elif IS_MAC:
-        for unit in ("check", "serve", "forge"):
-            name = "spark.%s.plist" % unit
-            source = Path(CONFIG_DIR, "launchd", name)
-            agent = Path(HOME, "Library/LaunchAgents", name)
-            daemon = Path("/Library/LaunchDaemons", name)
-            for p in (source, agent, daemon):
-                if not os.path.lexists(p):
-                    continue
-                import plistlib
-                try:
-                    with p.open("rb") as f:
-                        info = plistlib.load(f)
-                    args = info.get("ProgramArguments", [])
-                    mode = "--porcelain" if unit == "check" else "--foreground"
-                    if (not p.parent.is_symlink() and not p.is_symlink() and info.get("Label") == "spark." + unit
-                            and args == [str(Path(BIN_DIR, "spark")), unit, mode]
-                            and "Program" not in info):
-                        continue
-                except (OSError, ValueError, plistlib.InvalidFileException):
-                    pass
-                raise ValueError("unrecognized launchd file %s -- inspect it first" % name)
-            from . import run
-            for domain, path in (("gui/%d" % os.getuid(), agent), ("system", daemon)):
-                rc, out = run(["launchctl", "print", domain + "/spark." + unit], timeout=5)
-                matches = any(line.strip() == "path = " + str(path) for line in out.splitlines())
-                if rc == 0 and (not path.is_file() or not matches):
-                    raise ValueError("unrecognized launchd job -- inspect spark." + unit)
+        for name in ("spark.check", "spark.serve", "spark.forge"):
+            for domain, path in jobs(name):
+                job_loaded(name, domain, path)
     else:
         user = pwd.getpwuid(os.getuid()).pw_name
         check_supervisor(Path(os.environ.get("SPARK_ETC_SV") or "/etc/sv", "runsvdir-" + user))
         for base in {Path(CONFIG_DIR), Path(HOME, ".config/spark")}:
             check_runit(base / "sv")
+
+
+DAEMONS = Path("/Library/LaunchDaemons")
+
+
+def jobs(name):
+    if name not in ("spark.check", "spark.serve", "spark.forge"):
+        raise ValueError("unknown launchd job")
+    plist = name + ".plist"
+    template = Path(REPO, "templates/.config/spark/launchd", plist)
+    prefix = os.environ.get("HOMEBREW_PREFIX") or run(["brew", "--prefix"])[1].strip() or "/usr/local"
+    expected = render(template).replace(b"@BREW_PREFIX@", os.fsencode(prefix))
+    agent = Path(HOME, "Library/LaunchAgents", plist)
+    daemon = DAEMONS / plist
+    for path in (Path(CONFIG_DIR, "launchd", plist), agent, daemon):
+        if not os.path.lexists(path):
+            continue
+        if not path.parent.is_symlink() and not path.is_symlink() and path.is_file():
+            if path != daemon:
+                if path.read_bytes() == expected:
+                    continue
+            else:
+                # plutil reserializes the template when adding UserName.
+                try:
+                    want = plistlib.loads(expected)
+                    want["UserName"] = pwd.getpwuid(os.getuid()).pw_name
+                    if plistlib.dumps(plistlib.loads(path.read_bytes())) == plistlib.dumps(want):
+                        continue
+                except (ValueError, TypeError, plistlib.InvalidFileException):
+                    pass
+        raise ValueError("unrecognized launchd file -- inspect " + str(path))
+    return (("gui/%d" % os.getuid(), agent), ("system", daemon))
+
+
+def job_loaded(name, domain, path, *, strict=False):
+    target = domain + "/" + name
+    rc, out = run(["launchctl", "print", target])
+    if rc == 0:
+        if path.is_file() and any(line.strip() == "path = " + str(path) for line in out.splitlines()):
+            return True
+        raise ValueError("unrecognized launchd job -- inspect " + target)
+    # launchctl's service-not-found status. No GUI session on a new
+    # headless install is harmless, but not evidence of a successful stop.
+    if rc != 113 and (strict or path.exists() or os.path.lexists(Path(STATE_DIR, "spark.backup.json"))):
+        raise ValueError("cannot confirm launchd state -- inspect " + target)
+    return False
+
+
+def detach_jobs(name, dry=False, scope="both"):
+    found = False
+    for domain, path in jobs(name):
+        system = domain == "system"
+        if scope != "both" and system != (scope == "system"):
+            continue
+        loaded = job_loaded(name, domain, path)
+        if not path.exists():
+            continue
+        found = True
+        if dry:
+            continue
+        target = domain + "/" + name
+        root = ["sudo"] if system and os.getuid() else []
+        if loaded:
+            if run(root + ["launchctl", "bootout", target], timeout=30)[0] or job_loaded(
+                    name, domain, path, strict=True):
+                raise ValueError("cannot confirm unload -- inspect " + target)
+        jobs(name)  # recheck the render before removal
+        if root:
+            if run(root + ["rm", "-f", str(path)], timeout=30)[0] or os.path.lexists(path):
+                raise ValueError("cannot remove " + str(path))
+        else:
+            path.unlink()
+    return found
 
 
 def render(template):
@@ -219,7 +289,7 @@ def verify_stopped(name):
     en, active = unit_state(name)
     if active not in ("inactive", "failed"):
         raise ValueError("still running -- inspect " + name)
-    if en in ("enabled", "enabled-runtime"):
+    if en in ("enabled", "enabled-runtime") or scheduled(name):
         raise ValueError("stopped but still enabled -- inspect " + name)
 
 
@@ -235,19 +305,35 @@ def detach(name, dry=False):
     """Stop only an owned unit. Leave its link intact on a manager error."""
     from .engine import sysctl
     link = USER / name
-    if not owned(name):
-        return False
+    if not owned(name) and not scheduled(name):
+        # A loaded timer can outlive even the last link. Never give its
+        # command path back to another tool until absence is established.
+        if not os.path.lexists(Path(STATE_DIR, "spark.backup.json")):
+            return False
+        if sysctl(["show-environment"])[0]:
+            if os.path.isdir("/run/systemd/system"):
+                raise ValueError("user manager unavailable -- sign in and retry")
+            return False
+        en, active = unit_state(name)
+        if active in ("inactive", "failed") and en not in ("enabled", "enabled-runtime"):
+            return False
+        raise ValueError("missing unit link -- inspect %s and run install.sh before retrying" % name)
     if conflict(name):
         raise ValueError("unrecognized unit -- inspect " + name)
     if dry:
         return True
     if sysctl(["show-environment"])[0]:
-        if (any(USER.glob("*.wants/" + name)) or os.path.isdir("/run/systemd/system")
+        if (scheduled(name) or os.path.isdir("/run/systemd/system")
                 or os.path.lexists(Path(STATE_DIR, "spark.backup.json"))):
             raise ValueError("user manager unavailable -- sign in and retry")
         # A container without a booted manager or an enabled unit.
         link.unlink()
         return True
+    if not owned(name):
+        # A validated secondary link points straight into this installation.
+        restore_unit_link(name)
+        if sysctl(["daemon-reload"], timeout=30)[0]:
+            raise ValueError("cannot reload user manager for " + name)
     disable(name)
     if owned(name):
         link.unlink()
@@ -329,6 +415,10 @@ def main(args):
             print(*unit_state(args[1]))
         elif args[0] == "disable":
             disable(args[1])
+        elif args[0] == "unload":
+            detach_jobs(args[1], scope=args[2])
+        elif args[0] == "offline":
+            offline()
         elif args[0] == "units":
             check_units()
         else:
@@ -350,10 +440,6 @@ def activation(apply):
     if cfg.client or cfg.base_url:
         return "client"
     check_units()
-    if init_shape() == "systemd" and any(
-            any(USER.glob("*.wants/" + name)) for name in UNITS[:2]):
-        if engine.sysctl(["show-environment"])[0]:
-            raise ValueError("cannot confirm enabled servers -- sign in with a user manager and retry")
     policy = Path(STATE_DIR, "service-policy")
     if not policy.is_symlink() and policy.is_file() and policy.stat().st_size == len(POLICY) and policy.read_bytes() == POLICY:
         return "configured"

@@ -5251,7 +5251,10 @@ def client_units_cases(t):
         os.makedirs(agents)
         for name in ("spark-check.timer", "spark-check.service"):
             os.symlink(_lc.unit_source(name), os.path.join(unitdir, name))
-        open(os.path.join(agents, "spark.check.plist"), "w").close()
+        agent = Path(agents, "spark.check.plist")
+        template = Path(_lc.REPO, "templates/.config/spark/launchd", agent.name)
+        prefix = os.environ.get("HOMEBREW_PREFIX") or "/usr/local"
+        agent.write_text(template.read_text().replace("@HOME@", home).replace("@BREW_PREFIX@", prefix))
         os.mkdir(os.path.join(home, "check"))
         open(os.path.join(home, "check/run"), "w").close()
 
@@ -5276,7 +5279,19 @@ def client_units_cases(t):
             settings.append(("apply", stream, settings_saved))
             return 0
 
+        def launch(argv, **kw):
+            calls.append(" ".join(argv))
+            if argv[:2] == ["brew", "--prefix"]:
+                return 0, "/usr/local"
+            if argv[1] == "bootout":
+                return 0, ""
+            if argv[2].startswith("gui/") and argv[2].endswith("/spark.check") and not any(
+                    c.startswith("launchctl bootout") for c in calls):
+                return 0, "path = " + str(agent)
+            return 113, ""
+
         patches = [(_lc, "USER", Path(unitdir)), (_lc, "init_shape", lambda: "systemd"),
+                   (_lc, "HOME", home), (_lc, "DAEMONS", Path(home, "daemons")), (_lc, "run", launch),
                    (_si, "HOME", home), (_si, "IS_MAC", shape == "launchd"), (_en, "IS_MAC", shape == "launchd"),
                    (_si, "init_shape", lambda: "runit" if shape == "runit" else "systemd"),
                    (_en, "_runit", lambda: shape == "runit"),

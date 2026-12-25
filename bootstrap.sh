@@ -669,7 +669,7 @@ elif [ "$OS" = Darwin ]; then
             elif [ ! -f "$src/$1.plist" ]; then skip "$1" "not rendered yet (install.sh runs first)"
             elif need "$1" "install and load"; then
                 mkdir -p "$agents"
-                [ "$loaded" = 0 ] || launchctl bootout "$dom/$1" 2>/dev/null || true
+                lifecycle unload "$1" gui
                 cp "$src/$1.plist" "$plist"
                 launchctl bootstrap "$dom" "$plist" 2>/dev/null || launchctl kickstart -k "$dom/$1"
                 launchctl print "$dom/$1" >/dev/null
@@ -678,8 +678,7 @@ elif [ "$OS" = Darwin ]; then
         else
             if [ "$loaded" = 0 ] && [ ! -f "$plist" ]; then skip "$1" "not installed ($why)"
             elif need "$1" "unload and remove ($why)"; then
-                [ "$loaded" = 0 ] || launchctl bootout "$dom/$1"
-                rm -f "$plist"; ok "$1" "removed"
+                lifecycle unload "$1" gui; ok "$1" "removed"
             fi
         fi
     }
@@ -696,24 +695,21 @@ elif [ "$OS" = Darwin ]; then
             plutil -insert UserName -string "$me" "$TMP/$1.plist"
             if [ "$dloaded" = 1 ] && [ "$gone" = 1 ] && cmp -s "$TMP/$1.plist" "$dplist"; then ok daemons "$1 runs from boot"
             elif need daemons "run $1 from boot (sudo)"; then
-                launchctl bootout "$dom/$1" 2>/dev/null || true; rm -f "$agents/$1.plist"
-                [ "$dloaded" = 0 ] || as_root launchctl bootout "system/$1" 2>/dev/null || true
+                lifecycle unload "$1" both
                 as_root install -o root -g wheel -m 0644 "$TMP/$1.plist" "$dplist"
                 as_root launchctl bootstrap system "$dplist"
                 ok daemons "$1 runs from boot"
             fi
         elif [ "$dloaded" = 0 ] && [ ! -f "$dplist" ] && [ "$gone" = 1 ]; then skip daemons "$1 not installed ($why)"
         elif need daemons "remove $1 ($why) (sudo)"; then
-            launchctl bootout "$dom/$1" 2>/dev/null || true; rm -f "$agents/$1.plist"
-            [ "$dloaded" = 0 ] || as_root launchctl bootout "system/$1" 2>/dev/null || true
-            as_root rm -f "$dplist"; ok daemons "$1 removed"
+            lifecycle unload "$1" both; ok daemons "$1 removed"
         fi
     }
     unit() {   # unit LABEL WANTED [WHY] -- a daemon when headless, else a login agent; never both
         if [ "$headless" = 1 ]; then daemon "$@"; return 0; fi
         if launchctl print "system/$1" >/dev/null 2>&1 || [ -f "$daemons/$1.plist" ]; then
             if need daemons "run $1 at login again (sudo)"; then
-                as_root launchctl bootout "system/$1" 2>/dev/null || true; as_root rm -f "$daemons/$1.plist"; ok daemons "$1 removed"
+                lifecycle unload "$1" system; ok daemons "$1 removed"
             fi
         fi
         agent "$@"
@@ -894,6 +890,7 @@ else
         DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
         export DBUS_SESSION_BUS_ADDRESS
         if ! systemctl --user show-environment >/dev/null 2>&1; then
+            lifecycle offline
             skip systemd "no user systemd here"
         else
             [ "$MODE" = dry ] || systemctl --user daemon-reload

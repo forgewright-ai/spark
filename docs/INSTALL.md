@@ -1027,7 +1027,11 @@ stopped. Check both its running state and its startup settings.
 If a switch to client mode was interrupted, sign in to the user
 manager and retry the switch or uninstall. Even with client settings
 saved, an old timer can remain active. Uninstall must stop and disable
-it before restoring a previous command.
+it before restoring a previous command. Check runtime as well as
+persistent systemd links. If a unit link is missing, inspect the
+remaining links and run `install.sh` from the verified checkout.
+On macOS, keep the original plists in place until launchd confirms
+the jobs are gone. Check both login agents and system daemons.
 
 For rollback, first stop the servers with `spark serve off`, verify
 they are stopped and keep the explicit loopback setting. Check out

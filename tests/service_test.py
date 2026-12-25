@@ -422,15 +422,149 @@ esac
                         with self.assertRaises(ValueError):
                             lifecycle.verify_stopped(name)
 
-    def test_client_interruption_keeps_tool_until_timer_removed(self):
+    def test_disable_alias_basename_collision(self):
         from spark import lifecycle
-        h = self.home
-        dest = h / ".local/bin/spark"
+        name = "spark-serve.service"
+        other = self.home / name
+        other.write_text("unrelated")
+        (self.units / name).symlink_to(lifecycle.unit_source(name))
+        runtime = self.home / "runtime"
+        self.env["XDG_RUNTIME_DIR"] = str(runtime)
+        self.stub("systemctl", 'case "$2" in is-enabled) echo enabled;; is-active) echo active;; esac')
+        for root in (self.units, runtime / "systemd/user"):
+            with self.subTest(root=root):
+                root.mkdir(parents=True, exist_ok=True)
+                alias = root / "accounting.service"
+                alias.symlink_to(other)
+                self.assertNotEqual(self.activation().returncode, 0)
+                self.assertTrue(alias.is_symlink())
+                alias.unlink()
+
+    def test_runtime_enablement_missing_bus(self):
+        from spark import lifecycle
+        runtime = self.home / "runtime"
+        self.env["XDG_RUNTIME_DIR"] = str(runtime)
+        wants = runtime / "systemd/user/default.target.wants"
+        wants.mkdir(parents=True)
+        self.stub("systemctl", "exit 1")
+        for name in lifecycle.UNITS[:2]:
+            for root in (self.units, wants, wants.parent):
+                (root / name).symlink_to(lifecycle.unit_source(name))
+        p = self.activation()
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("manager", p.stderr)
+
+    def displace(self):
+        from spark import lifecycle
+        dest = self.home / ".local/bin/spark"
         dest.write_text("original")
-        state = h / ".local/state/spark"
+        state = self.home / ".local/state/spark"
         state.mkdir(parents=True)
         with patch.object(lifecycle, "BIN_DIR", str(dest.parent)), patch.object(lifecycle, "STATE_DIR", str(state)):
             lifecycle.tool("spark", "install")
+        self.env["SPARK_NO_APPLY"] = ""
+        return str(dest), "uninstall", "--yes", "--keep-packages"
+
+    def test_timer_without_primary(self):
+        from spark import lifecycle
+        uninstall = self.displace()
+        wants = self.units / "timers.target.wants"
+        wants.mkdir()
+        timer = wants / "spark-check.timer"
+        timer.symlink_to(lifecycle.unit_source(timer.name))
+        self.stub("systemctl", 'test "$BUS" != missing || exit 1; case "$2" in is-enabled) echo enabled;; is-active) echo active;; esac')
+        for bus in ("missing", "unresponsive"):
+            p = self.call(*uninstall, BUS=bus)
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            self.assertTrue(timer.is_symlink() and os.path.islink(uninstall[0]))
+
+    def test_launch_daemon_removal(self):
+        import plistlib
+        import pwd
+        from spark import lifecycle
+        name = "spark.check"
+        daemon = self.home / (name + ".plist")
+        template = lifecycle.Path(REPO, "templates/.config/spark/launchd", daemon.name)
+        info = plistlib.loads(template.read_bytes().replace(b"@HOME@", os.fsencode(self.home)).replace(
+            b"@BREW_PREFIX@", b"/usr/local"))
+        info["UserName"] = pwd.getpwuid(os.getuid()).pw_name
+        loaded = True
+        calls = []
+
+        def launch(cmd, **kwargs):
+            nonlocal loaded
+            calls.append(cmd)
+            if cmd[1] == "print":
+                if loaded and cmd[2] == "system/" + name:
+                    return 0, "path = " + str(daemon)
+                return 113, ""
+            if "bootout" in cmd:
+                if mode == "failed":
+                    return 1, ""
+                loaded = mode != "ok"
+            elif "rm" in cmd:
+                daemon.unlink()
+            return 0, ""
+
+        with patch.object(lifecycle, "HOME", str(self.home)), patch.object(lifecycle, "DAEMONS", self.home), \
+                patch.object(lifecycle, "run", launch), patch.dict(os.environ, HOMEBREW_PREFIX="/usr/local"):
+            daemon.write_bytes(plistlib.dumps(dict(info, StartInterval=60)))
+            with self.assertRaises(ValueError):
+                lifecycle.detach_jobs(name)
+            self.assertFalse(calls)
+            daemon.write_bytes(plistlib.dumps(info))
+            for mode in ("failed", "stuck"):
+                with self.assertRaises(ValueError):
+                    lifecycle.detach_jobs(name)
+                self.assertTrue(loaded and daemon.is_file())
+            mode = "ok"
+            self.assertTrue(lifecycle.detach_jobs(name))
+            self.assertFalse(loaded or daemon.exists())
+
+    def test_launchd_detach(self):
+        from pathlib import Path
+        uninstall = self.displace()
+        self.env.pop("SPARK_ETC_RUNIT")
+        self.env.update(SPARK_OS="Darwin", HOMEBREW_PREFIX="/usr/local")
+        plist = self.home / "Library/LaunchAgents/spark.check.plist"
+        plist.parent.mkdir(parents=True)
+        template = Path(REPO, "templates/.config/spark/launchd", plist.name)
+        rendered = template.read_text().replace("@HOME@", str(self.home)).replace("@BREW_PREFIX@", "/usr/local")
+        self.stub("launchctl", """
+echo "$*" >> "$HOME/log"
+case "$1 $2" in
+    "print gui/"*/spark.check)
+        test "$MODE" != unknown || exit 1
+        if test ! -f "$HOME/stopped"; then echo "path = $HOME/Library/LaunchAgents/spark.check.plist"; exit 0; fi ;;
+    "bootout gui/"*/spark.check)
+        case "$MODE" in fail) exit 1;; stuck) exit 0;; *) touch "$HOME/stopped"; exit 0;; esac ;;
+esac
+echo 'Could not find service' >&2
+exit 113
+""")
+        for mode in ("drift", "unknown", "fail", "stuck"):
+            with self.subTest(mode=mode):
+                content = rendered.replace(">300<", ">60<") if mode == "drift" else rendered
+                plist.write_text(content)
+                for cmd in ((uninstall[0], "client", "http://127.0.0.1:31982"), uninstall):
+                    p = self.call(*cmd, MODE=mode)
+                    self.assertNotEqual(p.returncode, 0, p.stdout)
+                    self.assertTrue(os.path.islink(uninstall[0]))
+                    self.assertEqual(plist.read_text(), content)
+                    self.assertFalse((self.home / "stopped").exists())
+        plist.write_text(rendered)
+        p = self.call(*uninstall, MODE="recovered")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((self.home / "stopped").exists())
+        self.assertFalse(plist.exists())
+        self.assertEqual(Path(uninstall[0]).read_text(), "original")
+
+    def test_client_interruption_keeps_tool_until_timer_removed(self):
+        from spark import lifecycle
+        h = self.home
+        uninstall = self.displace()
+        dest = h / ".local/bin/spark"
+        state = h / ".local/state/spark"
         timer = self.units / "spark-check.timer"
         check = self.units / "spark-check.service"
         for link in (timer, check):
@@ -462,7 +596,6 @@ esac
             self.assertFalse(site.exists())
         # Recover even if an earlier client command had already saved the peer.
         site.write_text("SITE_AI_MODEL=none\nSITE_PEER_AI_URL=http://127.0.0.1:31982\n")
-        uninstall = (str(dest), "uninstall", "--yes", "--keep-packages")
         for mode in ("missing", "failure", "missing"):
             p = self.call(*uninstall, BUS=mode, SPARK_NO_APPLY="")
             self.assertNotEqual(p.returncode, 0, p.stdout)

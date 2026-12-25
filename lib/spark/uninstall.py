@@ -138,17 +138,8 @@ def step_services(ctx):
     if IS_MAC:
         for unit in ("forge", "serve", "check"):
             name = engine.unit_name(unit)
-            if engine.service_domain(cfg, unit) == "system":
-                ctx.root(unit, ["launchctl", "bootout", "system/" + name], "%s stopped" % name)
-                ctx.root(unit, ["rm", "-f", "/Library/LaunchDaemons/%s.plist" % name], "/Library/LaunchDaemons/%s.plist removed" % name)
-            target = "gui/%d/%s" % (os.getuid(), name)
-            plist = os.path.join(HOME, "Library", "LaunchAgents", name + ".plist")
-            if not ctx.dry and os.path.isfile(plist):
-                run(["launchctl", "bootout", target], timeout=20)
-            if os.path.exists(plist):
-                ctx.remove(unit, plist, "%s stopped, %s removed" % (name, _tilde(plist)))
-            elif not ctx.dry:
-                ctx.row("ok", unit, "%s not loaded" % name)
+            if lifecycle.detach_jobs(name, ctx.dry):
+                ctx.row("would" if ctx.dry else "ok", unit, "%s stopped, plist removed" % name)
     elif init_shape() == "runit":
         # Keep down in place across runsvdir rescans. Stop all supervised
         # services before removing even one script or unlinking a supervisor.

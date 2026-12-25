@@ -859,12 +859,10 @@ def cmd_client(args):
             done = False
             name = engine.unit_name(unit)
             if IS_MAC:
-                plist = os.path.join(HOME, "Library", "LaunchAgents", name + ".plist")
-                if engine.service_state(cfg, unit) == "loaded" or os.path.exists(plist):
-                    subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), name)], capture_output=True)
-                    done = True
-                if os.path.exists(plist):
-                    os.remove(plist)
+                try:
+                    done = lifecycle.detach_jobs(name)
+                except (ValueError, OSError) as exc:
+                    die("client transition incomplete -- %s" % exc)
             elif init_shape() == "runit":
                 # the service dir stays rendered; its `down` file keeps the server off
                 if os.path.isfile(os.path.join(engine.service_dir(unit), "run")):
