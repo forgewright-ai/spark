@@ -192,7 +192,8 @@ case "$2" in
             spark-check.timer)
                 if [ "$op" = is-active ] && [ ! -f "$HOME/running" ]; then echo inactive; exit 3; fi
                 if [ "$op" = is-active ]; then echo active; else echo enabled; fi ;;
-            *) echo disabled; exit 1 ;;
+            *) if [ "$op" = is-active ]; then echo inactive; exit 3; fi
+               echo disabled; exit 1 ;;
         esac ;;
     start) test "$3" = spark-check.timer && touch "$HOME/running" ;;
 esac
@@ -238,6 +239,142 @@ esac
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("user manager", p.stderr)
         self.assertTrue((self.units / name).is_symlink())
+
+
+    def test_legacy_migration_ignores_temporary_overrides(self):
+        path = self.home / ".config/spark/spark.env"
+        for overrides in ({"SPARK_SERVICE": "none"}, {"SPARK_FORGE": "off"},
+                          {"SPARK_SERVICE": "none", "SPARK_FORGE": "off"}):
+            with self.subTest(overrides=overrides):
+                path.write_text("SPARK_SERVICE=auto\nSPARK_FORGE=auto\nSPARK_SERVE_HOST=192.0.2.7\n")
+                marker = self.home / ".local/state/spark/service-policy"
+                marker.unlink(missing_ok=True)
+                with patch.dict(self.env, overrides):
+                    self.assertEqual(self.activation().returncode, 0)
+                self.assertEqual(self.activation().returncode, 0)
+                self.assertIn("SPARK_SERVICE=none", path.read_text())
+                self.assertIn("SPARK_FORGE=off", path.read_text())
+                self.assertIn("SPARK_SERVE_HOST=192.0.2.7", path.read_text())
+
+    def test_admin_links_preserved(self):
+        from spark import lifecycle
+        name = "spark-serve.service"
+        path = self.units / name
+        path.symlink_to(lifecycle.unit_source(name))
+        for rel in ("admin.service", "other.target.wants/" + name, name + ".d/override.conf"):
+            with self.subTest(rel=rel):
+                admin = self.units / rel
+                admin.parent.mkdir(exist_ok=True)
+                admin.symlink_to(path)
+                self.assertNotEqual(self.activation().returncode, 0)
+                self.assertTrue(admin.is_symlink())
+                admin.unlink()
+
+    def test_runtime_and_global_enablement(self):
+        from spark import lifecycle, engine
+        name = "spark-serve.service"
+        path = self.units / name
+        path.symlink_to(lifecycle.unit_source(name))
+        with patch.object(lifecycle, "USER", self.units), patch.object(engine, "sysctl") as ctl:
+            def result(args, timeout=5):
+                if args[0] == "is-enabled":
+                    return (0, "enabled-runtime", "") if not stopped else (0, "enabled", "")
+                if args[0] == "is-active":
+                    return (3, "inactive", "") if stopped else (0, "active", "")
+                if args[0] == "disable":
+                    stopped.append(args)
+                return 0, "", ""
+
+            stopped = []
+            ctl.side_effect = result
+            with self.assertRaises(ValueError):
+                lifecycle.detach(name)
+            self.assertEqual(stopped, [["disable", "--runtime", "--now", name]])
+            self.assertTrue(path.is_symlink())
+
+    def test_unknown_unit_state_does_not_unlink(self):
+        from spark import lifecycle
+        path = self.units / "spark-serve.service"
+        path.symlink_to(lifecycle.unit_source(path.name))
+        self.stub("systemctl", 'case "$2" in is-active|is-enabled) exit 1;; esac')
+        for args in (("client", "http://127.0.0.1:31982"), ("uninstall", "--yes", "--keep-packages")):
+            with self.subTest(args=args):
+                p = self.call(sys.executable, "bin/spark", *args,
+                              SPARK_NO_APPLY="" if args[0] == "uninstall" else "1")
+                self.assertNotEqual(p.returncode, 0)
+                self.assertTrue(path.is_symlink())
+
+    def test_managed_page_obeys_saved_off(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        (self.home / ".config/spark/spark.env").write_text(
+            "SPARK_SERVICE=none\nSPARK_FORGE=off\nSPARK_FORGE_PORT=%d\n" % port)
+        self.env["SPARK_BASE_URL"] = "http://127.0.0.1:31982"
+        with subprocess.Popen([sys.executable, "bin/spark", "forge", "--foreground"], cwd=REPO,
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                self.assertEqual(p.wait(timeout=8), 78)
+            finally:
+                if p.poll() is None:
+                    p.terminate()
+                p.communicate(timeout=5)
+        self.assertFalse((self.home / ".local/state/spark/forge-url").exists())
+
+    @unittest.skipIf(sys.platform == "darwin", "Linux service templates")
+    def test_runit_preserves_drift_and_extra_files(self):
+        runit = self.home / "runit"
+        runit.mkdir()
+        self.env.update(SPARK_ETC_RUNIT=str(runit), SPARK_ETC_SV=str(self.home / "nosv"),
+                        SPARK_VAR_SERVICE=str(self.home / "noservice"), SPARK_NO_APPLY="")
+        self.stub("sv", "exit 1")
+        self.assertEqual(self.call("sh", "install.sh").returncode, 0)
+        self.assertEqual(self.call("sh", "install.sh").returncode, 0)
+        script = self.home / ".config/spark/sv/spark-serve/run"
+        original = script.read_bytes()
+        changed = original + b"# local change\n"
+        script.write_bytes(changed)
+        with self.subTest("reinstall"):
+            self.assertNotEqual(self.call("sh", "install.sh").returncode, 0)
+            self.assertEqual(script.read_bytes(), changed)
+        script.write_bytes(changed)
+        with self.subTest("uninstall"):
+            p = self.call(sys.executable, "bin/spark", "uninstall", "--yes", "--keep-packages")
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(script.read_bytes(), changed)
+
+    @unittest.skipIf(sys.platform == "darwin", "Linux service templates")
+    def test_runit_local_files_survive_removal(self):
+        runit = self.home / "runit"
+        runit.mkdir()
+        self.env.update(SPARK_ETC_RUNIT=str(runit), SPARK_ETC_SV=str(self.home / "nosv"),
+                        SPARK_VAR_SERVICE=str(self.home / "noservice"), SPARK_NO_APPLY="")
+        self.stub("sv", "exit 1")
+        self.assertEqual(self.call("sh", "install.sh").returncode, 0)
+        root = self.home / ".config/spark/sv/spark-serve"
+        supervise = root / "supervise"
+        supervise.mkdir()
+        p = self.call(sys.executable, "bin/spark", "uninstall", "--yes", "--keep-packages")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertTrue((root / "run").exists())
+        supervise.rmdir()
+        (root / "local.conf").write_text("mine")
+        (root / "log/local.conf").write_text("log")
+        p = self.call(sys.executable, "bin/spark", "uninstall", "--yes", "--keep-packages")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertEqual((root / "local.conf").read_text(), "mine")
+        self.assertEqual((root / "log/local.conf").read_text(), "log")
+        self.assertFalse((root / "run").exists())
+
+    def test_missing_backup_receipt(self):
+        backup = self.home / ".local/bin/explain.before-spark"
+        backup.write_text("mine")
+        (backup.parent / "explain").symlink_to(os.path.join(REPO, "bin", "explain"))
+        p = self.call(sys.executable, "bin/spark", "uninstall", "--yes", "--keep-packages", SPARK_NO_APPLY="")
+        self.assertIn("explain.before-spark", p.stdout + p.stderr)
+        self.assertEqual(backup.read_text(), "mine")
+        self.assertNotIn("restored", p.stdout)
 
 
 if __name__ == "__main__":

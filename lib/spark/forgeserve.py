@@ -2373,6 +2373,11 @@ def cmd_foreground(args):
     if not _env_token_ok():
         return 2
     cfg = config.load()
+    # Managed jobs invoke the bare foreground command. Manual starts supply
+    # an explicit address and port, including the on-demand page.
+    if not args and (cfg.own("SPARK_FORGE") == "off" or cfg.forge == "off" or
+                     (cfg.own("SPARK_FORGE", "auto") == "auto" and cfg.own("SPARK_SERVICE") == "none")):
+        return _die("managed page is off -- spark serve on to enable it", EX_CONFIG)
     host, port = _host_port(cfg, args, True)
     if not host:
         return _die("no LAN address to bind -- set SPARK_FORGE_HOST", EX_CONFIG)

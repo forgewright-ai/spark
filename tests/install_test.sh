@@ -355,8 +355,9 @@ if [ "$(uname -s)" != Darwin ]; then
 echo "systemctl $*" >> "$SYSD_LOG"
 case "$*" in
     *is-enabled*spark-serve*|*is-enabled*spark-forge*)
-        if grep -q -- "disable --now $3" "$SYSD_LOG"; then echo disabled; else echo enabled; fi ;;
-    *is-enabled*) echo disabled ;;
+        if grep -q -- "disable --now $3" "$SYSD_LOG"; then echo disabled; exit 1; else echo enabled; fi ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
 esac
 exit 0
 SH
@@ -396,6 +397,11 @@ printf '#!/bin/sh\n[ "$1" = -n ] && shift\necho "sudo $*" >> "$HBLOG"\nexec "$@"
 for c in setvtrgb systemctl update-grub mkinitcpio setupcon setfont; do
     printf '#!/bin/sh\necho "%s${*:+ $*}" >> "$HBLOG"\nexit 0\n' "$c" > "$H/bin/$c"
 done
+# The hand-back fixture emulates system commands, with no user manager.
+sed '2i\
+[ "$1" != --user ] || exit 1
+' "$H/bin/systemctl" > "$H/systemctl"
+mv "$H/systemctl" "$H/bin/systemctl"
 chmod +x "$H"/bin/*
 printf 'Linux version 6.12.0-fixture (fixture) #1 SMP\n' > "$H/version"
 # hb COMMAND...: the fixture's seams; HBPATH first on PATH ($H/bin by

@@ -351,7 +351,7 @@ def main():
         import hashlib
         from pathlib import Path
         tree = Path(tmp, "tree")
-        for component in ("bin", "lib"):
+        for component in ("bin", "lib", "templates"):
             shutil.copytree(Path(REPO, component), tree / component)
         catalog = Path(REPO, "models.env").read_text()
         (tree / "models.env").write_text(re.sub(r" [0-9a-f]{64} ", " " + hashlib.sha256(b"").hexdigest() + " ", catalog))
@@ -740,8 +740,10 @@ def main():
         #    the manager (the down file goes, sv up) and waits on /health;
         #    the server is the unit's, never a Popen beside it
         os.makedirs(svd + "/supervise")
-        with open(svd + "/run", "w") as script:
-            script.write("#!/bin/sh\n# rendered by spark install.sh\nexec spark serve --foreground\n")
+        import pwd
+        template = Path(REPO, "templates/.config/spark/sv/spark-serve/run").read_text()
+        Path(svd, "run").write_text(template.replace("@HOME@", home).replace("@USER@", pwd.getpwuid(os.getuid()).pw_name))
+        os.chmod(svd + "/run", 0o755)
         open(svd + "/down", "w").close()
         rc, out, err = spark("serve", "on", extra=unit)
         sv_calls = open(svlog).read() if os.path.exists(svlog) else ""

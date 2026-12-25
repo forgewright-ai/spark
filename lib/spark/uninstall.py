@@ -25,7 +25,7 @@ import sys
 
 from . import (BIN_DIR, CONFIG_DIR, DATA_DIR, FORGE_PID, FORGE_URL_FILE, HOME, IS_MAC, MARK, REPO, STATE_DIR,
                VAR_SERVICE, config, init_shape, is_wsl, run, say)
-from . import lifecycle, vault
+from . import lifecycle
 from . import handback
 from . import packages as pkg
 
@@ -149,26 +149,34 @@ def step_services(ctx):
             elif not ctx.dry:
                 ctx.row("ok", unit, "%s not loaded" % name)
     elif init_shape() == "runit":
-        # runit: `sv down` ends each service, `sv exit` its runsv; the three
-        # dirs go, then the links in a runsvdir of your own or the root
-        # service spark wrote (state/made says which). The `down` file
-        # first: runsvdir rescans every 5 s, and a dir it finds again
-        # without one gets a new runsv that starts the service
+        # Keep down in place across runsvdir rescans. Stop all supervised
+        # services before removing even one script or unlinking a supervisor.
         svdir = os.path.join(CONFIG_DIR, "sv")
         for unit in SV_UNITS:
             d = engine.service_dir(unit)
-            if not ctx.dry and os.path.isdir(d):
-                try:
-                    os.close(vault.open_private(os.path.join(d, "down"), os.O_WRONLY | os.O_CREAT | os.O_APPEND))
-                except OSError:
-                    pass
-                run(["sv", "down", d], timeout=20)
-                run(["sv", "exit", d], timeout=20)
-            if os.path.lexists(d):
-                ctx.remove("units", d, "%s stopped, %s removed" % (engine.unit_name(unit), _tilde(d)))
-        if not ctx.dry:
-            _rmdir_empty(svdir)
+            if not os.path.isdir(d):
+                continue
+            if ctx.dry:
+                ctx.row("would", "units", "%s stopped, %s removed" % (engine.unit_name(unit), _tilde(d)))
+                continue
+            lifecycle.stop_runit(unit)
         _runit_root(ctx)
+        if not ctx.dry:
+            for unit in SV_UNITS:
+                d = engine.service_dir(unit)
+                if not os.path.isdir(d):
+                    continue
+                if os.path.lexists(os.path.join(d, "supervise")) and engine.svctl(["exit", d])[0]:
+                    raise ValueError("could not exit supervisor -- inspect " + d)
+                for rel in ("run", "finish", "log/run", "down"):
+                    path = os.path.join(d, rel)
+                    if os.path.isfile(path):
+                        os.unlink(path)
+                for rel in ("log/supervise", "log", "supervise", ""):
+                    _rmdir_empty(os.path.join(d, rel))
+                detail = "scripts removed, other files kept" if os.path.exists(d) else "removed"
+                ctx.row("ok", "units", "%s %s" % (_tilde(d), detail))
+            _rmdir_empty(svdir)
     else:
         for name in lifecycle.UNITS:
             if lifecycle.detach(name, ctx.dry):

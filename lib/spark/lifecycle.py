@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import pwd
 import stat
 import sys
 from pathlib import Path
@@ -31,11 +32,24 @@ def conflict(name, *, manager=True):
     path = USER / name
     if USER.is_symlink() or (os.path.lexists(path) and not owned(name)):
         return True
-    if (USER / (name + ".d")).exists():
-        return True
-    for suffix in (".wants", ".requires"):
-        for link in USER.glob("*" + suffix + "/" + name):
-            if link.parent.is_symlink() or not link.is_symlink() or os.path.realpath(link) != str(unit_source(name)):
+    # disable removes aliases too, including links created by hand. Only
+    # the unit itself and the target specified by its Install section belong here.
+    target = {"spark-serve.service": "default.target", "spark-forge.service": "default.target",
+              "spark-check.timer": "timers.target"}.get(name)
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "systemd/user")
+    for root in (USER, runtime):
+        if root.is_symlink() or os.path.lexists(root / (name + ".d")):
+            return True
+        if not root.is_dir():
+            continue
+        wanted = root / (target + ".wants") / name if target else None
+        for link in root.rglob("*"):
+            if link == path:
+                continue
+            if link.name == name or (link.is_symlink() and os.path.realpath(link) == str(unit_source(name))):
+                if link != wanted or not link.is_symlink() or os.path.realpath(link) != str(unit_source(name)):
+                    return True
+            if link.is_symlink() and link.name.endswith((".wants", ".requires")) and (link / name).exists():
                 return True
     if manager:
         from .engine import sysctl
@@ -55,9 +69,12 @@ def conflict(name, *, manager=True):
 
 def check_units():
     if init_shape() == "systemd":
+        from .engine import sysctl
         for name in UNITS:
             if conflict(name):
                 raise ValueError("unrecognized user unit %s -- inspect it before continuing" % name)
+            if owned(name) and sysctl(["show-environment"], timeout=5)[0] == 0:
+                unit_state(name)
     elif IS_MAC:
         for unit in ("check", "serve", "forge"):
             name = "spark.%s.plist" % unit
@@ -87,16 +104,77 @@ def check_units():
                 if rc == 0 and (not path.is_file() or not matches):
                     raise ValueError("unrecognized launchd job -- inspect spark." + unit)
     else:
-        root = Path(CONFIG_DIR, "sv")
-        for unit in ("spark-check", "spark-serve", "spark-forge"):
-            if (root / unit).exists() and not (root / unit / "run").is_file():
-                raise ValueError("missing service script -- inspect " + unit)
-            for rel in ("run", "finish", "log/run"):
-                p = root / unit / rel
-                if root.is_symlink() or p.parent.is_symlink() or (root / unit).is_symlink() or p.is_symlink():
-                    raise ValueError("unexpected service link -- inspect " + unit)
-                if p.exists() and (not p.is_file() or b"rendered by spark install.sh" not in p.read_bytes()[:256]):
-                    raise ValueError("unrecognized service script -- inspect " + unit)
+        for base in {Path(CONFIG_DIR), Path(HOME, ".config/spark")}:
+            check_runit(base / "sv")
+
+
+def check_runit(root):
+    for unit in ("spark-check", "spark-serve", "spark-forge"):
+        d = root / unit
+        if root.is_symlink() or d.is_symlink() or (d / "log").is_symlink():
+            raise ValueError("unexpected service link -- inspect " + unit)
+        if not d.exists():
+            continue
+        for rel in ("run", "finish", "log/run", "down"):
+            p = d / rel
+            if rel != "run" and not os.path.lexists(p):
+                continue
+            template = Path(REPO, "templates/.config/spark/sv", unit, rel)
+            expected = b"" if rel == "down" else template.read_bytes().replace(
+                b"@HOME@", os.fsencode(HOME)).replace(b"@USER@", os.fsencode(pwd.getpwuid(os.getuid()).pw_name))
+            if (p.is_symlink() or not p.is_file() or p.stat().st_uid != os.getuid()
+                    or p.stat().st_size != len(expected) or p.read_bytes() != expected):
+                raise ValueError("unrecognized service file -- inspect " + str(p))
+
+
+def stop_runit(unit):
+    from . import engine
+    d = Path(engine.service_dir(unit))
+    os.close(vault.open_private(str(d / "down"), os.O_WRONLY | os.O_CREAT | os.O_APPEND))
+    if os.path.lexists(d / "supervise"):
+        rc, _, _ = engine.svctl(["stop", str(d)])
+        if rc or engine.sv_status(unit)[0] != "down":
+            raise ValueError("cannot confirm service stop -- inspect " + str(d))
+
+
+def unit_state(name):
+    """Negative answers have defined output and status. A bus error has neither."""
+    from .engine import sysctl
+    rc, out, _ = sysctl(["is-enabled", name], timeout=5)
+    enabled = out.strip()
+    codes = {"enabled": 0, "enabled-runtime": 0, "static": 0, "linked": 1, "linked-runtime": 1,
+             "disabled": 1, "not-found": 4}
+    if codes.get(enabled) != rc or (enabled == "not-found" and owned(name)):
+        raise ValueError("cannot confirm enablement of " + name)
+    rc, out, _ = sysctl(["is-active", name], timeout=5)
+    active = out.strip()
+    if active in ("active", "reloading", "refreshing") and rc == 0:
+        return enabled, active
+    if active in ("inactive", "failed", "activating", "deactivating") and rc == 3:
+        return enabled, active
+    if active == "inactive" and rc == 4 and enabled == "not-found":
+        return enabled, active
+    raise ValueError("cannot confirm activity of " + name)
+
+
+def disable(name):
+    from .engine import sysctl
+    if not owned(name) or conflict(name):
+        raise ValueError("unrecognized unit -- inspect " + name)
+    en, active = unit_state(name)
+    if en in ("enabled", "enabled-runtime"):
+        cmd = ["disable"] + (["--runtime"] if en == "enabled-runtime" else []) + ["--now", name]
+    elif active not in ("inactive", "failed"):
+        cmd = ["stop", name]
+    else:
+        return
+    if sysctl(cmd, timeout=60)[0] or sysctl(["show-environment"])[0]:
+        raise ValueError("could not confirm shutdown of " + name)
+    en, active = unit_state(name)
+    if active not in ("inactive", "failed"):
+        raise ValueError("still running -- inspect " + name)
+    if en in ("enabled", "enabled-runtime"):
+        raise ValueError("stopped but still enabled -- inspect " + name)
 
 
 def detach(name, dry=False):
@@ -110,14 +188,7 @@ def detach(name, dry=False):
     if dry:
         return True
     if sysctl(["show-environment"])[0] == 0:
-        enabled = ("enabled", "enabled-runtime")
-        running = ("active", "activating", "deactivating", "reloading")
-        if sysctl(["is-enabled", name])[1].strip() in enabled or sysctl(["is-active", name])[1].strip() in running:
-            if sysctl(["disable", "--now", name], timeout=30)[0]:
-                raise ValueError("could not disable " + name)
-            if (sysctl(["show-environment"])[0] or sysctl(["is-active", name])[1].strip() in running
-                    or sysctl(["is-enabled", name])[1].strip() in enabled):
-                raise ValueError("could not confirm shutdown of " + name)
+        disable(name)
     elif any(USER.glob("*.wants/" + name)):
         raise ValueError("user manager unavailable -- sign in and retry")
     if owned(name):
@@ -176,6 +247,8 @@ def tool(name, action):
             backup.unlink()
             say("restored " + str(dest))
         return True
+    if action == "remove" and os.path.lexists(backup):
+        say("! no backup receipt -- kept " + str(backup) + " for manual recovery")
     if ours and action == "remove":
         dest.unlink()
     return ours
@@ -185,6 +258,10 @@ def main(args):
     try:
         if args[0] == "activation":
             print(activation(args[1] == "apply"))
+        elif args[0] == "state":
+            print(*unit_state(args[1]))
+        elif args[0] == "disable":
+            disable(args[1])
         elif args[0] == "units":
             check_units()
         else:
@@ -220,7 +297,9 @@ def activation(apply):
             remember_activation()
         return "fresh"
     changes = {}
-    if cfg.service == "auto":
+    # An invocation can restrict this run. It cannot establish what future
+    # invocations without that environment are authorized to start.
+    if cfg.own("SPARK_SERVICE", "auto") == "auto":
         argv = engine.live_args(cfg)
         if not cfg.own("SPARK_SERVE_HOST") and argv:
             hosts = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--host"]
@@ -232,7 +311,7 @@ def activation(apply):
             raise ValueError("cannot confirm the running engine address -- set SPARK_SERVE_HOST in spark.env")
         if not active:
             changes["SPARK_SERVICE"] = "none"
-    if cfg.forge != "off" and engine.unit_state(cfg, "forge")[0] != "run":
+    if cfg.own("SPARK_FORGE", "auto") != "off" and engine.unit_state(cfg, "forge")[0] != "run":
         changes["SPARK_FORGE"] = "off"
     if apply:
         if changes:

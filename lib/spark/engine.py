@@ -1282,7 +1282,7 @@ def service_state(cfg, unit="serve"):
         return "absent"
     rc, out, _err = sysctl(["is-enabled", name], timeout=5)
     st = out.strip()
-    if st == "enabled":
+    if st in ("enabled", "enabled-runtime"):
         return "loaded"
     if st == "disabled":
         return "disabled"

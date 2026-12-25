@@ -262,7 +262,8 @@ policy=$(lifecycle activation "$MODE")
 if [ "$policy" = held ]; then
     row skip migration "inactive servers stay off -- spark serve on to start; check SPARK_SERVE_HOST first"
     if [ "$MODE" = apply ]; then
-        unset SPARK_SERVICE SPARK_FORGE
+        [ "${SPARK_SERVICE:-auto}" != auto ] || unset SPARK_SERVICE
+        [ "${SPARK_FORGE:-auto}" = off ] || unset SPARK_FORGE
         site_load
     else
         SPARK_SERVICE=none; SPARK_FORGE=off
@@ -923,8 +924,8 @@ EOF
                 as_root loginctl enable-linger "$(id -un)"; made linger; ok linger "units run from boot"; fi
             user_unit() {
                 unit=$1; label=${unit%.*}; wanted=$2; reason=$3
-                en=$(systemctl --user is-enabled "$unit" 2>/dev/null || true)
-                active=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+                state=$(lifecycle state "$unit")
+                en=${state% *}; active=${state#* }
                 if [ "$wanted" = 1 ]; then
                     if [ "$en" != enabled ]; then
                         need "$label" "systemctl --user enable --now $unit" || return 0
@@ -933,18 +934,18 @@ EOF
                         need "$label" "systemctl --user start $unit" || return 0
                         systemctl --user start "$unit"
                     fi
-                    if ! systemctl --user is-enabled --quiet "$unit" || ! systemctl --user is-active --quiet "$unit"; then
-                        echo "! $unit failed to start -- spark check services" >&2; exit 1
+                    if [ "$state" != "enabled active" ]; then
+                        state=$(lifecycle state "$unit")
+                        if [ "$state" != "enabled active" ]; then
+                            echo "! $unit failed to start -- spark check services" >&2; exit 1
+                        fi
                     fi
                     ok "$label" "enabled (active)"
-                elif [ "$en" = enabled ] || [ "$active" = active ] || [ "$active" = activating ]; then
+                elif [ "$en" = enabled ] || [ "$en" = enabled-runtime ] ||
+                     { [ "$active" != inactive ] && [ "$active" != failed ]; }; then
                     need "$label" "disable ($reason)" || return 0
-                    systemctl --user disable --now "$unit"
-                    if ! systemctl --user show-environment >/dev/null 2>&1 ||
-                       systemctl --user is-active --quiet "$unit" || systemctl --user is-enabled --quiet "$unit"; then
-                        echo "! $unit is still enabled or running" >&2; exit 1
-                    fi
-                    ok "$label" disabled
+                    lifecycle disable "$unit"
+                    ok "$label" "disabled (stopped)"
                 else
                     skip "$label" "$reason"
                 fi

@@ -326,7 +326,7 @@ def _systemd_user(ctx, unit):
         return "", ""
     rc, en = ctx.sh(["systemctl", "--user", "is-enabled", unit], 10, env=env)
     rc, ac = ctx.sh(["systemctl", "--user", "is-active", unit], 10, env=env)
-    return en.strip() or "not-found", ac.strip() or "inactive"
+    return en.strip() or "unknown", ac.strip() or "unknown"
 
 
 # runit without a booted /var/service (a container): bootstrap's `skip
@@ -424,7 +424,10 @@ def row_services(ctx):
         worst = WARN
         remedies.append(engine.restart_line("check"))
     sen, sac = _runit_user(ctx, "serve") if runit else _systemd_user(ctx, "spark-serve.service")
-    if sen == "enabled":
+    if not sen or "unknown" in (sen, sac):
+        parts.append("serve unknown")
+        worst = FAIL
+    elif sen in ("enabled", "enabled-runtime"):
         if sac != "active":
             if engine.server_pids(ctx.cfg.port):
                 parts.append("serve started by hand")
@@ -435,17 +438,26 @@ def row_services(ctx):
             worst = WARN if worst == OK else worst
         else:
             parts.append("serve on")
+    elif sac == "active":
+        parts.append("serve active, " + sen)
+        worst = FAIL
     elif sen == "disabled":
         parts.append("serve off")
     else:
         parts.append("serve on demand")
     # the FORGE: enabled and running, enabled but down (warn), or off
     fen, fac = _runit_user(ctx, "forge") if runit else _systemd_user(ctx, "spark-forge.service")
-    if fen == "enabled":
+    if not fen or "unknown" in (fen, fac):
+        parts.append("forge unknown")
+        worst = FAIL
+    elif fen in ("enabled", "enabled-runtime"):
         parts.append("forge %s" % ("on" if fac == "active" else fac))
         if fac != "active":
             remedies.append(engine.restart_line("forge"))
             worst = WARN if worst == OK else worst
+    elif fac == "active":
+        parts.append("forge active, " + fen)
+        worst = FAIL
     else:
         parts.append("forge off")
     remedy = "spark update" if worst == FAIL else "; ".join(remedies) if worst == WARN else ""

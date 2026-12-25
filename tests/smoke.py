@@ -5256,6 +5256,10 @@ def client_units_cases(t):
         def sysctl(args, timeout=20):
             calls.append(" ".join(args))
             enabled = args[:2] == ["is-enabled", "spark-check.timer"] and "disable --now spark-check.timer" not in calls
+            if args[0] == "is-active":
+                return 3, "inactive\n", ""
+            if args[0] == "is-enabled" and not enabled:
+                return 1, "disabled\n", ""
             return 0, "enabled\n" if enabled else "", ""
 
         def state(cfg, unit="serve"):
