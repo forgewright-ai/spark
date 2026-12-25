@@ -223,6 +223,28 @@ esac
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("spark-check.timer failed", p.stderr)
 
+    def test_install_loses_user_manager_after_preflight(self):
+        from spark import lifecycle
+        for name in lifecycle.UNITS[:2]:
+            (self.units / name).symlink_to(lifecycle.unit_source(name))
+        self.stub("systemctl", """
+if [ "$2" = show-environment ] && [ -L "$HOME/.local/bin/spark" ]; then
+    touch "$HOME/late"
+    exit 1
+fi
+case "$2" in is-enabled) echo enabled;; is-active) echo active;; esac
+""")
+        self.stub("dpkg-query", 'echo "install ok installed"')
+        (self.home / "os").write_text("ID=debian\n")
+        p = self.call(sys.executable, "bin/spark", "setup", "--yes", "--no-demo", "--no-serve", "--model", "none",
+                      SPARK_OS_RELEASE=str(self.home / "os"), SPARK_NO_APPLY="", SHELL="/bin/bash", SITE_EMBER_MODEL="none")
+        self.assertTrue((self.home / "late").exists(), p.stdout + p.stderr)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("user manager", p.stdout + p.stderr)
+        settings = (self.home / ".config/spark/spark.env").read_text()
+        self.assertIn("SPARK_SERVICE=none", settings)
+        self.assertIn("SPARK_FORGE=off", settings)
+
     def test_managed_link_foreign_manager_and_bus_loss(self):
         from spark import lifecycle
         name = "spark-serve.service"
@@ -464,6 +486,35 @@ esac
             lifecycle.tool("spark", "install")
         self.env["SPARK_NO_APPLY"] = ""
         return str(dest), "uninstall", "--yes", "--keep-packages"
+
+    def test_cached_fragment_requires_independent_link(self):
+        from spark import engine, lifecycle
+        name = "spark-check.timer"
+        service = "spark-check.service"
+        wants = self.units / "timers.target.wants"
+        wants.mkdir()
+        timer = wants / name
+
+        def result(args, timeout=5):
+            if args[0] == "show":
+                return 0, "FragmentPath=" + str(self.units / args[-1]), ""
+            if args[0] == "is-enabled":
+                return 4, "not-found", ""
+            if args[0] == "is-active":
+                return (0, "active", "") if args[1] == name or running else (3, "inactive", "")
+            return 0, "", ""
+
+        running = False
+        with patch.object(lifecycle, "USER", self.units), patch.object(engine, "sysctl", result):
+            self.assertTrue(lifecycle.conflict(name))
+            timer.symlink_to(lifecycle.unit_source(name))
+            self.assertFalse(lifecycle.conflict(name))
+            self.assertFalse(lifecycle.conflict(service))
+            running = True
+            self.assertTrue(lifecycle.conflict(service))
+            timer.unlink()
+            timer.symlink_to(self.home / name)
+            self.assertTrue(lifecycle.conflict(name))
 
     def test_timer_without_primary(self):
         from spark import lifecycle

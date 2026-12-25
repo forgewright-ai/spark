@@ -77,7 +77,18 @@ def conflict(name, *, manager=True):
             if key == "DropInPaths" and value:
                 return True
             if key == "FragmentPath" and value and os.path.realpath(value) != str(unit_source(name)):
-                return True
+                # systemd caches the old link path even after unlink. Only
+                # a validated second link can authorize its reconstruction.
+                if value != str(path) or os.path.lexists(path) or not unit_source(name).is_file():
+                    return True
+                if not scheduled(name):
+                    # Its companion can be cached too. Never target a
+                    # missing service that is still running.
+                    if name != "spark-check.service" or not scheduled("spark-check.timer"):
+                        return True
+                    en, state = unit_state(name)
+                    if en != "not-found" or state not in ("inactive", "failed"):
+                        return True
         if rc and sysctl(["show-environment"], timeout=5)[0] == 0:
             # A manager that cannot inspect a named, installed unit is unsafe.
             return (owned(name) or scheduled(name) or sysctl(["is-enabled", name], timeout=5)[1].strip() in ("enabled", "enabled-runtime")
@@ -85,22 +96,33 @@ def conflict(name, *, manager=True):
     return False
 
 
-def offline():
-    if any(scheduled(name) for name in UNITS):
-        raise ValueError("user manager unavailable -- sign in and retry")
+MANAGER_LOST = "user manager unavailable -- sign in and retry"
 
 
-def check_units():
+def offline(witness=None):
+    if (witness and Path(witness).exists()) or any(scheduled(name) for name in UNITS):
+        raise ValueError(MANAGER_LOST)
+
+
+def check_units(witness=None):
     if init_shape() == "systemd":
         from .engine import sysctl
+        managed = False
         for name in UNITS:
             if conflict(name):
                 raise ValueError("unrecognized user unit %s -- inspect it before continuing" % name)
             if owned(name) or scheduled(name):
                 if sysctl(["show-environment"], timeout=5)[0] == 0:
                     unit_state(name)
+                    managed = True
                 else:
+                    if managed:
+                        raise ValueError(MANAGER_LOST)
                     offline()
+        # Keep this fact for this bootstrap invocation only. A later bus
+        # failure must not turn a required stop into a managerless skip.
+        if managed and witness:
+            Path(witness).touch(exist_ok=False)
     elif IS_MAC:
         for name in ("spark.check", "spark.serve", "spark.forge"):
             for domain, path in jobs(name):
@@ -318,7 +340,7 @@ def detach(name, dry=False):
             return False
         if sysctl(["show-environment"])[0]:
             if os.path.isdir("/run/systemd/system"):
-                raise ValueError("user manager unavailable -- sign in and retry")
+                raise ValueError(MANAGER_LOST)
             return False
         en, active = unit_state(name)
         if active in ("inactive", "failed") and en not in ("enabled", "enabled-runtime"):
@@ -331,7 +353,7 @@ def detach(name, dry=False):
     if sysctl(["show-environment"])[0]:
         if (scheduled(name) or os.path.isdir("/run/systemd/system")
                 or os.path.lexists(Path(STATE_DIR, "spark.backup.json"))):
-            raise ValueError("user manager unavailable -- sign in and retry")
+            raise ValueError(MANAGER_LOST)
         # A container without a booted manager or an enabled unit.
         link.unlink()
         return True
@@ -414,7 +436,7 @@ def tool(name, action):
 def main(args):
     try:
         if args[0] == "activation":
-            print(activation(args[1] == "apply"))
+            print(activation(args[1] == "apply", args[2] if len(args) > 2 else None))
         elif args[0] == "supervisor":
             sys.stdout.buffer.write(render(Path(REPO, "linux/runit", args[1])))
         elif args[0] == "state":
@@ -424,7 +446,7 @@ def main(args):
         elif args[0] == "unload":
             detach_jobs(args[1], scope=args[2])
         elif args[0] == "offline":
-            offline()
+            offline(args[1])
         elif args[0] == "units":
             check_units()
         else:
@@ -439,13 +461,13 @@ def remember_activation():
     vault.write_private(os.path.join(STATE_DIR, "service-policy"), POLICY, durable=True)
 
 
-def activation(apply):
+def activation(apply, witness=None):
     """Never turn the old auto default into new permission to start."""
     from . import config, engine, site, SPARK_ENV, TOKEN_FILE
     cfg = config.load()
     if cfg.client or cfg.base_url:
         return "client"
-    check_units()
+    check_units(witness)
     policy = Path(STATE_DIR, "service-policy")
     if not policy.is_symlink() and policy.is_file() and policy.stat().st_size == len(POLICY) and policy.read_bytes() == POLICY:
         return "configured"

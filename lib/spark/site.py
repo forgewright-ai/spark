@@ -240,6 +240,9 @@ def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_qui
     if p.returncode != 0:
         detail = "setup failed; changes may be partly applied" if settings_saved else "setup failed"
         if setup_quiet:
+            from .lifecycle import MANAGER_LOST
+            if "! spark -- " + MANAGER_LOST in (p.stderr or "").splitlines():
+                say("! " + MANAGER_LOST + " -- services may still be running")
             _package_failure(p.stderr or "")
             say(prefix + detail + " -- spark check")
         else:

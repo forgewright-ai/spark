@@ -258,7 +258,7 @@ from spark.lifecycle import main
 main(sys.argv[1:])
 ' "$REPO/lib" "$@"
 }
-policy=$(lifecycle activation "$MODE")
+policy=$(lifecycle activation "$MODE" "$TMP/user-manager")
 if [ "$policy" = held ]; then
     row skip migration "inactive servers stay off -- spark serve on to start; check SPARK_SERVE_HOST first"
     if [ "$MODE" = apply ]; then
@@ -890,7 +890,7 @@ else
         DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
         export DBUS_SESSION_BUS_ADDRESS
         if ! systemctl --user show-environment >/dev/null 2>&1; then
-            lifecycle offline
+            lifecycle offline "$TMP/user-manager"
             skip systemd "no user systemd here"
         else
             [ "$MODE" = dry ] || systemctl --user daemon-reload
