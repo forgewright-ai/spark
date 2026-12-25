@@ -1,0 +1,6 @@
+#!/bin/sh
+# rendered by spark bootstrap.sh -- @USER@'s services from boot (spark uninstall removes it)
+export USER="@USER@"
+export HOME="@HOME@"
+groups="$(id -Gn "$USER" | tr ' ' ':')"
+exec chpst -u "$USER:$groups" runsvdir "$HOME/.config/spark/sv"

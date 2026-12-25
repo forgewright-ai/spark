@@ -5252,6 +5252,8 @@ def client_units_cases(t):
         for name in ("spark-check.timer", "spark-check.service"):
             os.symlink(_lc.unit_source(name), os.path.join(unitdir, name))
         open(os.path.join(agents, "spark.check.plist"), "w").close()
+        os.mkdir(os.path.join(home, "check"))
+        open(os.path.join(home, "check/run"), "w").close()
 
         def sysctl(args, timeout=20):
             calls.append(" ".join(args))
@@ -5283,7 +5285,8 @@ def client_units_cases(t):
                    (_cf, "load", lambda: Cfg()), (_wi, "forget_peer", lambda: None), (_wi, "drop_cache", lambda: None),
                    (_wi, "plain", lambda cfg, probe=False: True), (_en, "own_pids", lambda cfg: []),
                    (_en, "server_pids", lambda port: []), (_en, "service_state", state), (_en, "sysctl", sysctl),
-                   (_en, "service_stop", lambda noreload, unit="serve": calls.append("stop %s %s" % (noreload, unit))),
+                   (_en, "service_dir", lambda unit: os.path.join(home, unit)),
+                   (_lc, "stop_runit", lambda unit: calls.append("stop True %s" % unit)),
                    (_fs, "_pid", lambda: None)]
         saved = [(o, k, getattr(o, k)) for o, k, _ in patches]
         try:

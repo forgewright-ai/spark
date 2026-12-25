@@ -848,8 +848,11 @@ def cmd_client(args):
                     os.remove(plist)
             elif init_shape() == "runit":
                 # the service dir stays rendered; its `down` file keeps the server off
-                if engine.service_state(cfg, unit) == "loaded":
-                    engine.service_stop(True, unit)
+                if os.path.isfile(os.path.join(engine.service_dir(unit), "run")):
+                    try:
+                        lifecycle.stop_runit(unit)
+                    except (ValueError, OSError) as exc:
+                        die("client transition incomplete -- %s" % exc)
                     done = True
             else:
                 # the check's timer is what is enabled; its service rides it

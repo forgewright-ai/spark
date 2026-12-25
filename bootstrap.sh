@@ -814,18 +814,10 @@ else
                 esac
             else
                 # spark's root service, one fixed shape (lib/spark/uninstall.py
-                # knows it by the marker); the two values baked in are validated
+                # verifies both rendered files); the two values baked in are validated
                 # first, since they land in a root-owned script: a plain user
                 # name, and a HOME contract 3 takes with no space or quote in it
-                root_want=$(cat <<EOF
-#!/bin/sh
-# rendered by spark bootstrap.sh -- $me's services from boot (spark uninstall removes it)
-export USER="$me"
-export HOME="$HOME"
-groups="\$(id -Gn "\$USER" | tr ' ' ':')"
-exec chpst -u "\$USER:\$groups" runsvdir "\$HOME/.config/spark/sv"
-EOF
-)
+                root_want=$(lifecycle supervisor run)
                 # control/t: runsv's TERM makes runsvdir exit at once and leave
                 # the services running, so Void's shutdown signalled each one
                 # twice (runsv and pkill) and llama-server skipped its clean
@@ -835,15 +827,7 @@ EOF
                 # directory holds: the supervise files there are the user's,
                 # and root never writes through them
                 root_t="$root_sv/control/t"
-                t_want=$(cat <<EOF
-#!/bin/sh
-# rendered by spark bootstrap.sh -- stop $me's services cleanly, then runsvdir
-d="$HOME/.config/spark/sv"
-chpst -u "$me" sv -w 15 force-stop "\$d/spark-check" "\$d/spark-serve" "\$d/spark-forge" >/dev/null 2>&1
-kill -HUP "\$(cat supervise/pid)" 2>/dev/null
-exit 0
-EOF
-)
+                t_want=$(lifecycle supervisor term)
                 sv_inputs_ok() {
                     printf '%s' "$me" | grep -qE '^[a-z_][a-z0-9_-]*$' || return 1
                     case $HOME in *[';`$()|&<>"'"'"' ']*) return 1 ;; esac
@@ -891,7 +875,7 @@ EOF
                             *) row todo "$1" "sv up $(sv_show "$d"): not supervised yet -- spark update in a minute" ;;
                         esac
                     fi
-                elif [ ! -f "$d/down" ]; then
+                elif [ ! -f "$d/down" ] || { [ -e "$d/supervise" ] && [ "$(sv_first "$d")" != down: ]; }; then
                     if need "$1" "disable ($3)"; then
                         touch "$d/down"; sv -w 60 stop "$d"
                         [ "$(sv_first "$d")" = down: ] || { echo "! $1 did not stop" >&2; exit 1; }

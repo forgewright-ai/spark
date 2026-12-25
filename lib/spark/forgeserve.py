@@ -2551,7 +2551,10 @@ def cmd_stop(args):
     if st == "loaded":
         if IS_MAC and engine.service_domain(cfg, "forge") == "system":
             return _die("the page runs from boot -- spark serve boot off, or: sudo launchctl bootout %s" % engine.service_target(cfg, "forge"))
-        engine.service_stop(True, "forge")
+        try:
+            engine.service_stop(True, "forge")
+        except (ValueError, OSError) as exc:
+            return _die(str(exc))
         pid = _pid()
         if pid:
             left = engine.wait_gone([pid], 20)

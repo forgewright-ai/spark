@@ -1,0 +1,6 @@
+#!/bin/sh
+# rendered by spark bootstrap.sh -- stop @USER@'s services cleanly, then runsvdir
+d="@HOME@/.config/spark/sv"
+chpst -u "@USER@" sv -w 15 force-stop "$d/spark-check" "$d/spark-serve" "$d/spark-forge" >/dev/null 2>&1
+kill -HUP "$(cat supervise/pid)" 2>/dev/null
+exit 0

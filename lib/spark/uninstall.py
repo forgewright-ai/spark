@@ -19,6 +19,7 @@
 # clean.
 
 import os
+import pwd
 import re
 import shutil
 import sys
@@ -160,13 +161,14 @@ def step_services(ctx):
                 ctx.row("would", "units", "%s stopped, %s removed" % (engine.unit_name(unit), _tilde(d)))
                 continue
             lifecycle.stop_runit(unit)
-        _runit_root(ctx)
+        supervisor_stopped = _runit_root(ctx)
         if not ctx.dry:
             for unit in SV_UNITS:
                 d = engine.service_dir(unit)
                 if not os.path.isdir(d):
                     continue
-                if os.path.lexists(os.path.join(d, "supervise")) and engine.svctl(["exit", d])[0]:
+                if (not supervisor_stopped and os.path.lexists(os.path.join(d, "supervise"))
+                        and engine.svctl(["exit", d])[0]):
                     raise ValueError("could not exit supervisor -- inspect " + d)
                 for rel in ("run", "finish", "log/run", "down"):
                     path = os.path.join(d, rel)
@@ -228,7 +230,7 @@ def _runit_root(ctx):
     /var/service): spark's to remove when bootstrap recorded writing it
     (state/made), else a todo naming both paths. A runsvdir-USER of your
     own keeps running; only spark's three links in its directory go."""
-    user = os.environ.get("USER") or os.path.basename(HOME)
+    user = pwd.getpwuid(os.getuid()).pw_name
     if not SV_USER.match(user):
         return
     root_sv = os.path.join(ETC_SV, "runsvdir-" + user)
@@ -247,13 +249,21 @@ def _runit_root(ctx):
         return
     if os.path.lexists(link) and (not os.path.islink(link) or os.readlink(link) != root_sv):
         raise ValueError("unrecognized supervisor link -- inspect " + link)
-    if "runsvdir" in _made():
-        ctx.root("supervisor", ["sh", "-c", "sv down %s 2>/dev/null; rm -f %s; rm -rf %s" % (link, link, root_sv)],
-                 "runsvdir-%s stopped and removed (%s, %s)" % (user, link, root_sv),
-                 "sudo rm -f %s; sudo rm -rf %s" % (link, root_sv))
-    else:
-        ctx.row("todo", "supervisor", "spark did not record writing %s -- yours to decide: sudo rm -f %s; sudo rm -rf %s"
-                % (root_sv, link, root_sv))
+    if "runsvdir" not in _made():
+        ctx.row("todo", "supervisor", "spark did not record writing %s -- inspect it and %s" % (root_sv, link))
+        return
+    # Leave any local files, including extra controls, intact. Never delete
+    # the service definition unless the supervisor is confirmed down.
+    removed = ctx.root("supervisor", ["sh", "-ec", """
+        sv -w 60 stop "$1"
+        case $(sv status "$1") in down:*) ;; *) exit 1 ;; esac
+        rm -f "$2" "$1/run" "$1/control/t"
+        rmdir "$1/control" "$1" 2>/dev/null || :
+    """, "spark", root_sv, link], "runsvdir-%s stopped, link and scripts removed" % user,
+        "inspect %s and %s before retrying" % (root_sv, link))
+    if not ctx.dry and not removed:
+        raise ValueError("could not confirm supervisor shutdown -- inspect " + root_sv)
+    return removed
 
 
 def step_look(ctx):

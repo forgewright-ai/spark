@@ -1321,9 +1321,10 @@ def service_stop(noreload, unit="serve"):
     short = name[:-8]
     undo = "systemctl --user enable --now " + short
     if noreload:
-        sysctl(["disable", name], timeout=20)
+        lifecycle.disable(name)
+        return undo
     sysctl(["stop", name], timeout=30)
-    return undo if noreload else "systemctl --user start " + short
+    return "systemctl --user start " + short
 
 
 def _launchd_plist(unit):

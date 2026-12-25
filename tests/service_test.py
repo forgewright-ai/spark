@@ -270,6 +270,23 @@ esac
                 self.assertTrue(admin.is_symlink())
                 admin.unlink()
 
+    def test_runtime_unit_must_resolve_to_installed_source(self):
+        from spark import lifecycle
+        name = "spark-serve.service"
+        path = self.units / name
+        path.symlink_to(lifecycle.unit_source(name))
+        runtime = self.home / "runtime"
+        unit = runtime / "systemd/user" / name
+        unit.parent.mkdir(parents=True)
+        self.env["XDG_RUNTIME_DIR"] = str(runtime)
+        unit.symlink_to(self.home / "other.service")
+        self.assertNotEqual(self.activation().returncode, 0)
+        unit.unlink()
+        unit.symlink_to(lifecycle.unit_source(name))
+        self.stub("systemctl", 'case "$2" in is-enabled) echo enabled-runtime;; is-active) echo inactive; exit 3;; esac')
+        p = self.activation()
+        self.assertEqual(p.returncode, 0, p.stderr)
+
     def test_runtime_and_global_enablement(self):
         from spark import lifecycle, engine
         name = "spark-serve.service"
@@ -296,13 +313,16 @@ esac
         from spark import lifecycle
         path = self.units / "spark-serve.service"
         path.symlink_to(lifecycle.unit_source(path.name))
-        self.stub("systemctl", 'case "$2" in is-active|is-enabled) exit 1;; esac')
-        for args in (("client", "http://127.0.0.1:31982"), ("uninstall", "--yes", "--keep-packages")):
-            with self.subTest(args=args):
-                p = self.call(sys.executable, "bin/spark", *args,
-                              SPARK_NO_APPLY="" if args[0] == "uninstall" else "1")
-                self.assertNotEqual(p.returncode, 0)
-                self.assertTrue(path.is_symlink())
+        for error in ("is-enabled", "is-active"):
+            self.stub("systemctl", 'case "$2" in ' + error + ') exit 1;; is-enabled) echo enabled;; is-active) echo active;; esac')
+            for args in (("client", "http://127.0.0.1:31982"), ("uninstall", "--yes", "--keep-packages")):
+                with self.subTest(error=error, args=args):
+                    p = self.call(sys.executable, "bin/spark", *args,
+                                  SPARK_NO_APPLY="" if args[0] == "uninstall" else "1")
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn("cannot confirm", p.stderr + p.stdout)
+                    self.assertTrue(path.is_symlink())
+                    self.assertFalse((self.home / ".config/spark/site.env").exists())
 
     def test_managed_page_obeys_saved_off(self):
         import socket
@@ -366,6 +386,26 @@ esac
         self.assertEqual((root / "local.conf").read_text(), "mine")
         self.assertEqual((root / "log/local.conf").read_text(), "log")
         self.assertFalse((root / "run").exists())
+        self.assertEqual(self.call("sh", "install.sh").returncode, 0)
+        self.assertEqual((root / "local.conf").read_text(), "mine")
+        self.assertEqual((root / "log/local.conf").read_text(), "log")
+
+    @unittest.skipIf(sys.platform == "darwin", "Linux service templates")
+    def test_runit_root_drift(self):
+        import pwd
+        user = pwd.getpwuid(os.getuid()).pw_name
+        runit = self.home / "runit"
+        runit.mkdir()
+        root = self.home / "etc/sv" / ("runsvdir-" + user)
+        root.mkdir(parents=True)
+        run = root / "run"
+        run.write_text("#!/bin/sh\n# rendered by spark bootstrap.sh\n# local\n")
+        self.env.update(SPARK_ETC_RUNIT=str(runit), SPARK_ETC_SV=str(root.parent),
+                        SPARK_VAR_SERVICE=str(self.home / "noservice"), USER=user, SPARK_NO_APPLY="")
+        self.assertNotEqual(self.call("sh", "install.sh").returncode, 0)
+        self.assertNotEqual(self.call(sys.executable, "bin/spark", "uninstall", "--yes",
+                                      "--keep-packages").returncode, 0)
+        self.assertTrue(run.read_text().endswith("# local\n"))
 
     def test_missing_backup_receipt(self):
         backup = self.home / ".local/bin/explain.before-spark"

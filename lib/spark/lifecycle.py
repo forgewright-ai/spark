@@ -44,7 +44,9 @@ def conflict(name, *, manager=True):
             continue
         wanted = root / (target + ".wants") / name if target else None
         for link in root.rglob("*"):
-            if link == path:
+            # enable --runtime also creates a direct link in the runtime
+            # tree to the same installed fragment (not an arbitrary alias).
+            if link == path or (link == runtime / name and owned(name) and linked(link, unit_source(name))):
                 continue
             if link.name == name or (link.is_symlink() and os.path.realpath(link) == str(unit_source(name))):
                 if link != wanted or not link.is_symlink() or os.path.realpath(link) != str(unit_source(name)):
@@ -104,24 +106,52 @@ def check_units():
                 if rc == 0 and (not path.is_file() or not matches):
                     raise ValueError("unrecognized launchd job -- inspect spark." + unit)
     else:
+        user = pwd.getpwuid(os.getuid()).pw_name
+        check_supervisor(Path(os.environ.get("SPARK_ETC_SV") or "/etc/sv", "runsvdir-" + user))
         for base in {Path(CONFIG_DIR), Path(HOME, ".config/spark")}:
             check_runit(base / "sv")
+
+
+def render(template):
+    return template.read_bytes().replace(b"@HOME@", os.fsencode(HOME)).replace(
+        b"@USER@", os.fsencode(pwd.getpwuid(os.getuid()).pw_name))
+
+
+def check_supervisor(root):
+    run = root / "run"
+    if root.is_symlink() or run.is_symlink():
+        raise ValueError("unexpected supervisor link -- inspect " + str(root))
+    if not root.exists():
+        return
+    if not os.path.lexists(run) and not os.path.lexists(root / "control/t"):
+        return  # only non-script files left after a previous removal
+    if not run.is_file():
+        raise ValueError("missing supervisor script -- inspect " + str(root))
+    if b"rendered by spark bootstrap.sh" not in run.read_bytes():
+        return  # independently managed runsvdir
+    for path, name in ((run, "run"), (root / "control/t", "term")):
+        if (path.parent.is_symlink() or path.is_symlink() or not path.is_file()
+                or path.read_bytes() != render(Path(REPO, "linux/runit", name))):
+            raise ValueError("unrecognized supervisor script -- inspect " + str(path))
 
 
 def check_runit(root):
     for unit in ("spark-check", "spark-serve", "spark-forge"):
         d = root / unit
-        if root.is_symlink() or d.is_symlink() or (d / "log").is_symlink():
+        if (root.is_symlink() or d.is_symlink() or (d / "log").is_symlink()
+                or (d / "supervise").is_symlink() or (d / "log/supervise").is_symlink()):
             raise ValueError("unexpected service link -- inspect " + unit)
         if not d.exists():
             continue
+        if not os.path.lexists(d / "run") and not any(
+                os.path.lexists(d / r) for r in ("finish", "log/run", "down")):
+            continue  # only unrelated files left after a previous removal
         for rel in ("run", "finish", "log/run", "down"):
             p = d / rel
             if rel != "run" and not os.path.lexists(p):
                 continue
             template = Path(REPO, "templates/.config/spark/sv", unit, rel)
-            expected = b"" if rel == "down" else template.read_bytes().replace(
-                b"@HOME@", os.fsencode(HOME)).replace(b"@USER@", os.fsencode(pwd.getpwuid(os.getuid()).pw_name))
+            expected = b"" if rel == "down" else render(template)
             if (p.is_symlink() or not p.is_file() or p.stat().st_uid != os.getuid()
                     or p.stat().st_size != len(expected) or p.read_bytes() != expected):
                 raise ValueError("unrecognized service file -- inspect " + str(p))
@@ -130,10 +160,13 @@ def check_runit(root):
 def stop_runit(unit):
     from . import engine
     d = Path(engine.service_dir(unit))
+    if not (d / "run").is_file() and not (d / "supervise").is_dir():
+        return
     os.close(vault.open_private(str(d / "down"), os.O_WRONLY | os.O_CREAT | os.O_APPEND))
     if os.path.lexists(d / "supervise"):
         rc, _, _ = engine.svctl(["stop", str(d)])
-        if rc or engine.sv_status(unit)[0] != "down":
+        status, out, _ = engine.svctl(["status", str(d)])
+        if rc or status or engine.parse_sv_status(out) != "down":
             raise ValueError("cannot confirm service stop -- inspect " + str(d))
 
 
@@ -258,6 +291,8 @@ def main(args):
     try:
         if args[0] == "activation":
             print(activation(args[1] == "apply"))
+        elif args[0] == "supervisor":
+            sys.stdout.buffer.write(render(Path(REPO, "linux/runit", args[1])))
         elif args[0] == "state":
             print(*unit_state(args[1]))
         elif args[0] == "disable":

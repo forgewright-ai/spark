@@ -1019,7 +1019,11 @@ manager before updating enabled services. After a failure, inspect
 `spark check` and the user manager before retrying. Setup refuses
 unrecognized unit files. It saves a displaced ordinary tool beside
 it as `.before-spark`. Uninstall restores a verified, unchanged backup.
-A changed file or link needs your inspection.
+If its receipt is missing, the backup stays there for manual recovery.
+Inspect any local changes, unit aliases and drop-ins before retrying.
+On runit, uninstall checks the rendered scripts and leaves unrelated
+files in place. A failed manager query is not proof that a server
+stopped. Check both its running state and its startup settings.
 
 For rollback, first stop the servers with `spark serve off`, verify
 they are stopped and keep the explicit loopback setting. Check out
