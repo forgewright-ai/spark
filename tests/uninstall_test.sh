@@ -19,6 +19,8 @@ case $(uname -s) in
     *) export SPARK_ETC_RUNIT="$T/no-runit" ;;
 esac
 export SPARK_VAR_SERVICE="$T/no-service"
+# Never point an isolated HOME at a developer's or runner's real manager.
+export XDG_RUNTIME_DIR="$T/runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$T/runtime/bus"
 fakes=
 # shellcheck disable=SC2086  # the pids, word by word
 trap 'kill $fakes 2>/dev/null || true; rm -rf "$T"' EXIT

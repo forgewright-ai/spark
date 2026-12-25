@@ -2738,12 +2738,15 @@ def make_fixture(root, good, stub_url="", real_spark=False):
     _stub(os.path.join(bin_, "sv"),
           "#!/bin/sh\n" + ("echo \"run: $2: (pid 1) 1s\"\n" if good else "echo \"fail: $2: runsv not running\"; exit 1\n"))
     _stub(os.path.join(bin_, "checkupdates"), "#!/bin/sh\n" + ("exit 2\n" if good else "exit 1\n"))
+    # Chaos drives real verbs in an unmanaged scratch home. Its check-only
+    # fixture must not impersonate enabled units without owning the files.
+    managed = good and not real_spark
     _stub(os.path.join(bin_, "systemctl"),
           "#!/bin/sh\n[ \"$2\" = show-environment ] && exit 0\ncase $3 in spark-check.timer) "
-          + ("[ \"$2\" = is-enabled ] && echo enabled || echo active" if good else "echo disabled")
+          + ("[ \"$2\" = is-enabled ] && echo enabled || echo active" if managed else "echo disabled")
           + " ;; *) echo not-found; exit 1 ;; esac\n")
     _stub(os.path.join(bin_, "launchctl"),
-          "#!/bin/sh\ncase $1 in print-disabled) exit 0 ;; print) " + ("case $2 in gui/*/spark.check) exit 0 ;; esac; " if good else "")
+          "#!/bin/sh\ncase $1 in print-disabled) exit 0 ;; print) " + ("case $2 in gui/*/spark.check) exit 0 ;; esac; " if managed else "")
           + "exit 113 ;; esac\n")
     # a plain kernel line: a selftest on a real WSL box must not read the host's
     with open(os.path.join(root, "version"), "w") as f:

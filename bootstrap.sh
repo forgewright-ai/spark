@@ -615,7 +615,7 @@ fi
 
 # =============================================================== 8. tools
 section tools
-"$0" --list-tools | while IFS='	' read -r rel name; do
+sh "$REPO/bootstrap.sh" --list-tools | while IFS='	' read -r rel name; do
     link="$HOME/.local/bin/$name"
     if [ -L "$link" ] && [ "$(readlink "$link")" = "$REPO/$rel" ]; then ok "$name" "$link"
     elif need "$name" "link $link -> $REPO/$rel"; then lifecycle install "$name"; ok "$name" "$link"; fi
@@ -670,13 +670,15 @@ elif [ "$OS" = Darwin ]; then
                 mkdir -p "$agents"
                 [ "$loaded" = 0 ] || launchctl bootout "$dom/$1" 2>/dev/null || true
                 cp "$src/$1.plist" "$plist"
-                launchctl bootstrap "$dom" "$plist" 2>/dev/null || launchctl kickstart -k "$dom/$1" 2>/dev/null || true
+                launchctl bootstrap "$dom" "$plist" 2>/dev/null || launchctl kickstart -k "$dom/$1"
+                launchctl print "$dom/$1" >/dev/null
                 ok "$1" "loaded"
             fi
         else
             if [ "$loaded" = 0 ] && [ ! -f "$plist" ]; then skip "$1" "not installed ($why)"
             elif need "$1" "unload and remove ($why)"; then
-                launchctl bootout "$dom/$1" 2>/dev/null || true; rm -f "$plist"; ok "$1" "removed"
+                [ "$loaded" = 0 ] || launchctl bootout "$dom/$1"
+                rm -f "$plist"; ok "$1" "removed"
             fi
         fi
     }
@@ -790,13 +792,20 @@ else
                 # left in it is not a path spark will guess at
                 your_svdir=$(grep runsvdir "$root_run" 2>/dev/null | tail -1 | awk '{ print $NF }' | tr -d "\"'" | sed "s|\$HOME|$HOME|g")
                 linked=1
-                for s in $sv_units; do [ "$(readlink "$your_svdir/$s" 2>/dev/null)" = "$svdir/$s" ] || linked=0; done
+                for s in $sv_units; do
+                    link="$your_svdir/$s"
+                    [ "$(readlink "$link" 2>/dev/null)" != "$svdir/$s" ] || continue
+                    if [ -n "$your_svdir" ] && { [ -e "$link" ] || [ -L "$link" ]; }; then
+                        echo "! unrecognized service in your runsvdir: $s" >&2; exit 1
+                    fi
+                    linked=0
+                done
                 case $your_svdir in
                     ''|*[" \"'"]*) row todo supervisor "your runsvdir-$me's directory could not be read: link ~/.config/spark/sv/spark-* into it by hand" ;;
                     *)  if [ "$linked" = 1 ]; then ok supervisor "your runsvdir-$me supervises $your_svdir; spark's services are linked there"
                         elif [ ! -d "$your_svdir" ]; then row todo supervisor "your runsvdir-$me's directory could not be read: link ~/.config/spark/sv/spark-* into it by hand"
                         elif need supervisor "link spark-check, spark-serve, spark-forge into $your_svdir (your runsvdir-$me)"; then
-                            for s in $sv_units; do ln -sfn "$svdir/$s" "$your_svdir/$s"; done
+                            for s in $sv_units; do [ -L "$your_svdir/$s" ] || ln -s "$svdir/$s" "$your_svdir/$s"; done
                             # runsvdir scans every 5 s: give runsv time to take spark-check
                             i=0; while [ "$i" -lt 10 ] && [ ! -e "$svdir/spark-check/supervise/ok" ]; do sleep 1; i=$((i + 1)); done
                             ok supervisor "your runsvdir-$me supervises $your_svdir; spark's services are linked there"
@@ -841,6 +850,9 @@ EOF
                 if [ "$(cat "$root_run" 2>/dev/null)" = "$root_want" ] && [ "$(cat "$root_t" 2>/dev/null)" = "$t_want" ] \
                     && [ "$(readlink "$sv_link" 2>/dev/null)" = "$root_sv" ]; then
                     ok supervisor "runsvdir-$me supervises ~/.config/spark/sv from boot"
+                elif [ -L "$root_sv" ] || [ -L "$root_run" ] || [ -L "$root_sv/control" ] || [ -L "$root_t" ] ||
+                     { { [ -L "$sv_link" ] || [ -e "$sv_link" ]; } && [ "$(readlink "$sv_link" 2>/dev/null)" != "$root_sv" ]; }; then
+                    echo "! unrecognized runsvdir path -- inspect $root_sv and $sv_link" >&2; exit 1
                 elif ! sv_inputs_ok; then
                     row todo supervisor "$root_run: the user name $me or the home $HOME cannot ride in a root script -- write it by hand: exec chpst -u $me runsvdir ~/.config/spark/sv"
                 elif need supervisor "write $root_sv, link it into $VAR_SERVICE (sudo)"; then
@@ -879,7 +891,11 @@ EOF
                         esac
                     fi
                 elif [ ! -f "$d/down" ]; then
-                    if need "$1" "disable ($3)"; then touch "$d/down"; sv down "$d" >/dev/null 2>&1 || true; ok "$1" "disabled"; fi
+                    if need "$1" "disable ($3)"; then
+                        touch "$d/down"; sv -w 60 stop "$d"
+                        [ "$(sv_first "$d")" = down: ] || { echo "! $1 did not stop" >&2; exit 1; }
+                        ok "$1" "disabled"
+                    fi
                 else skip "$1" "$4 ($3)"; fi
             }
             sv_row spark-check 1 "" ""

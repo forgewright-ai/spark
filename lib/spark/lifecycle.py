@@ -28,12 +28,14 @@ def owned(name):
 def conflict(name, *, manager=True):
     """An exact link alone cannot authorize a shadowed or overridden unit."""
     path = USER / name
-    if os.path.lexists(path) and not owned(name):
+    if USER.is_symlink() or (os.path.lexists(path) and not owned(name)):
         return True
     if (USER / (name + ".d")).exists():
         return True
-    for link in USER.glob("*.wants/" + name):
-        if not link.is_symlink() or link.resolve() != unit_source(name).resolve():
+    for link in USER.glob("*.*/*"):
+        if link.name != name or not link.parent.name.endswith((".wants", ".requires")):
+            continue
+        if link.parent.is_symlink() or not link.is_symlink() or os.path.realpath(link) != str(unit_source(name)):
             return True
     if manager:
         from .engine import sysctl
@@ -42,11 +44,12 @@ def conflict(name, *, manager=True):
             key, _, value = line.partition("=")
             if key == "DropInPaths" and value:
                 return True
-            if key == "FragmentPath" and value and Path(value).resolve() != unit_source(name).resolve():
+            if key == "FragmentPath" and value and os.path.realpath(value) != str(unit_source(name)):
                 return True
         if rc and sysctl(["show-environment"], timeout=5)[0] == 0:
             # A manager that cannot inspect a named, installed unit is unsafe.
-            return bool(sysctl(["is-enabled", name], timeout=5)[1].strip() in ("enabled", "enabled-runtime"))
+            return (owned(name) or sysctl(["is-enabled", name], timeout=5)[1].strip() in ("enabled", "enabled-runtime")
+                    or sysctl(["is-active", name], timeout=5)[1].strip() in ("active", "activating"))
     return False
 
 
@@ -59,7 +62,9 @@ def check_units():
         for unit in ("check", "serve", "forge"):
             name = "spark.%s.plist" % unit
             source = Path(CONFIG_DIR, "launchd", name)
-            for p in (source, Path(HOME, "Library/LaunchAgents", name), Path("/Library/LaunchDaemons", name)):
+            agent = Path(HOME, "Library/LaunchAgents", name)
+            daemon = Path("/Library/LaunchDaemons", name)
+            for p in (source, agent, daemon):
                 if not os.path.lexists(p):
                     continue
                 import plistlib
@@ -67,16 +72,25 @@ def check_units():
                     with p.open("rb") as f:
                         info = plistlib.load(f)
                     args = info.get("ProgramArguments", [])
-                    if (not p.is_symlink() and info.get("Label") == "spark." + unit
-                            and args[:2] == [str(Path(BIN_DIR, "spark")), unit]
+                    mode = "--porcelain" if unit == "check" else "--foreground"
+                    if (not p.parent.is_symlink() and not p.is_symlink() and info.get("Label") == "spark." + unit
+                            and args == [str(Path(BIN_DIR, "spark")), unit, mode]
                             and "Program" not in info):
                         continue
                 except (OSError, ValueError, plistlib.InvalidFileException):
                     pass
                 raise ValueError("unrecognized launchd file %s -- inspect it first" % name)
+            from . import run
+            for domain, path in (("gui/%d" % os.getuid(), agent), ("system", daemon)):
+                rc, out = run(["launchctl", "print", domain + "/spark." + unit], timeout=5)
+                if rc == 0 and (not path.is_file() or
+                                 not any(line.strip() == "path = " + str(path) for line in out.splitlines())):
+                    raise ValueError("unrecognized launchd job -- inspect spark." + unit)
     else:
         root = Path(CONFIG_DIR, "sv")
         for unit in ("spark-check", "spark-serve", "spark-forge"):
+            if (root / unit).exists() and not (root / unit / "run").is_file():
+                raise ValueError("missing service script -- inspect " + unit)
             for rel in ("run", "finish", "log/run"):
                 p = root / unit / rel
                 if root.is_symlink() or p.parent.is_symlink() or (root / unit).is_symlink() or p.is_symlink():
@@ -96,10 +110,14 @@ def detach(name, dry=False):
     if dry:
         return True
     if sysctl(["show-environment"])[0] == 0:
-        if sysctl(["disable", "--now", name], timeout=30)[0]:
-            raise ValueError("could not disable " + name)
-        if sysctl(["is-active", name])[1].strip() in ("active", "activating", "deactivating"):
-            raise ValueError(name + " is still running")
+        enabled = ("enabled", "enabled-runtime")
+        running = ("active", "activating", "deactivating", "reloading")
+        if sysctl(["is-enabled", name])[1].strip() in enabled or sysctl(["is-active", name])[1].strip() in running:
+            if sysctl(["disable", "--now", name], timeout=30)[0]:
+                raise ValueError("could not disable " + name)
+            if (sysctl(["show-environment"])[0] or sysctl(["is-active", name])[1].strip() in running
+                    or sysctl(["is-enabled", name])[1].strip() in enabled):
+                raise ValueError("could not confirm shutdown of " + name)
     elif any(USER.glob("*.wants/" + name)):
         raise ValueError("user manager unavailable -- sign in and retry")
     if owned(name):

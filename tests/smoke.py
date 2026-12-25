@@ -1813,8 +1813,12 @@ def lan_wait_cases(t):
          "lan_ip never answers a link-local 169.254 address (dhcpcd IPv4LL): the wait goes on", seen)
     for mod in ("serve", "forgeserve"):
         src = open(os.path.join(REPO, "lib", "spark", mod + ".py")).read()
-        t.ok("_wait_lan_ip" not in src and "wait_lan_ip(" in src,
-             "%s waits through spark.wait_lan_ip, the one wait" % mod)
+        if mod == "serve":
+            t.ok("wait_lan_ip" not in src and "host = host or cfg.serve_host" in src,
+                 "the local engine never waits for a route or picks one implicitly")
+        else:
+            t.ok("_wait_lan_ip" not in src and "wait_lan_ip(" in src,
+                 "%s waits through spark.wait_lan_ip, the one wait" % mod)
 
 
 def knowledge_cases(t):
@@ -5226,7 +5230,8 @@ def client_units_cases(t):
     """v1.89.1 (#19): `spark client URL` stops and removes the check unit
     as it does the engine's and the page's, on each init: a client has no
     check timer. Every service manager is a stub, recorded."""
-    from spark import config as _cf, engine as _en, forgeserve as _fs, site as _si, wire as _wi
+    from pathlib import Path
+    from spark import config as _cf, engine as _en, forgeserve as _fs, lifecycle as _lc, site as _si, wire as _wi
 
     class Cfg(_cf.Config):
         port = 8080
@@ -5245,12 +5250,13 @@ def client_units_cases(t):
         os.makedirs(unitdir)
         os.makedirs(agents)
         for name in ("spark-check.timer", "spark-check.service"):
-            os.symlink("/nonexistent/" + name, os.path.join(unitdir, name))
+            os.symlink(_lc.unit_source(name), os.path.join(unitdir, name))
         open(os.path.join(agents, "spark.check.plist"), "w").close()
 
         def sysctl(args, timeout=20):
             calls.append(" ".join(args))
-            return 0, "enabled\n" if args[:2] == ["is-enabled", "spark-check.timer"] else "", ""
+            enabled = args[:2] == ["is-enabled", "spark-check.timer"] and "disable --now spark-check.timer" not in calls
+            return 0, "enabled\n" if enabled else "", ""
 
         def state(cfg, unit="serve"):
             return "loaded" if unit == "check" and shape == "runit" else "absent"
@@ -5264,7 +5270,8 @@ def client_units_cases(t):
             settings.append(("apply", stream, settings_saved))
             return 0
 
-        patches = [(_si, "HOME", home), (_si, "IS_MAC", shape == "launchd"), (_en, "IS_MAC", shape == "launchd"),
+        patches = [(_lc, "USER", Path(unitdir)), (_lc, "init_shape", lambda: "systemd"),
+                   (_si, "HOME", home), (_si, "IS_MAC", shape == "launchd"), (_en, "IS_MAC", shape == "launchd"),
                    (_si, "init_shape", lambda: "runit" if shape == "runit" else "systemd"),
                    (_en, "_runit", lambda: shape == "runit"),
                    (_si, "set_keys", lambda **kv: settings.append(("save", kv))), (_si, "apply", apply),
@@ -9909,6 +9916,12 @@ def main():
             os.environ["XDG_RUNTIME_DIR"] = "/tmp/rt-x"
             t.ok(_eng.user_bus_env()["XDG_RUNTIME_DIR"] == "/tmp/rt-x", "user_bus_env: a set XDG_RUNTIME_DIR is kept")
             with tempfile.TemporaryDirectory() as _sd:
+                from pathlib import Path
+                from spark import lifecycle
+                _user = lifecycle.USER
+                lifecycle.USER = Path(_sd)
+                _user_link = lifecycle.USER / "spark-serve.service"
+                _user_link.symlink_to(lifecycle.unit_source(_user_link.name))
                 _stub = os.path.join(_sd, "systemctl")
                 with open(_stub, "w") as f:
                     f.write("#!/bin/sh\necho 'Failed to connect to user scope bus via local transport' >&2\nexit 1\n")
@@ -9924,6 +9937,8 @@ def main():
                 with open(_stub, "w") as f:
                     f.write("#!/bin/sh\nexit 0\n")
                 t.ok(_eng.kickstart(None) is True, "kickstart: a start that happened returns True")
+                _user_link.unlink()
+                lifecycle.USER = _user
                 os.environ["PATH"] = _path
         finally:
             _eng.IS_MAC = _mac

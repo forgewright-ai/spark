@@ -142,7 +142,7 @@ def step_services(ctx):
                 ctx.root(unit, ["rm", "-f", "/Library/LaunchDaemons/%s.plist" % name], "/Library/LaunchDaemons/%s.plist removed" % name)
             target = "gui/%d/%s" % (os.getuid(), name)
             plist = os.path.join(HOME, "Library", "LaunchAgents", name + ".plist")
-            if not ctx.dry:
+            if not ctx.dry and os.path.isfile(plist):
                 run(["launchctl", "bootout", target], timeout=20)
             if os.path.exists(plist):
                 ctx.remove(unit, plist, "%s stopped, %s removed" % (name, _tilde(plist)))
@@ -198,7 +198,11 @@ def step_services(ctx):
         engine.forget()
         ctx.row("ok", "processes", "the page and the engine stopped")
     launchd = os.path.join(CONFIG_DIR, "launchd")
-    ctx.remove("launchd", launchd)
+    if IS_MAC and not os.path.islink(launchd):
+        for unit in ("check", "serve", "forge"):
+            ctx.remove("launchd", os.path.join(launchd, "spark.%s.plist" % unit))
+        if not ctx.dry:
+            _rmdir_empty(launchd)
 
 
 def foreign_svdir(text):
@@ -230,9 +234,11 @@ def _runit_root(ctx):
         d = foreign_svdir(text)
         for unit in SV_UNITS:
             p = os.path.join(d, "spark-" + unit) if d else ""
-            if p and os.path.islink(p):
+            if p and os.path.islink(p) and os.readlink(p) == os.path.join(CONFIG_DIR, "sv", "spark-" + unit):
                 ctx.remove("units", p, "%s unlinked from your runsvdir-%s" % (_tilde(p), user))
         return
+    if os.path.lexists(link) and (not os.path.islink(link) or os.readlink(link) != root_sv):
+        raise ValueError("unrecognized supervisor link -- inspect " + link)
     if "runsvdir" in _made():
         ctx.root("supervisor", ["sh", "-c", "sv down %s 2>/dev/null; rm -f %s; rm -rf %s" % (link, link, root_sv)],
                  "runsvdir-%s stopped and removed (%s, %s)" % (user, link, root_sv),
@@ -512,7 +518,7 @@ def step_state_config(ctx):
             known = name in SPARK_CONFIG or (ctx.purge and name in KEEP_CONFIG)
             if _spark_link(p) or (os.path.islink(p) and not os.path.exists(p)) or known:
                 ctx.remove("config", p)
-            elif name in ("launchd", "sv", "words.d") or name.startswith("spark-") and name.endswith(".terminal"):
+            elif name == "words.d" or name.startswith("spark-") and name.endswith(".terminal"):
                 ctx.remove("config", p)
             else:
                 ctx.kept.append(p)          # not ours to judge: named at the end

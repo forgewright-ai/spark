@@ -617,7 +617,7 @@ def main():
         def foreground_warms(name, extra, want, what):
             path = os.path.join(tmp, name + ".out")
             with open(path, "w") as log:
-                p = subprocess.Popen([sys.executable, SPARK, "serve", "--foreground"], env=dict(env, **extra),
+                p = subprocess.Popen([sys.executable, SPARK, "serve", "--foreground"], env=dict(env, SPARK_SERVICE="auto", **extra),
                                      stdout=log, stderr=subprocess.STDOUT)
             deadline = time.time() + 15
             seen = ""
