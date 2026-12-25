@@ -448,6 +448,9 @@ def row_services(ctx):
             worst = WARN if worst == OK else worst
         else:
             parts.append("serve on")
+    elif not runit and sac in ("failed", "activating", "deactivating", "reloading", "refreshing"):
+        parts.append("serve " + sac)
+        worst = WARN if worst == OK else worst
     elif sac == "active" and on_demand("serve", sen):
         parts.append("serve on (manual start)")
     elif sac == "active":
@@ -467,6 +470,9 @@ def row_services(ctx):
         if fac != "active":
             remedies.append(engine.restart_line("forge"))
             worst = WARN if worst == OK else worst
+    elif not runit and fac in ("failed", "activating", "deactivating", "reloading", "refreshing"):
+        parts.append("forge " + fac)
+        worst = WARN if worst == OK else worst
     elif fac == "active" and on_demand("forge", fen):
         parts.append("forge on (manual start)")
     elif fac == "active":

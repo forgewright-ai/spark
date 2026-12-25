@@ -397,6 +397,20 @@ with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdo
             'MODEL_FIXTURE="fixture.gguf https://example.invalid/m 5 %s 1"\nMODEL_FIXTURE_LICENSE="MIT"\n'
             % hashlib.sha256(b"model").hexdigest())
 
+    def test_on_demand_failure_is_visible(self):
+        from spark import check, config, lifecycle
+        cfg = config.load()
+        for server, page in (("failed", "activating"), ("deactivating", "failed")):
+            with patch.object(check, "IS_MAC", False), patch.object(check, "init_shape", return_value="systemd"), \
+                    patch.object(check, "_systemd_user", side_effect=[("enabled", "active"),
+                                 ("linked", server), ("linked-runtime", page)]), \
+                    patch.object(lifecycle, "owned", return_value=True), \
+                    patch.object(lifecycle, "conflict", return_value=False):
+                row = check.row_services(SimpleNamespace(cfg=cfg))
+                self.assertEqual(row.status, check.WARN)
+                self.assertIn("serve " + server, row.value)
+                self.assertIn("forge " + page, row.value)
+
     def test_update_preserves_startup(self):
         from spark.lifecycle import POLICY
         self.installed_model()
@@ -434,6 +448,8 @@ esac
                 self.assertEqual(p.returncode, code, p.stdout + p.stderr)
                 if code:
                     self.assertIn("setup pending", p.stdout)
+                    if sa == "failed":
+                        self.assertIn("systemctl --user start spark-serve.service", p.stdout)
 
         # Even without a migration receipt, an existing boot schedule
         # must not be silently removed or converted to permanent startup.

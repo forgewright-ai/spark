@@ -928,7 +928,8 @@ else
                         case "$active" in
                             active) ok "$label" "$en, active" ;;
                             inactive) skip "$label" "$en, stopped" ;;
-                            *) echo "! $label is $active -- run spark check services" >&2; exit 1 ;;
+                            failed) echo "! $label failed -- to start it, run systemctl --user start $unit" >&2; exit 1 ;;
+                            *) echo "! $label is $active -- retry spark update when it settles" >&2; exit 1 ;;
                         esac
                         return 0
                     fi
