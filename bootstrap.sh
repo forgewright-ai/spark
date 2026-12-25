@@ -198,12 +198,13 @@ sudo_upfront() {
     steps=$(root_pending) || exit 1
     [ -n "$steps" ] || return 0                 # no step needs root: nothing to ask
     if ! command -v sudo >/dev/null 2>&1; then
-        echo "! sudo is needed for $steps, and there is none here -- nothing changed" >&2
+        echo "! sudo is needed for $steps, and there is none here -- setup stopped" >&2
         exit 1
     fi
     printf 'spark needs sudo once, now, for %s.\n' "$steps"
     if ! sudo -v; then
-        echo "! no sudo -- nothing changed" >&2
+        if [ "${SPARK_UPDATING:-}" = 1 ]; then echo "! sudo denied -- setup stopped" >&2
+        else echo "! no sudo -- nothing changed" >&2; fi
         exit 1
     fi
 }
@@ -915,9 +916,14 @@ else
                 if [ "$wanted" = 1 ]; then
                     # A manually started linked unit has no permission
                     # to start at login. Keep its existing activation.
-                    if [ "${SPARK_UPDATING:-}" = 1 ] && [ "$active" = active ] && [ "$unit" != spark-check.timer ]; then
-                        ok "$label" "$en, active"
-                        return 0
+                    if [ "${SPARK_UPDATING:-}" = 1 ] && [ "$unit" != spark-check.timer ]; then
+                        case "$en:$active" in
+                            *:active) ok "$label" "$en, active"; return 0 ;;
+                            linked:inactive|linked-runtime:inactive|disabled:inactive)
+                                skip "$label" "off -- spark serve on to start"
+                                return 0 ;;
+                            *:deactivating) echo "! $label is stopping -- retry spark update" >&2; exit 1 ;;
+                        esac
                     fi
                     if [ "$en" != enabled ]; then
                         need "$label" "systemctl --user enable --now $unit" || return 0

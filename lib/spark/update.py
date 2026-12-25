@@ -204,6 +204,12 @@ def _preflight(dry):
         return
     try:
         lifecycle.activation(False)
+        if dry:
+            cfg = config.load()
+            if not (cfg.client or cfg.base_url) and engine.own_pids(cfg):
+                host = cfg.own("SPARK_SERVE_HOST", "127.0.0.1")
+                if engine.bound_host(cfg) != host:
+                    say("! running engine differs from spark.env -- spark update")
     except lifecycle.AddressChoice as choice:
         if dry or not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise
@@ -224,7 +230,7 @@ def _preflight(dry):
         elif answer == "keep" and old and engine.bound_host(cfg) == old:
             host = old
         else:
-            raise ValueError("address unchanged") from None
+            raise ValueError("address unchanged -- run spark update to choose again") from None
         site.set_keys(_file=SPARK_ENV, _quiet=True, _expected=snapshot[0] if snapshot else "",
                       SPARK_SERVE_HOST=host)
 

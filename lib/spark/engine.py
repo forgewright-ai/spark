@@ -721,6 +721,8 @@ def bound_host(cfg):
     """Only an unambiguous, locally owned live bind can be kept."""
     from . import bind_check, own_address
     argv = live_args(cfg) or []
+    if " --api-key-file %s " % cfg.local_token_file not in " " + " ".join(argv) + " ":
+        return ""
     hosts = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--host"]
     if len(hosts) != 1 or any(a.startswith("--host=") for a in argv):
         return ""

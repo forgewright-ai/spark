@@ -218,6 +218,8 @@ RELSPARK="$T/rel/bin/spark"
 r=$(row "$RELSPARK")
 [ "$r" = "warn: v1.0 is not signed" ] && ok "signed row: warns at an unsigned tag" || bad "signed row at v1.0: $r"
 
+# A tag first seen by a preview must stay outside the installed refs.
+git -C "$T/rel" update-ref -d refs/tags/v1.1
 refs=$(git -C "$T/rel" show-ref)
 out=$("$RELSPARK" update --dry-run 2>&1) && ok "detached --dry-run exits 0" || bad "detached --dry-run: rc $? $out"
 printf '%s\n' "$out" | grep -q 'would move to v1.1 (signed by spark-release; was v1.0)' && ok "detached --dry-run says it would move, signed" || bad "detached --dry-run: $out"

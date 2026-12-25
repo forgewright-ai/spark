@@ -672,7 +672,8 @@ def row_serve(ctx):
                   "spark serve on" if st != "disabled" else "")
     if st == "loaded" or ctx.cfg.own("SPARK_SERVE_HOST"):
         want = ctx.cfg.own("SPARK_SERVE_HOST", "127.0.0.1")
-        if url != "http://%s:%d" % (want, ctx.cfg.port):
+        if url != "http://%s:%d" % (want, ctx.cfg.port) or (
+                engine.live_args(ctx.cfg) and engine.bound_host(ctx.cfg) != want):
             return warn("engine address differs from spark.env", "spark update")
     h = wire.health(url)
     host = url.split("//")[-1].split(":")[0]

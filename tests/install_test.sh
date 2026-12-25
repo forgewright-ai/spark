@@ -882,4 +882,15 @@ else
     bad "$step pending, at a terminal (rc $rc): $(printf '%s\n' "$out" | grep -iE 'sudo|^!' | head -3 | tr '\n' ' ')"
 fi
 
+# A blocked service plan must not be turned into a generic sudo request.
+mkdir -p "$S/home-blocked/.config/systemd/user" "$S/home-blocked/Library/LaunchAgents"
+echo foreign >"$S/home-blocked/.config/systemd/user/spark-serve.service"
+echo foreign >"$S/home-blocked/Library/LaunchAgents/spark.serve.plist"
+rc=0; out=$(at_tty "$S/home-blocked" "$pm" "$site") || rc=$?
+if [ "$rc" = 1 ] && printf '%s\n' "$out" | grep -q 'unrecognized' && ! printf '%s\n' "$out" | grep -qiE 'needs sudo|no sudo|sudo called|may not run sudo'; then
+    ok "an incomplete plan names the problem before asking for sudo"
+else
+    bad "a blocked plan at a terminal (rc $rc): $(printf '%s\n' "$out" | head -3 | tr '\n' ' ')"
+fi
+
 [ "$fail" -eq 0 ] && echo "install_test: all ok" || { echo "install_test: FAILED"; exit 1; }
