@@ -14,6 +14,9 @@ case $(uname -s) in
     *) export SPARK_ETC_RUNIT="$T/no-runit" ;;
 esac
 export SPARK_VAR_SERVICE="$T/no-service"
+# The installed links belong to this HOME. The host user manager has a
+# different unit search path and must never serve as its test double.
+export XDG_RUNTIME_DIR="$T/runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$T/runtime/bus"
 # Package cases start without a GPU; the Vulkan cases supply their own
 # DRM tree explicitly. A host GPU must not change a dry-run's packages.
 export SPARK_SYSFS_DRM="$T/nodrm"
