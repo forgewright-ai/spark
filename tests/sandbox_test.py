@@ -615,11 +615,115 @@ def test_apply_delete_retry_linux():
           and gone(run), (n, problems, sorted(os.listdir(root))))
 
 
+def test_proven_delete_retry():
+    for change in ("retry", "new child", "link", "edit", "replacement", "directory", "metadata"):
+        root, run, src = manifest_run({"tree/sub/a": "a", "tree/sub/b": "b"}, {"new": "pending"}, ["tree"])
+        path = os.path.join(root, "tree/sub/b")
+        start = run["start"]
+        unlink = os.unlink
+
+        def stop(name, **kw):
+            if name == "b":
+                raise PermissionError(errno.EACCES, "permission denied")
+            return unlink(name, **kw)
+
+        with patch.object(os, "unlink", side_effect=stop):
+            refused("tree: a denied child stops this apply", lambda: sandbox.apply(run), "delete")
+        check("tree: only a prefix removed", os.path.isfile(path) and not os.path.exists(os.path.join(root, "tree/sub/a")))
+        sandbox.release(run)
+        box = sandbox.claim(run["id"])
+        if change == "retry":
+            n, _ = sandbox.apply(box, sandbox.changes(box))
+            check("tree: verified retry uses the original start", box["start"] == start and n == 2 and gone(box)
+                  and not os.path.exists(os.path.join(root, "tree")) and read(os.path.join(root, "new")) == "pending")
+            continue
+        time.sleep(0.01)
+        if change == "new child":
+            put(root, "tree/sub/new", "user")
+        elif change == "link":
+            os.unlink(path)
+            os.symlink(put(root, "outside", "safe"), path)
+        elif change == "edit":
+            put(root, "tree/sub/b", "user")
+            os.utime(path, (1, 1))
+        elif change == "replacement":
+            os.rename(path, path + ".old")
+            put(root, "tree/sub/b", "b")
+        elif change == "directory":
+            os.rename(os.path.dirname(path), os.path.join(root, "old"))
+            put(root, "tree/sub/b", "b")
+        elif change == "metadata":
+            os.chmod(os.path.dirname(path), 0o755)
+        refused("tree: retry refuses " + change, lambda: sandbox.apply(box), "changed here")
+        check("tree: user paths and recovery bytes survive " + change, os.path.lexists(path)
+              and read(os.path.join(src, "new")) == "pending" and not os.path.exists(os.path.join(root, "new")))
+        sandbox.discard(box)
+
+
+def test_interrupted_delete():
+    if not hasattr(os, "fork"):
+        return
+    for replacement in (False, True):
+        root, run, src = manifest_run({"tree/a": "first", "tree/b": "second"}, {"new": "new"}, ["tree"])
+        sandbox.mark(run, "waiting")
+        sandbox.release(run)
+        pid = os.fork()
+        if not pid:
+            # Emulate death just after unlink, before normal cleanup or the
+            # return to the recursive walker. The kernel releases the lock.
+            unlink = os.unlink
+
+            def crash(name, **kw):
+                unlink(name, **kw)
+                if name == "a":
+                    os._exit(91)
+
+            try:
+                with patch.object(os, "unlink", side_effect=crash):
+                    sandbox.apply(sandbox.claim(run["id"]))
+            finally:
+                os._exit(92)
+        status = os.waitpid(pid, 0)[1]
+        temps = [n for n in os.listdir(root) if n.startswith(".spark-apply-")]
+        check("interrupt: a child went and the staged file stayed", status == 91 << 8 and len(temps) == 1)
+        if replacement:
+            os.unlink(os.path.join(root, temps[0]))
+            put(root, temps[0], "mine")
+        put(root, ".spark-apply-abcdefabcdef.tmp", "unrelated")
+        box = sandbox.claim(run["id"])
+        n, _ = sandbox.apply(box, sandbox.changes(box))
+        check("interrupt: restart finishes only verified work", n == 2 and gone(box) and read(os.path.join(root, "new")) == "new")
+        check("interrupt: remove only owned temps", read(os.path.join(root, ".spark-apply-abcdefabcdef.tmp")) == "unrelated"
+              and (read(os.path.join(root, temps[0])) == "mine" if replacement else not os.path.lexists(os.path.join(root, temps[0]))))
+
+
+def test_concurrent_apply():
+    for change in ("target", "stage", "child"):
+        root, run, src = manifest_run({"old": "old", "tree/a": "a"}, {"old": "new"}, ["tree"])
+        stage = sandbox._stage
+
+        def concurrent(*args):
+            tmp, stamp = stage(*args)
+            if change == "stage":
+                os.rename(os.path.join(root, tmp), os.path.join(root, "moved"))
+                put(root, tmp, "mine")
+            else:
+                put(root, "old" if change == "target" else "tree/user", "mine")
+            return tmp, stamp
+
+        with patch.object(sandbox, "_stage", side_effect=concurrent):
+            refused("concurrent: refuse changed " + change, lambda: sandbox.apply(run))
+        check("concurrent: the new bytes survive " + change,
+              read(os.path.join(root, "old")) == ("mine" if change == "target" else "old")
+              and os.path.exists(os.path.join(root, "tree/a")) and read(os.path.join(src, "old")) == "new")
+        sandbox.discard(run)
+
+
 def test_apply_partial_delete_conflict():
     root, run, src = manifest_run({"tree/a": "a\n", "tree/b": "b\n"}, {"new": "new\n"}, ["tree"])
     rm = sandbox._rm
 
-    def partial_delete(fd, name):
+    def partial_delete(fd, name, *args):
         if name != "tree":
             return rm(fd, name)
         tree_fd = os.open(name, sandbox._DIR_FLAGS, dir_fd=fd)
@@ -1841,7 +1945,7 @@ def main():
     args = parser.parse_args()
     tests = (test_required_capability, test_upper_walk, test_visible, test_whiteout_and_opaque, test_overlay_marks, test_review_max,
               test_apply, test_selective_review, test_review_group, test_apply_stage_failure, test_apply_place_retry, test_apply_delete_retry,
-              test_apply_copy_missing, test_apply_delete_retry_linux, test_apply_partial_delete_conflict, test_apply_retry_conflict, test_apply_exclusions_and_output, test_unapplied_visible,
+              test_apply_copy_missing, test_apply_delete_retry_linux, test_apply_partial_delete_conflict, test_proven_delete_retry, test_interrupted_delete, test_concurrent_apply, test_apply_retry_conflict, test_apply_exclusions_and_output, test_unapplied_visible,
               test_apply_create_and_mode_retry, test_apply_failure_record, test_apply_hash_failure,
               test_reviewed, test_lock_refused, test_conflict_refused, test_git, test_gitfile_bypass,
               test_git_shapes, test_symlink_redirect, test_discard_mode000, test_run_lock, test_cap_lock,
