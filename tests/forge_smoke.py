@@ -1702,6 +1702,11 @@ def main():
         rc, out, _ = spark("forge", "off")
         ok(rc == 0 and "not running" in out, "stop before start: not running, exit 0", out)
 
+        rc, out, err = spark("forge", "--foreground")
+        ok(rc == 78 and "managed page is off" in err, "a managed start respects the saved off", out + err)
+        # Restore the default for the managed foreground and duplicate-start tests.
+        with open(home + "/.config/spark/spark.env", "w") as cfg:
+            cfg.write("SPARK_FORGE=auto\n")
         # the server, in the foreground
         p = subprocess.Popen([sys.executable, "-c", FORGE_WRAP, os.path.join(REPO, "lib"), SPARK, "forge", "--foreground"],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -3352,6 +3357,8 @@ def main():
             spark("forge", "off", "--force")
         rc, out, _ = spark("forge", "off")
         ok(rc == 0 and "not running" in out, "stopped for good", out)
+        with open(home + "/.config/spark/spark.env", "w") as cfg:
+            cfg.write("SPARK_FORGE=auto\n")
         # v1.91: the page over TLS. A scratch pair from the openssl binary,
         # skipped with a notice where there is none, as shellcheck is
         exe = shutil.which("openssl")
@@ -3406,7 +3413,7 @@ def main():
         ok(rc == 0 and gone and ("sv down " + fsvd) in open(svlog).read(), "forge off: sv down, the unit's server gone", out + err)
         shutil.rmtree(home + "/.config/spark/sv")
         os.remove(state + "/serve-url")
-        rc, out, err = spark("forge", "--foreground")
+        rc, out, err = spark("forge", "--foreground", "--host", "127.0.0.1")
         ok(rc == 78 and "no model" in err, "no serve-url, no engine, no model -> 78", err)
 
     stub.shutdown()

@@ -75,8 +75,11 @@ def check_units():
         for name in UNITS:
             if conflict(name):
                 raise ValueError("unrecognized user unit %s -- inspect it before continuing" % name)
-            if owned(name) and sysctl(["show-environment"], timeout=5)[0] == 0:
-                unit_state(name)
+            if owned(name):
+                if sysctl(["show-environment"], timeout=5)[0] == 0:
+                    unit_state(name)
+                elif any(USER.glob("*.wants/" + name)):
+                    raise ValueError("user manager unavailable -- sign in and retry")
     elif IS_MAC:
         for unit in ("check", "serve", "forge"):
             name = "spark.%s.plist" % unit
@@ -201,13 +204,29 @@ def disable(name):
         cmd = ["stop", name]
     else:
         return
-    if sysctl(cmd, timeout=60)[0] or sysctl(["show-environment"])[0]:
-        raise ValueError("could not confirm shutdown of " + name)
+    try:
+        if sysctl(cmd, timeout=60)[0] or sysctl(["show-environment"])[0]:
+            raise ValueError("could not confirm shutdown of " + name)
+        verify_stopped(name)
+    except (ValueError, OSError):
+        restore_unit_link(name)
+        raise
+
+
+def verify_stopped(name):
     en, active = unit_state(name)
     if active not in ("inactive", "failed"):
         raise ValueError("still running -- inspect " + name)
     if en in ("enabled", "enabled-runtime"):
         raise ValueError("stopped but still enabled -- inspect " + name)
+
+
+def restore_unit_link(name):
+    # disable --now can unlink the fragment before the stop fails. Keep
+    # this ownership evidence for a retry, without enabling or replacing.
+    link = USER / name
+    if not os.path.lexists(link):
+        link.symlink_to(unit_source(name))
 
 
 def detach(name, dry=False):
@@ -220,12 +239,23 @@ def detach(name, dry=False):
         raise ValueError("unrecognized unit -- inspect " + name)
     if dry:
         return True
-    if sysctl(["show-environment"])[0] == 0:
-        disable(name)
-    elif any(USER.glob("*.wants/" + name)):
-        raise ValueError("user manager unavailable -- sign in and retry")
+    if sysctl(["show-environment"])[0]:
+        if (any(USER.glob("*.wants/" + name)) or os.path.isdir("/run/systemd/system")
+                or os.path.lexists(Path(STATE_DIR, "spark.backup.json"))):
+            raise ValueError("user manager unavailable -- sign in and retry")
+        # A container without a booted manager or an enabled unit.
+        link.unlink()
+        return True
+    disable(name)
     if owned(name):
         link.unlink()
+    try:
+        if sysctl(["daemon-reload"], timeout=30)[0]:
+            raise ValueError("cannot reload user manager after removing " + name)
+        verify_stopped(name)
+    except (ValueError, OSError):
+        restore_unit_link(name)
+        raise
     return True
 
 

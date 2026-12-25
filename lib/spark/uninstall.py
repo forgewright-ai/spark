@@ -133,9 +133,9 @@ def step_services(ctx):
     unit files. Nothing of spark's runs after this."""
     from . import engine        # never forgeserve: its import writes the version cache
     cfg = ctx.cfg
-    if cfg.client:
-        ctx.row("skip", "services", "a client: no units here")
-    elif IS_MAC:
+    # A client transition may have saved its settings but failed before
+    # detaching the timer. Never hand a scheduled command to a restored tool.
+    if IS_MAC:
         for unit in ("forge", "serve", "check"):
             name = engine.unit_name(unit)
             if engine.service_domain(cfg, unit) == "system":

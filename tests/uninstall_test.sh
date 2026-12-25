@@ -33,6 +33,22 @@ echo "uninstall_test: $T"
 mkdir -p "$T/bin"
 printf '#!/bin/sh\necho "SUDO CALLED: $*" >&2; exit 97\n' > "$T/bin/sudo"; chmod +x "$T/bin/sudo"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/micro"; chmod +x "$T/bin/micro"
+# Model the linked, inactive units created by install.sh. Do not couple
+# this disposable home to whether the host booted systemd. service_test.py
+# covers unavailable managers, failed disable and active timers.
+cat > "$T/bin/systemctl" <<'SH'
+#!/bin/sh
+[ "$1" = --user ] || exit 1
+case "$2" in
+    is-enabled)
+        if [ -L "$HOME/.config/systemd/user/$3" ]; then echo linked; exit 1; fi
+        echo not-found; exit 4 ;;
+    is-active) echo inactive; exit 3 ;;
+    show|show-environment|daemon-reload) exit 0 ;;
+    *) exit 1 ;;
+esac
+SH
+chmod +x "$T/bin/systemctl"
 export PATH="$T/bin:$PATH" SPARK_NO_REFRESH=1 TERM=xterm-256color
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 unset SPARK_HOME SPARK_REPO SPARK_NO_APPLY SPARK_YES SITE_THEME SITE_AI_MODEL SITE_HEADLESS

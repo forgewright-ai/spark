@@ -1024,6 +1024,10 @@ Inspect any local changes, unit aliases and drop-ins before retrying.
 On runit, uninstall checks the rendered scripts and leaves unrelated
 files in place. A failed manager query is not proof that a server
 stopped. Check both its running state and its startup settings.
+If a switch to client mode was interrupted, sign in to the user
+manager and retry the switch or uninstall. Even with client settings
+saved, an old timer can remain active. Uninstall must stop and disable
+it before restoring a previous command.
 
 For rollback, first stop the servers with `spark serve off`, verify
 they are stopped and keep the explicit loopback setting. Check out

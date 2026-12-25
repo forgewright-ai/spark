@@ -179,6 +179,24 @@ def set_keys(_file=None, _quiet=False, _seed=None, **kv):
     return True
 
 
+def _package_failure(stderr):
+    """Repeat only known package names, never package-manager output."""
+    from . import packages
+    known = {name for group in packages.groups().values() for name in group}
+    for line in stderr.splitlines():
+        match = re.fullmatch(r"! (packages unavailable|apt install failed): (.+)", line)
+        if match:
+            names = match[2].split()
+            if names and all(name in known for name in names):
+                reason = "no apt candidate" if match[1] == "packages unavailable" else match[1]
+                say("! %s: %s -- check sources, sudo access and sudo apt-get update" % (reason, " ".join(names)))
+                return
+        missing = re.fullmatch(r"! (\S+) still missing after apt install -- check dpkg", line)
+        if missing and missing[1] in known:
+            say("! %s still missing after apt install -- check dpkg" % missing[1])
+            return
+
+
 def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_quiet=False):
     """Run bootstrap.sh and show the rows that matter for this change.
     stream=True at a terminal hands bootstrap the terminal unfiltered, so
@@ -222,6 +240,7 @@ def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_qui
     if p.returncode != 0:
         detail = "setup failed; changes may be partly applied" if settings_saved else "setup failed"
         if setup_quiet:
+            _package_failure(p.stderr or "")
             say(prefix + detail + " -- spark check")
         else:
             say(prefix + detail + (" (see above)" if live else ":\n" + (p.stderr or p.stdout)[-800:]))

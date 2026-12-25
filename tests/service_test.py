@@ -407,6 +407,80 @@ esac
                                       "--keep-packages").returncode, 0)
         self.assertTrue(run.read_text().endswith("# local\n"))
 
+    def test_client_interruption_keeps_tool_until_timer_removed(self):
+        from spark import lifecycle
+        h = self.home
+        dest = h / ".local/bin/spark"
+        dest.write_text("original")
+        state = h / ".local/state/spark"
+        state.mkdir(parents=True)
+        with patch.object(lifecycle, "BIN_DIR", str(dest.parent)), patch.object(lifecycle, "STATE_DIR", str(state)):
+            lifecycle.tool("spark", "install")
+        timer = self.units / "spark-check.timer"
+        check = self.units / "spark-check.service"
+        for link in (timer, check):
+            link.symlink_to(lifecycle.unit_source(link.name))
+        wants = self.units / "timers.target.wants"
+        wants.mkdir()
+        wanted = wants / timer.name
+        wanted.symlink_to(timer)
+        self.stub("systemctl", """
+echo "$*" >> "$HOME/log"
+test "$BUS" != missing || exit 1
+case "$2" in
+    is-enabled)
+        if [ "$3" = spark-check.timer ] && [ ! -f "$HOME/stopped" ]; then echo enabled; else echo linked; exit 1; fi ;;
+    is-active)
+        if [ "$3" = spark-check.timer ] && [ ! -f "$HOME/stopped" ]; then echo active; else echo inactive; exit 3; fi ;;
+    disable)
+        cd "$HOME/.config/systemd/user" || exit 1
+        unlink spark-check.timer
+        test "$BUS" != failure || exit 1
+        unlink timers.target.wants/spark-check.timer
+        touch "$HOME/stopped" ;;
+esac
+""")
+        client = (str(dest), "client", "http://127.0.0.1:31982")
+        self.assertNotEqual(self.call(*client, BUS="missing").returncode, 0)
+        site = h / ".config/spark/site.env"
+        with self.subTest("preflight"):
+            self.assertFalse(site.exists())
+        # Recover even if an earlier client command had already saved the peer.
+        site.write_text("SITE_AI_MODEL=none\nSITE_PEER_AI_URL=http://127.0.0.1:31982\n")
+        uninstall = (str(dest), "uninstall", "--yes", "--keep-packages")
+        for mode in ("missing", "failure", "missing"):
+            p = self.call(*uninstall, BUS=mode, SPARK_NO_APPLY="")
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            self.assertTrue(timer.is_symlink() and wanted.is_symlink() and dest.is_symlink())
+            self.assertFalse((h / "stopped").exists())
+            self.assertTrue((state / "spark.backup.json").exists())
+        p = self.call(*uninstall, BUS="restored", SPARK_NO_APPLY="")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((h / "stopped").exists())
+        self.assertFalse(any(link.is_symlink() for link in (timer, check, wanted)))
+        self.assertEqual(dest.read_text(), "original")
+        self.assertIn("--user daemon-reload", (h / "log").read_text())
+
+    @unittest.skipIf(sys.platform == "darwin", "apt setup fixture on Linux")
+    def test_quiet_setup_package_failure(self):
+        h = self.home
+        (h / "os").write_text("ID=debian\n")
+        self.env.update(SPARK_NO_APPLY="", SPARK_OS_RELEASE=str(h / "os"), SITE_AI_BUILD="cpu",
+                        SPARK_SYSFS_DRM=str(h / "none"), SITE_AI_MODEL="none", SHELL="/bin/bash")
+        self.stub("dpkg-query", 'case "$*" in *libgomp1*) exit 1;; esac; echo "install ok installed"')
+        self.stub("systemctl", "exit 1")
+        self.stub("apt-cache", 'echo "  Candidate: $CANDIDATE"')
+        self.stub("sudo", 'echo private-fixture >&2; exit 1')
+        self.stub("apt-get", 'echo private-fixture >&2; exit 1')
+        for candidate, reason in (("(none)", "no apt candidate"), ("1", "apt install failed")):
+            with self.subTest(candidate=candidate):
+                p = self.call(sys.executable, "bin/spark", "setup", "--yes", "--no-demo", "--no-serve",
+                              "--model", "none", CANDIDATE=candidate)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertNotIn("private-fixture", p.stdout + p.stderr)
+                self.assertIn(reason, p.stdout + p.stderr)
+                self.assertIn("libgomp1", p.stdout + p.stderr)
+
     def test_missing_backup_receipt(self):
         backup = self.home / ".local/bin/explain.before-spark"
         backup.write_text("mine")

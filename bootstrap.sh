@@ -427,7 +427,7 @@ else
             # most often, and the full upgrade (dup, never up) is the fix
             row todo packages "zypper could not install:$missing -- sudo zypper dup, then spark update"
         else
-            tail -20 "$TMP/pkg.log"; echo "! $PM install failed" >&2; exit 1
+            tail -20 "$TMP/pkg.log"; echo "! $PM install failed:$missing" >&2; exit 1
         fi
     fi
 fi
