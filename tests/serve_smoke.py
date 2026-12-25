@@ -645,7 +645,7 @@ def main():
         if os.path.isfile(state + "/serve.pid"):
             os.unlink(state + "/serve.pid")
         os.mkdir(state + "/serve.pid")
-        rc, out, err = spark("serve", "--foreground", timeout=10)
+        rc, out, err = spark("serve", "--foreground", timeout=10, extra={"SPARK_SERVICE": "auto"})
         ok(rc != 0 and "Traceback" not in err and not os.path.exists(state + "/serve-url"),
            "foreground publication fails cleanly", out + err)
         os.rmdir(state + "/serve.pid")
@@ -740,6 +740,8 @@ def main():
         #    the manager (the down file goes, sv up) and waits on /health;
         #    the server is the unit's, never a Popen beside it
         os.makedirs(svd + "/supervise")
+        with open(svd + "/run", "w") as script:
+            script.write("#!/bin/sh\n# rendered by spark install.sh\nexec spark serve --foreground\n")
         open(svd + "/down", "w").close()
         rc, out, err = spark("serve", "on", extra=unit)
         sv_calls = open(svlog).read() if os.path.exists(svlog) else ""

@@ -226,8 +226,8 @@ def _ready(cfg, unit):
     return False
 
 
-def _restart_units(cfg):
-    """Restart every loaded unit on the tree at hand: the engine, the page,
+def _restart_units(cfg, *, restart=True):
+    """Check or restart each loaded unit on this tree: the engine, the page,
     and on runit spark-check too (runit has no timer: that loop holds the
     old tree and its environment until runsv restarts it)."""
     from . import engine
@@ -240,13 +240,14 @@ def _restart_units(cfg):
                 unit == "forge" and (cfg.model_choice == "none" or cfg.forge == "off")):
             continue
         if engine.service_state(cfg, unit) == "loaded":
-            if not engine.kickstart(cfg, unit, restart=True):
+            if restart and not engine.kickstart(cfg, unit, restart=True):
                 failed = True
                 continue
             if not os.environ.get("SPARK_NO_APPLY") and not _ready(cfg, unit):
                 failed = True
                 continue
-            say("* the %s restarted" % {"serve": "engine", "forge": "page"}.get(unit, unit))
+            if restart:
+                say("* the %s restarted" % {"serve": "engine", "forge": "page"}.get(unit, unit))
     return int(failed)
 
 
@@ -422,4 +423,5 @@ def cmd_update(args):
                 say("%s update -- the page runs an older spark, started by hand: "
                     "spark serve off; spark serve on" % MARK)
             return _restart_units(cfg)  # last: the page may be this run's parent
+        return _restart_units(config.load(), restart=False)
     return rc

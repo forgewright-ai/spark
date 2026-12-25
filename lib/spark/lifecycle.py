@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import BIN_DIR, CONFIG_DIR, HOME, IS_MAC, REPO, STATE_DIR, init_shape, say, vault
 
+POLICY = b"local-v1\n"
 UNITS = ("spark-serve.service", "spark-forge.service", "spark-check.timer", "spark-check.service")
 USER = Path(HOME, ".config/systemd/user")
 
@@ -32,11 +33,10 @@ def conflict(name, *, manager=True):
         return True
     if (USER / (name + ".d")).exists():
         return True
-    for link in USER.glob("*.*/*"):
-        if link.name != name or not link.parent.name.endswith((".wants", ".requires")):
-            continue
-        if link.parent.is_symlink() or not link.is_symlink() or os.path.realpath(link) != str(unit_source(name)):
-            return True
+    for suffix in (".wants", ".requires"):
+        for link in USER.glob("*" + suffix + "/" + name):
+            if link.parent.is_symlink() or not link.is_symlink() or os.path.realpath(link) != str(unit_source(name)):
+                return True
     if manager:
         from .engine import sysctl
         rc, out, _ = sysctl(["show", "-p", "FragmentPath,DropInPaths", name], timeout=5)
@@ -83,8 +83,8 @@ def check_units():
             from . import run
             for domain, path in (("gui/%d" % os.getuid(), agent), ("system", daemon)):
                 rc, out = run(["launchctl", "print", domain + "/spark." + unit], timeout=5)
-                if rc == 0 and (not path.is_file() or
-                                 not any(line.strip() == "path = " + str(path) for line in out.splitlines())):
+                matches = any(line.strip() == "path = " + str(path) for line in out.splitlines())
+                if rc == 0 and (not path.is_file() or not matches):
                     raise ValueError("unrecognized launchd job -- inspect spark." + unit)
     else:
         root = Path(CONFIG_DIR, "sv")
@@ -196,7 +196,7 @@ def main(args):
 def remember_activation():
     from . import state_dir
     state_dir()
-    vault.write_private(os.path.join(STATE_DIR, "service-policy"), b"local-v1\n", durable=True)
+    vault.write_private(os.path.join(STATE_DIR, "service-policy"), POLICY, durable=True)
 
 
 def activation(apply):
@@ -211,7 +211,7 @@ def activation(apply):
         if engine.sysctl(["show-environment"])[0]:
             raise ValueError("cannot confirm enabled servers -- sign in with a user manager and retry")
     policy = Path(STATE_DIR, "service-policy")
-    if not policy.is_symlink() and policy.is_file() and policy.stat().st_size == 9 and policy.read_bytes() == b"local-v1\n":
+    if not policy.is_symlink() and policy.is_file() and policy.stat().st_size == len(POLICY) and policy.read_bytes() == POLICY:
         return "configured"
     prior = (os.path.lexists(SPARK_ENV) or os.path.lexists(TOKEN_FILE)
              or any(owned(name) for name in UNITS) or Path(BIN_DIR, "spark").is_symlink())
@@ -232,8 +232,7 @@ def activation(apply):
             raise ValueError("cannot confirm the running engine address -- set SPARK_SERVE_HOST in spark.env")
         if not active:
             changes["SPARK_SERVICE"] = "none"
-    if cfg.forge != "off" and (cfg.service != "auto" and cfg.forge == "auto"
-                               or engine.unit_state(cfg, "forge")[0] != "run"):
+    if cfg.forge != "off" and engine.unit_state(cfg, "forge")[0] != "run":
         changes["SPARK_FORGE"] = "off"
     if apply:
         if changes:

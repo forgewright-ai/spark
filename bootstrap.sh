@@ -655,7 +655,7 @@ if [ "$SITE_AI_MODEL" = none ] || [ "$policy" = client ]; then
     serve_why="no local model"; forge_why="$serve_why"
 fi
 headless=0; [ "$SITE_HEADLESS" = yes ] && headless=1
-if [ "$client" = 1 ]; then
+if [ "$policy" = client ]; then
     skip services "$CLIENT_OF"
 elif [ "$OS" = Darwin ]; then
     dom="gui/$(id -u)"; agents="$HOME/Library/LaunchAgents"; src="$SPARK_CONFIG_DIR/launchd"
@@ -940,7 +940,8 @@ EOF
                 elif [ "$en" = enabled ] || [ "$active" = active ] || [ "$active" = activating ]; then
                     need "$label" "disable ($reason)" || return 0
                     systemctl --user disable --now "$unit"
-                    if systemctl --user is-active --quiet "$unit" || systemctl --user is-enabled --quiet "$unit"; then
+                    if ! systemctl --user show-environment >/dev/null 2>&1 ||
+                       systemctl --user is-active --quiet "$unit" || systemctl --user is-enabled --quiet "$unit"; then
                         echo "! $unit is still enabled or running" >&2; exit 1
                     fi
                     ok "$label" disabled

@@ -353,7 +353,11 @@ if [ "$(uname -s)" != Darwin ]; then
     cat > "$T/sysd/systemctl" <<'SH'
 #!/bin/sh
 echo "systemctl $*" >> "$SYSD_LOG"
-case "$*" in *is-enabled*spark-serve*|*is-enabled*spark-forge*) echo enabled ;; *is-enabled*) echo disabled ;; esac
+case "$*" in
+    *is-enabled*spark-serve*|*is-enabled*spark-forge*)
+        if grep -q -- "disable --now $3" "$SYSD_LOG"; then echo disabled; else echo enabled; fi ;;
+    *is-enabled*) echo disabled ;;
+esac
 exit 0
 SH
     chmod +x "$T/sysd/systemctl"

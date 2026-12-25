@@ -266,6 +266,8 @@ lifecycle.main(["activation", "apply"])
                 patch.object(engine, "unit_state", return_value=("down", 0)), \
                 patch.dict(os.environ, {"SPARK_NO_APPLY": ""}):
             self.assertEqual(update._restart_units(cfg), 1)
+            self.assertEqual(update._restart_units(cfg, restart=False), 1)
+            start.assert_called_once()
             start.return_value = False
             self.assertEqual(update._restart_units(cfg), 1)
 
@@ -293,6 +295,71 @@ lifecycle.main(["activation", "apply"])
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("no apt candidate: libgomp1", p.stdout)
         self.assertNotIn("6 packages installed", p.stdout)
+
+
+    @unittest.skipIf(sys.platform == "darwin", "systemd apply on Linux")
+    def test_installed_no_serve_and_timer_recovery(self):
+        import hashlib
+        h = self.home
+        (h / "os").write_text("ID=debian\n")
+        self.stub("dpkg-query", 'echo "install ok installed"')
+        self.stub("llama-server", "exit 77")
+        self.stub("systemctl", """
+echo "$*" >> "$HOME/log"
+case "$2" in
+    is-enabled|is-active)
+        op=$2
+        test "$3" != --quiet || shift
+        case "$3" in
+            spark-check.timer)
+                if [ "$op" = is-active ] && [ ! -f "$HOME/running" ]; then echo inactive; exit 3; fi
+                if [ "$op" = is-active ]; then echo active; else echo enabled; fi ;;
+            *) echo disabled; exit 1 ;;
+        esac ;;
+    start) test "$3" = spark-check.timer && touch "$HOME/running" ;;
+esac
+""")
+        self.env.update(SPARK_NO_APPLY="", SPARK_OS_RELEASE=str(h / "os"), SPARK_ENGINE_DIR=str(h / "bin"),
+                        SPARK_MODELS_DIR=str(h / "models"), SITE_EMBER_MODEL="none", SHELL="/bin/bash",
+                        SPARK_MEM_TOTAL_GB="2", SPARK_SYSFS_DRM=str(h / "none"))
+        (h / "models").mkdir()
+        (h / "models/fixture.gguf").write_bytes(b"model")
+        (h / ".config/spark/models.env").write_text(
+            'MODEL_FIXTURE="fixture.gguf https://example.invalid/m 5 %s 1"\nMODEL_FIXTURE_LICENSE="MIT"\n'
+            % hashlib.sha256(b"model").hexdigest())
+        p = self.call(sys.executable, "bin/spark", "setup", "--yes", "--no-demo", "--no-serve", "--model", "fixture")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((h / "running").exists())
+        self.assertTrue((h / ".local/bin/spark").is_symlink())
+        p = self.call(str(h / ".local/bin/spark"), "update", "--converge")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        (h / ".config/spark/site.env").write_text("SITE_AI_MODEL=none\n")
+        p = self.call("sh", "bootstrap.sh", SPARK_SERVICE="auto", SPARK_FORGE="on")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotRegex((h / "log").read_text(), r" (enable|start|restart) .*spark-(serve|forge)")
+        self.assertIn("start spark-check.timer", (h / "log").read_text())
+        (h / "running").unlink()
+        self.stub("systemctl", 'case "$2" in is-enabled) echo enabled;; is-active) echo inactive; exit 3;; esac')
+        p = self.call("sh", "bootstrap.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("spark-check.timer failed", p.stderr)
+
+    def test_managed_link_foreign_manager_and_bus_loss(self):
+        from spark import lifecycle
+        name = "spark-serve.service"
+        (self.units / name).symlink_to(lifecycle.unit_source(name))
+        self.stub("systemctl", 'echo "$*" >> "$HOME/log"; echo FragmentPath=/elsewhere')
+        p = self.activation()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("unrecognized", p.stderr)
+        wants = self.units / "default.target.wants"
+        wants.mkdir()
+        (wants / name).symlink_to(self.units / name)
+        self.stub("systemctl", "exit 1")
+        p = self.activation()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("user manager", p.stderr)
+        self.assertTrue((self.units / name).is_symlink())
 
 
 if __name__ == "__main__":
