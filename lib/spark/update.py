@@ -385,7 +385,6 @@ def _finish(moved):
             except Exception:       # noqa: BLE001 -- derived state, rebuilt at the next look
                 pass
         _notice()
-        _door()
         states = None
         if not (cfg.client or cfg.base_url or os.environ.get("SPARK_NO_APPLY")):
             states = lifecycle.check_units(applying=True)
@@ -401,6 +400,7 @@ def _finish(moved):
         return _pending()
     if not os.environ.get("SPARK_NO_APPLY"):
         check.refresh()
+    _door()
     return 0
 
 

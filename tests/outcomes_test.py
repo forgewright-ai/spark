@@ -130,6 +130,21 @@ class Commands(unittest.TestCase):
         events = self.task(dict(kind="cmd", command="pwd", hint="inspect"), bad)
         self.assertIn("1 step ran", events[-1]["hint"])
 
+    def test_failed_check_before_refusal(self):
+        write = dict(kind="cmd", command="echo ok > note", proof="test -f absent", hint="write", danger=True)
+        bad = dict(kind="done", command="pwd", hint="finished")
+        self.server.answers = [write, bad]
+        p = self.spark("do", "write note", stdin="yes\n\n", SPARK_DO_STDIN="1")
+        self.assertEqual(Path(self.home, "note").read_text(), "ok\n")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("check failed (exit 1)", p.stderr)
+        events = self.task(dict(write, command="touch marker", danger=False), bad)
+        self.assertTrue(Path(self.home, "marker").exists())
+        self.assertEqual([e["rc"] for e in events if e["ev"] == "rc"], [0, 1])
+        self.assertIn("1 step ran, check failed (exit 1)", events[-1]["hint"])
+        events = self.task(dict(kind="cmd", command="test -f absent", hint="inspect"), bad)
+        self.assertNotIn("failed", events[-1]["hint"])
+
     def test_refused_proposal(self):
         for bad in (dict(kind="cmd", command="pwd\x1b", hint="bad"),
                     dict(kind="cmd", command="x" * 4097, hint="bad"),

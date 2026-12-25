@@ -3739,7 +3739,8 @@ ssh-keygen (openssh). `get` asks for both before it clones.
    against the saved address independently of the page version.
    The check refresh starts after the restarts. If a later proposal
    fails in `spark do`, the error includes the number of executed steps
-   and the last exit code. Earlier changes remain in place.
+   and the exit code of a failed check or step. Earlier changes
+   remain in place.
 
    Deploy is `spark update` everywhere. A main checkout pulls, and a
    checkout on a tag moves to the new one. Either way it converges:

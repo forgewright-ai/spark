@@ -1635,7 +1635,13 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
             except wire.BrainError as e:
                 hint = e.hint
                 if steps:
-                    hint += " -- %s ran, last exit %d" % (_plural(steps, "step"), rc)
+                    hint += " -- %s ran, " % _plural(steps, "step")
+                    if proof_failed:
+                        hint += "check failed (exit %d)" % last_rc
+                    elif last_rc and last_command not in pending:
+                        hint += "earlier step failed (exit %d)" % last_rc
+                    else:
+                        hint += "last exit %d" % rc
                 face.brain(hint)
                 return 1, "error", hint
             landed = False

@@ -144,6 +144,19 @@ lifecycle.main(["activation", "apply"])
             self.assertEqual(p.returncode, 78)
             self.assertIn("automatic serving is off", p.stderr + p.stdout)
 
+    def test_awaken_only_after_recovery(self):
+        from spark import look, setup, update
+        offered = self.home / "offered"
+        with patch.dict(os.environ, {"SPARK_NO_APPLY": "1"}), patch.object(update, "_notice") as notice, \
+                patch.object(update, "_restart_units", side_effect=[1, 0]), \
+                patch.object(sys.stdout, "isatty", return_value=True), patch.object(look, "awake", return_value=False), \
+                patch.object(setup, "OFFERED", str(offered)):
+            self.assertEqual(update._finish(False), 1)
+            notice.assert_called_once()
+            self.assertFalse(offered.exists())
+            self.assertEqual(update._finish(False), 0)
+            self.assertTrue(offered.exists())
+
     def test_failed_restart_is_not_success(self):
         from spark import engine, update
         cfg = SimpleNamespace(client=False, base_url="", service="auto", model_choice="auto", forge="off",
