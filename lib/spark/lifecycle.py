@@ -109,7 +109,7 @@ def offline(witness=None):
         raise ValueError(MANAGER_LOST)
 
 
-def check_units(witness=None):
+def check_units(witness=None, *, applying=False):
     shape = init_shape()
     if shape == "systemd":
         from .engine import sysctl
@@ -122,7 +122,10 @@ def check_units(witness=None):
                     unit_state(name)
                     managed = True
                 else:
-                    if managed:
+                    # systemctl start works on a linked unit without
+                    # enabling it. On a booted host we need the manager
+                    # before applying over an existing server link.
+                    if managed or (applying and name in UNITS[:2] and os.path.isdir("/run/systemd/system")):
                         raise ValueError(MANAGER_LOST)
                     offline()
         # Keep this fact for this bootstrap invocation only. A later bus
@@ -478,7 +481,7 @@ def activation(apply, witness=None):
     cfg = config.load()
     if cfg.client or cfg.base_url:
         return "client"
-    check_units(witness)
+    check_units(witness, applying=apply)
     policy = Path(STATE_DIR, "service-policy")
     if not policy.is_symlink() and policy.is_file() and policy.stat().st_size == len(POLICY) and policy.read_bytes() == POLICY:
         return "configured"

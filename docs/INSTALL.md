@@ -1015,7 +1015,8 @@ An older installation with inactive servers keeps them off. A new
 `spark setup --no-serve` saves that choice even with `--yes` and
 `--no-demo`. To start both deliberately, run `spark serve on`.
 The check timer can run with both servers off. Sign in to the user
-manager before updating enabled services. After a failure, inspect
+manager before updating installed services. A linked service can
+run even when it is not enabled at login. After a failure, inspect
 `spark check` and the user manager before retrying. Setup refuses
 unrecognized unit files. It saves a displaced ordinary tool beside
 it as `.before-spark`. Uninstall restores a verified, unchanged backup.

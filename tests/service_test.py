@@ -232,6 +232,33 @@ esac
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("spark-check.timer failed", p.stderr)
 
+    def test_linked_server_without_user_bus(self):
+        from spark import lifecycle
+        self.stub("systemctl", "exit 1")
+
+        def apply(booted):
+            return self.call(sys.executable, "-c", """
+import os, sys
+sys.path.insert(0, "lib")
+from spark import lifecycle
+isdir = os.path.isdir
+os.path.isdir = lambda path: os.environ["BOOTED"] == "yes" if path == "/run/systemd/system" else isdir(path)
+lifecycle.main(["activation", "apply", os.path.join(os.environ["HOME"], "manager")])
+""", BOOTED=booted, SPARK_SERVICE="none", SPARK_FORGE="off")
+
+        self.assertEqual(apply("no").returncode, 0)
+        self.assertEqual(apply("yes").returncode, 0)
+        for name in lifecycle.UNITS[:2]:
+            link = self.units / name
+            link.symlink_to(lifecycle.unit_source(name))
+            with self.subTest(name=name):
+                self.assertEqual(apply("no").returncode, 0)
+                p = apply("yes")
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn("user manager unavailable", p.stderr)
+                self.assertTrue(link.is_symlink())
+            link.unlink()
+
     def test_install_loses_user_manager_after_preflight(self):
         from spark import lifecycle
         # Both shell entry points use uname, Python uses SPARK_OS.
