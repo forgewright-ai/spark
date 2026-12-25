@@ -478,6 +478,40 @@ esac
             self.assertNotEqual(p.returncode, 0, p.stdout)
             self.assertTrue(timer.is_symlink() and os.path.islink(uninstall[0]))
 
+    def test_launch_agent_stop_requires_ownership_and_unload(self):
+        from spark import engine, lifecycle
+        agent = self.home / "Library/LaunchAgents/spark.serve.plist"
+        agent.parent.mkdir(parents=True)
+        template = lifecycle.Path(REPO, "templates/.config/spark/launchd", agent.name)
+        actual = template.read_text().replace("@HOME@", str(self.home)).replace("@BREW_PREFIX@", "/usr/local")
+        calls = []
+
+        def launch(cmd, **kwargs):
+            if cmd[1] == "print":
+                if mode == "recovered" and "bootout" in calls:
+                    return 113, ""
+                return 0, "path = " + str(agent)
+            calls.append(cmd[1])
+            return int(cmd[1] == mode), ""
+
+        with patch.object(lifecycle, "HOME", str(self.home)), patch.object(lifecycle, "DAEMONS", self.home), \
+                patch.object(lifecycle, "run", launch), patch.dict(os.environ, HOMEBREW_PREFIX="/usr/local"), \
+                patch.object(engine, "IS_MAC", True), patch.object(engine, "run", launch):
+            for mode in ("drift", "disable", "bootout", "stuck"):
+                with self.subTest(mode=mode):
+                    calls.clear()
+                    agent.write_text(actual + ("<!-- local -->" if mode == "drift" else ""))
+                    with self.assertRaises(ValueError):
+                        engine.service_stop(True)
+                    self.assertTrue(agent.exists())
+                    if mode == "drift":
+                        self.assertFalse(calls)
+            mode = "recovered"
+            calls.clear()
+            engine.service_stop(True)
+            self.assertEqual(calls, ["disable", "bootout"])
+            self.assertTrue(agent.exists())
+
     def test_launch_daemon_removal(self):
         import plistlib
         import pwd

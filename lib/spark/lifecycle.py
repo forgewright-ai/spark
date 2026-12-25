@@ -158,6 +158,15 @@ def job_loaded(name, domain, path, *, strict=False):
     return False
 
 
+def unload_job(name, domain, path, root, *, disable=False):
+    target = domain + "/" + name
+    if disable and run(root + ["launchctl", "disable", target], timeout=20)[0]:
+        raise ValueError("cannot disable " + target)
+    if run(root + ["launchctl", "bootout", target], timeout=30)[0] or job_loaded(
+            name, domain, path, strict=True):
+        raise ValueError("cannot confirm unload -- inspect " + target)
+
+
 def detach_jobs(name, dry=False, scope="both"):
     found = False
     for domain, path in jobs(name):
@@ -170,12 +179,9 @@ def detach_jobs(name, dry=False, scope="both"):
         found = True
         if dry:
             continue
-        target = domain + "/" + name
         root = ["sudo"] if system and os.getuid() else []
         if loaded:
-            if run(root + ["launchctl", "bootout", target], timeout=30)[0] or job_loaded(
-                    name, domain, path, strict=True):
-                raise ValueError("cannot confirm unload -- inspect " + target)
+            unload_job(name, domain, path, root)
         jobs(name)  # recheck the render before removal
         if root:
             if run(root + ["rm", "-f", str(path)], timeout=30)[0] or os.path.lexists(path):

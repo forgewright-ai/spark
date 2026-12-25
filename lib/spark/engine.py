@@ -1299,11 +1299,13 @@ def service_stop(noreload, unit="serve"):
     caller checks service_domain first and tells the user the sudo line."""
     name = unit_name(unit)
     if IS_MAC:
-        target = "gui/%d/%s" % (os.getuid(), name)
+        from . import lifecycle
+        domain, path = lifecycle.jobs(name)[0]
+        target = domain + "/" + name
         undo = "launchctl enable %s && launchctl kickstart -k %s" % (target, target)
-        if noreload:
-            run(["launchctl", "disable", target], timeout=20)
-        run(["launchctl", "bootout", target], timeout=20)
+        if not lifecycle.job_loaded(name, domain, path, strict=True):
+            raise ValueError("agent no longer loaded -- inspect " + target)
+        lifecycle.unload_job(name, domain, path, [], disable=noreload)
         return undo if noreload else "launchctl kickstart -k " + target
     if _runit():
         d = service_dir(unit)
