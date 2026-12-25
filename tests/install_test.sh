@@ -756,8 +756,8 @@ esac
 exec /bin/cp "$@"
 SH
 chmod +x "$D/bin/cp"
-HOME="$D/home" XDG_CONFIG_HOME="$D/home/.config" SPARK_ETC_RUNIT="$D/runit" CP_LOG="$D/cp.log" PATH="$D/bin:$PATH" \
-    sh "$REPO/install.sh" >/dev/null 2>&1 || bad "install.sh (runit, down first) failed"
+out=$(HOME="$D/home" XDG_CONFIG_HOME="$D/home/.config" SPARK_ETC_RUNIT="$D/runit" CP_LOG="$D/cp.log" PATH="$D/bin:$PATH" \
+    sh "$REPO/install.sh" 2>&1) || bad "install.sh (runit, down first) failed: $out"
 n=$(grep -c '^down-first ' "$D/cp.log" 2>/dev/null || true)
 [ "${n:-0}" -ge 8 ] && ! grep -q '^down-late ' "$D/cp.log" \
     && ok "runit: every file of a new service dir lands after its down file ($n files)" \

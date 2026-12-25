@@ -9,7 +9,7 @@ import stat
 import sys
 from pathlib import Path
 
-from . import BIN_DIR, CONFIG_DIR, HOME, IS_MAC, REPO, STATE_DIR, init_shape, run, say, vault
+from . import BIN_DIR, CONFIG_DIR, HOME, REPO, STATE_DIR, init_shape, run, say, vault
 
 POLICY = b"local-v1\n"
 UNITS = ("spark-serve.service", "spark-forge.service", "spark-check.timer", "spark-check.service")
@@ -105,7 +105,8 @@ def offline(witness=None):
 
 
 def check_units(witness=None):
-    if init_shape() == "systemd":
+    shape = init_shape()
+    if shape == "systemd":
         from .engine import sysctl
         managed = False
         for name in UNITS:
@@ -123,7 +124,7 @@ def check_units(witness=None):
         # failure must not turn a required stop into a managerless skip.
         if managed and witness:
             Path(witness).touch(exist_ok=False)
-    elif IS_MAC:
+    elif shape == "launchd":
         for name in ("spark.check", "spark.serve", "spark.forge"):
             for domain, path in jobs(name):
                 job_loaded(name, domain, path)

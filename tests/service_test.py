@@ -30,6 +30,15 @@ class ServiceSafety(unittest.TestCase):
                         SPARK_OS="Linux", SPARK_ETC_RUNIT=str(h / "no-runit"), TERM="dumb")
         self.stub("systemctl", 'echo "$*" >> "$HOME/log"; case "$*" in *is-enabled*) echo enabled;; esac')
         self.stub("sudo", "exit 1")
+        # Exercise the real index build on a disposable inventory. Never
+        # invoke the runner's programs to learn their help during setup.
+        inventory = h / "inventory"
+        inventory.mkdir()
+        fixture = inventory / "sample"
+        fixture.write_text("#!/bin/sh\necho sample\n")
+        fixture.chmod(0o700)
+        for key in ("PATH", "MANPATH", "APPS", "SERVICES"):
+            self.env["SPARK_KNOWLEDGE_" + key] = str(inventory)
 
     def stub(self, name, body):
         f = self.home / "bin" / name
@@ -225,6 +234,8 @@ esac
 
     def test_install_loses_user_manager_after_preflight(self):
         from spark import lifecycle
+        # Both shell entry points use uname, Python uses SPARK_OS.
+        self.stub("uname", 'case "$1" in -s) echo Linux;; -m) echo x86_64;; *) echo fixture;; esac')
         for name in lifecycle.UNITS[:2]:
             (self.units / name).symlink_to(lifecycle.unit_source(name))
         self.stub("systemctl", """
@@ -487,6 +498,18 @@ case "$2" in is-enabled) echo enabled;; is-active) echo active;; esac
         self.env["SPARK_NO_APPLY"] = ""
         return str(dest), "uninstall", "--yes", "--keep-packages"
 
+    def test_explicit_runit_tree_on_darwin_runner(self):
+        root = self.home / "runit"
+        root.mkdir()
+        self.stub("uname", "echo Darwin")
+        self.stub("launchctl", 'echo "$*" >>"$HOME/launch-log"; exit 0')
+        p = self.call("sh", "install.sh", SPARK_ETC_RUNIT=str(root), HOMEBREW_PREFIX="/usr/local")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse((self.home / "launch-log").exists())
+        for unit in ("spark-check", "spark-serve", "spark-forge"):
+            d = self.home / ".config/spark/sv" / unit
+            self.assertTrue((d / "run").is_file() and (d / "down").is_file())
+
     def test_cached_fragment_requires_independent_link(self):
         from spark import engine, lifecycle
         name = "spark-check.timer"
@@ -610,7 +633,8 @@ case "$2" in is-enabled) echo enabled;; is-active) echo active;; esac
         from pathlib import Path
         uninstall = self.displace()
         self.env.pop("SPARK_ETC_RUNIT")
-        self.env.update(SPARK_OS="Darwin", HOMEBREW_PREFIX="/usr/local")
+        self.env.update(SPARK_OS="Darwin", HOMEBREW_PREFIX="/usr/local", SHELL="/bin/bash")
+        self.stub("uname", 'case "$1" in -s) echo Darwin;; -m) echo arm64;; *) echo fixture;; esac')
         plist = self.home / "Library/LaunchAgents/spark.check.plist"
         plist.parent.mkdir(parents=True)
         template = Path(REPO, "templates/.config/spark/launchd", plist.name)
@@ -634,6 +658,8 @@ exit 113
                 for cmd in ((uninstall[0], "client", "http://127.0.0.1:31982"), uninstall):
                     p = self.call(*cmd, MODE=mode)
                     self.assertNotEqual(p.returncode, 0, p.stdout)
+                    expected = {"drift": "unrecognized launchd file", "unknown": "cannot confirm launchd state"}
+                    self.assertIn(expected.get(mode, "cannot confirm unload"), p.stderr + p.stdout)
                     self.assertTrue(os.path.islink(uninstall[0]))
                     self.assertEqual(plist.read_text(), content)
                     self.assertFalse((self.home / "stopped").exists())
