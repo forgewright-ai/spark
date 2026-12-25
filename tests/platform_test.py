@@ -22,6 +22,16 @@ from spark import mcp, uninstall
 
 
 class PlatformTests(unittest.TestCase):
+    def test_systemd_boot_with_runit_files(self):
+        # Debian's openssh-server ships /etc/runit even without runit.
+        for booted, installed, expected in ((True, True, "systemd"), (True, False, "systemd"),
+                                            (False, True, "runit"), (False, False, "systemd")):
+            dirs = {"/run/systemd/system": booted, "/etc/runit": installed}
+            with self.subTest(booted=booted, installed=installed), patch.dict(os.environ, {}, clear=True), \
+                 patch.object(spark, "IS_MAC", False), patch.object(spark, "RUNIT_DIR", "/etc/runit"), \
+                 patch("os.path.isdir", side_effect=lambda path: dirs.get(path, False)):
+                self.assertEqual(spark.init_shape(), expected)
+
     def test_init_overrides(self):
         for host in ("linux", "darwin"):
             with self.subTest(host=host), patch("fixtures.sys.platform", host):
@@ -35,11 +45,32 @@ class PlatformTests(unittest.TestCase):
                             self.assertEqual(env["SPARK_ETC_RUNIT"], marker)
                             with patch.dict(os.environ, env), patch.object(spark, "IS_MAC", os_name == "Darwin"), \
                                  patch.object(spark, "RUNIT_DIR", marker), patch.object(spark, "VAR_SERVICE", "service"), \
-                                 patch("os.path.isdir", side_effect=lambda p: p == "installed" or (p == "service" and live)):
+                                 patch("os.path.isdir", side_effect=lambda p: p in ("installed", "/run/systemd/system")
+                                       or (p == "service" and live)):
                                 self.assertEqual(spark.init_shape(), "runit" if marker == "installed" else "systemd")
                                 self.assertEqual(spark.runit_live(), live)
         with patch.dict(os.environ, {}, clear=True), patch.object(spark, "IS_MAC", True):
             self.assertEqual(spark.init_shape(), "launchd")
+
+    def test_systemd_user_manager_with_ssh_package(self):
+        from spark import check
+
+        def systemctl(argv, timeout, env):
+            self.assertEqual(argv[:2], ["systemctl", "--user"])
+            if argv[2] == "show-environment":
+                return (0 if bus else 1), ""
+            return 0, {"is-enabled": "enabled", "is-active": "active"}[argv[2]]
+
+        ctx = SimpleNamespace(sh=systemctl)
+        with patch.dict(os.environ, {}, clear=True), patch.object(spark, "IS_MAC", False), \
+             patch.object(check, "IS_MAC", False), patch.object(check, "is_wsl", return_value=False), \
+             patch.object(spark, "RUNIT_DIR", "/etc/runit"), \
+             patch("os.path.isdir", side_effect=lambda path: path in ("/etc/runit", "/run/systemd/system")):
+            bus = True
+            self.assertEqual(check.row_services(ctx).status, check.OK)
+            bus = False
+            row = check.row_services(ctx)
+            self.assertEqual((row.status, row.value), (check.NA, "no user systemd here"))
 
     def test_repository_markers(self):
         root = os.path.join(ROOT, "membership")

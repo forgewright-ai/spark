@@ -41,6 +41,14 @@ site_load
 # a client (SITE_AI_MODEL=none + SITE_PEER_AI_URL, spark client URL) runs no
 # units: the systemd units and the launchd plists stay out
 client=0; [ "$SITE_AI_MODEL" = none ] && [ -n "$SITE_PEER_AI_URL" ] && client=1
+# Ask the same question as bootstrap and the verbs before rendering sv
+# templates. Debian's openssh-server alone can put /etc/runit here.
+init=$(SPARK_OS=$OS python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from spark import init_shape
+print(init_shape())
+' "$REPO/lib")
 changes=0
 : "${VERBOSE:=0}"
 # An apply run says what it CHANGED. `ok` means a file was already in
@@ -124,13 +132,10 @@ done
 
 # --- 2. templates ---------------------------------------------------------
 # the runit service dirs (templates/.config/spark/sv) land only where runit
-# is the init: /etc/runit is a directory (SPARK_ETC_RUNIT pins it in the
-# tests -- the same presence test lib/spark's init_shape makes), and never
-# for a client. A service whose run script is new here gets a `down` file
+# is the init, and never for a client. A new run script gets a `down` file
 # beside it: nothing starts before bootstrap.sh decides. The `down` file
 # lands FIRST, before any file of the dir: runsvdir scans every 5 s, and
 # a dir it finds with a run and no `down` starts at once.
-runit=0; [ ! -d "${SPARK_ETC_RUNIT:-/etc/runit}" ] || runit=1
 for src in $(find "$REPO/templates" -type f | sort); do
     rel=${src#"$REPO"/templates/}
     fresh=0
@@ -139,7 +144,7 @@ for src in $(find "$REPO/templates" -type f | sort); do
             [ "$OS" = Darwin ] || continue
             [ "$client" = 0 ] || continue ;;
         .config/spark/sv/*)
-            [ "$runit" = 1 ] || continue
+            [ "$init" = runit ] || continue
             [ "$client" = 0 ] || continue
             svc=${rel#.config/spark/sv/}; svc="$HOME/.config/spark/sv/${svc%%/*}"
             [ -e "$svc/run" ] || fresh=1 ;;

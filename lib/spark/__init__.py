@@ -390,23 +390,21 @@ def os_pretty():
     return name + (" on " + WSL if is_wsl() else "")
 
 
-# the init: systemd is what every Linux got before there was a second
-# one; runit (Void) is that second one, told by its directory. Both paths
-# are seamed for the tests (SPARK_ETC_RUNIT, SPARK_VAR_SERVICE), the way
-# SPARK_OS_RELEASE pins the family; bootstrap.sh eval's them through
-# lib/spark/facts.py
+# SPARK_ETC_RUNIT pins the init in tests, SPARK_VAR_SERVICE whether a
+# runit supervisor is present. bootstrap.sh reads both through facts.py.
 RUNIT_DIR = os.environ.get("SPARK_ETC_RUNIT", "/etc/runit")
 VAR_SERVICE = os.environ.get("SPARK_VAR_SERVICE", "/var/service")
 
 
 def init_shape():
-    """The service manager this machine boots with: "launchd" on macOS,
-    "runit" when /etc/runit is a directory (Void), else "systemd" -- the
-    assumption every Linux had before there was a second init. Never on
-    macOS unless SPARK_ETC_RUNIT points at a directory (tests, the way
-    SPARK_OS_RELEASE does)."""
-    if IS_MAC and "SPARK_ETC_RUNIT" not in os.environ:
-        return "launchd"
+    """The booted manager takes precedence over installed service files."""
+    if "SPARK_ETC_RUNIT" not in os.environ:
+        if IS_MAC:
+            return "launchd"
+        # sd_booted(3): Debian's openssh-server ships /etc/runit even
+        # on systemd. User bus availability is a separate question.
+        if os.path.isdir("/run/systemd/system"):
+            return "systemd"
     return "runit" if os.path.isdir(RUNIT_DIR) else "systemd"
 
 

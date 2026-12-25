@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.123.1
+
+- S3: Debian with openssh-server skipped systemd services. A systemd
+  boot now takes precedence over installed runit files. (#220)
+
 ## v1.123
 
 - Concurrent starts keep one engine under control. Startup refuses

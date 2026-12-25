@@ -15396,6 +15396,7 @@ def main():
              "void: on musl the engine pins nothing (the tarballs are glibc builds); glibc keeps its pin")
         from spark import init_shape as _init_shape, IS_MAC, RUNIT_DIR
         expected = ("launchd" if IS_MAC and "SPARK_ETC_RUNIT" not in os.environ
+                    else "systemd" if "SPARK_ETC_RUNIT" not in os.environ and os.path.isdir("/run/systemd/system")
                     else "runit" if os.path.isdir(RUNIT_DIR) else "systemd")
         t.ok(_init_shape() == expected,
              "init_shape: the selected OS and explicit marker override are honored", _init_shape())

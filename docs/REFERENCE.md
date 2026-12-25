@@ -233,8 +233,11 @@ word.
   hand. Its names are one data file,
   `distro/<id>.env`. The verbs that ask a package manager switch once on
   `PM`: bootstrap's `pkg_*` and `lib/spark/packages.py`. The init is one
-  oracle too, `init_shape()` beside `distro()`: launchd on macOS, runit
-  when `/etc/runit` is a directory, else systemd. On runit the 3
+  oracle too, `init_shape()` beside `distro()`. macOS uses launchd.
+  On Linux, `/run/systemd/system` means systemd booted, even when a
+  package such as Debian's openssh-server installed `/etc/runit`.
+  Otherwise `/etc/runit` selects runit, with systemd the fallback.
+  A user bus is checked separately. On runit the 3
   services are directories under `~/.config/spark/sv/`, rendered by
   `install.sh`. A root `runsvdir-USER` service, written once by
   bootstrap and linked into `/var/service`, supervises them from boot.
@@ -477,7 +480,7 @@ linux/home/     the systemd user units (.config/systemd/user: spark-serve spark-
 templates/      rendered, not linked: .config/spark/launchd/spark.{serve,forge,check}.plist
                 (the 3 launchd agents); .config/spark/sv/spark-{serve,forge,check}/
                 (the 3 runit service directories: run, finish, log/run; rendered
-                only where /etc/runit is a directory)
+                only where init_shape() selects runit)
 tests/          smoke.py (the spine end to end against a stub engine; its
                 body is four parts, --part line|read|machine|tree, suites of
                 their own in the gate, and bare runs the four in a row)
