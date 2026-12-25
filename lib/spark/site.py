@@ -243,6 +243,10 @@ def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_qui
             from .lifecycle import MANAGER_LOST
             if "! spark -- " + MANAGER_LOST in (p.stderr or "").splitlines():
                 say("! " + MANAGER_LOST + " -- services may still be running")
+            elif any(line.startswith(("! spark -- cannot confirm launchd state", "! spark -- cannot confirm unload",
+                                      "! spark -- cannot remove /Library/LaunchDaemons/"))
+                     for line in (p.stderr or "").splitlines()):
+                say("! check launchd and administrator access, then retry -- services may still be running")
             _package_failure(p.stderr or "")
             say(prefix + detail + " -- spark check")
         else:

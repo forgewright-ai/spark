@@ -100,7 +100,12 @@ MANAGER_LOST = "user manager unavailable -- sign in and retry"
 
 
 def offline(witness=None):
-    if (witness and Path(witness).exists()) or any(scheduled(name) for name in UNITS):
+    if init_shape() == "launchd":
+        pending = any(os.path.lexists(Path(HOME, "Library/LaunchAgents", name + ".plist"))
+                      for name in ("spark.serve", "spark.forge"))
+    else:
+        pending = any(scheduled(name) for name in UNITS)
+    if (witness and Path(witness).exists()) or pending:
         raise ValueError(MANAGER_LOST)
 
 
@@ -127,7 +132,12 @@ def check_units(witness=None):
     elif shape == "launchd":
         for name in ("spark.check", "spark.serve", "spark.forge"):
             for domain, path in jobs(name):
-                job_loaded(name, domain, path)
+                loaded = job_loaded(name, domain, path)
+                # A missing GUI cannot clear an observed login server.
+                # Track system jobs separately for independent removal.
+                if witness and loaded and name != "spark.check":
+                    suffix = ".system." + name if domain == "system" else ""
+                    Path(str(witness) + suffix).touch()
     else:
         user = pwd.getpwuid(os.getuid()).pw_name
         check_supervisor(Path(os.environ.get("SPARK_ETC_SV") or "/etc/sv", "runsvdir-" + user))
@@ -196,7 +206,7 @@ def detach_jobs(name, dry=False, scope="both"):
         system = domain == "system"
         if scope != "both" and system != (scope == "system"):
             continue
-        loaded = job_loaded(name, domain, path)
+        loaded = job_loaded(name, domain, path, strict=scope == "system")
         if not path.exists():
             continue
         found = True

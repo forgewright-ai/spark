@@ -705,20 +705,25 @@ elif [ "$OS" = Darwin ]; then
             lifecycle unload "$1" both; ok daemons "$1 removed"
         fi
     }
-    unit() {   # unit LABEL WANTED [WHY] -- a daemon when headless, else a login agent; never both
-        if [ "$headless" = 1 ]; then daemon "$@"; return 0; fi
-        if launchctl print "system/$1" >/dev/null 2>&1 || [ -f "$daemons/$1.plist" ]; then
-            if need daemons "run $1 at login again (sudo)"; then
+    remove_daemon() {
+        if [ -f "$TMP/user-manager.system.$1" ] || [ -f "$daemons/$1.plist" ] ||
+           launchctl print "system/$1" >/dev/null 2>&1; then
+            if need daemons "unload and remove $1 (sudo)"; then
                 lifecycle unload "$1" system; ok daemons "$1 removed"
             fi
         fi
+    }
+    unit() {   # unit LABEL WANTED [WHY] -- a daemon when headless, else a login agent; never both
+        if [ "$headless" = 1 ]; then daemon "$@"; return 0; fi
+        remove_daemon "$1"
         agent "$@"
     }
-    # a login agent lives in the gui domain of a logged-in session; over
-    # ssh with nobody at the console, or on a CI runner, there is none and
-    # the rows skip -- the systemd block's guard, in launchd's terms (a
-    # daemon of SITE_HEADLESS=yes is in system/ and needs no session)
+    # An ssh session can have no GUI. A requested stop still applies
+    # to system daemons, and losing sight of an agent is not a stop.
     if [ "$headless" = 0 ] && ! launchctl print "$dom" >/dev/null 2>&1; then
+        [ "$serve_ready" = 1 ] || remove_daemon spark.serve
+        [ "$forge_ready" = 1 ] || remove_daemon spark.forge
+        lifecycle offline "$TMP/user-manager"
         skip launchd "no login session here (ssh or CI)"
     else
         unit spark.check 1

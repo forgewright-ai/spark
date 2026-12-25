@@ -629,6 +629,139 @@ case "$2" in is-enabled) echo enabled;; is-active) echo active;; esac
             self.assertTrue(lifecycle.detach_jobs(name))
             self.assertFalse(loaded or daemon.exists())
 
+    def launch_setup(self, system=False):
+        import http.client
+        import plistlib
+        import pwd
+        import shutil
+        from pathlib import Path
+        h = self.home
+        self.env.pop("SPARK_ETC_RUNIT")
+        self.env.update(SPARK_OS="Darwin", HOMEBREW_PREFIX="/usr/local", SHELL="/bin/bash", SPARK_NO_APPLY="")
+        self.stub("uname", 'case "$1" in -s) echo Darwin;; -m) echo arm64;; *) echo fixture;; esac')
+        repo = h / ".spark"
+        shutil.copytree(REPO, repo, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        # Redirect only the absolute system directory in this disposable
+        # copy. No production override for a privileged installation path.
+        for file in (repo / "bootstrap.sh", repo / "lib/spark/lifecycle.py"):
+            file.write_text(file.read_text().replace("/Library/LaunchDaemons", str(h / "daemons")))
+        self.stub("sudo", """
+case "$1 $2" in
+    "launchctl bootout") exec "$@" ;;
+    "rm -f") test "$3" = "$HOME/daemons/spark.serve.plist" && exec "$@" ;;
+esac
+exit 1
+""")
+        cmd = h / ".local/bin/spark"
+        cmd.symlink_to(repo / "bin/spark")
+        agents = h / "Library/LaunchAgents"
+        agents.mkdir(parents=True)
+        (h / "daemons").mkdir()
+
+        def render(label, directory):
+            src = repo / "templates/.config/spark/launchd" / (label + ".plist")
+            data = src.read_text().replace("@HOME@", str(h)).replace("@BREW_PREFIX@", "/usr/local").encode()
+            if directory != agents:
+                info = plistlib.loads(data)
+                info["UserName"] = pwd.getpwuid(os.getuid()).pw_name
+                data = plistlib.dumps(info)
+            path = directory / src.name
+            path.write_bytes(data)
+            return path
+
+        if not system:
+            render("spark.check", agents)
+        path = render("spark.serve", h / "daemons" if system else agents)
+        domain = "system" if system else "gui/%d" % os.getuid()
+        self.stub("launchctl", """
+echo "$*" >> "$HOME/calls"
+if [ "$LOSS" = sustained ] && [ -f "$HOME/lost" ]; then exit 1; fi
+case "$1 $2" in
+    "print gui/"*/spark.check)
+        test -f "$HOME/Library/LaunchAgents/spark.check.plist" || exit 113
+        echo "path = $HOME/Library/LaunchAgents/spark.check.plist" ;;
+    "print $DOMAIN/spark.serve")
+        test ! -f "$HOME/stopped" || exit 113
+        echo "path = $PLIST" ;;
+    "print gui/"*/*) exit 113 ;;
+    "print gui/"*)
+        case "$LOSS" in absent|denied) exit 125;; esac
+        if [ "$LOSS" != healthy ] && [ -f "$HOME/planned" ] && [ ! -f "$HOME/lost" ]; then
+            touch "$HOME/lost"; exit 1
+        fi
+        touch "$HOME/planned" ;;
+    "bootout $DOMAIN/spark.serve")
+        test "$LOSS" != denied || exit 1
+        kill "$ENGINE_PID" && touch "$HOME/stopped" ;;
+    *) exit 113 ;;
+esac
+""")
+        listener = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Stub(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.headers.get("Authorization") == "Bearer fixture" else 401)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+server = HTTPServer(("127.0.0.1", 0), Stub)
+print(server.server_port, flush=True)
+server.serve_forever()
+"""
+        with subprocess.Popen([sys.executable, "-c", listener], stdout=subprocess.PIPE, text=True) as engine:
+            try:
+                port = int(engine.stdout.readline())
+                self.env.update(ENGINE_PID=str(engine.pid), DOMAIN=domain, PLIST=str(path), SPARK_PORT=str(port))
+                setup = (str(cmd), "setup", "--yes", "--no-serve", "--no-demo", "--model", "none")
+
+                def answers():
+                    self.assertIsNone(engine.poll())
+                    for token, code in (("", 401), ("Bearer fixture", 200)):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                        conn.request("GET", "/v1/models", headers={"Authorization": token})
+                        self.assertEqual(conn.getresponse().status, code)
+                        conn.close()
+
+                answers()
+                if system:
+                    p = self.call(*setup, LOSS="denied")
+                    answers()
+                    self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertIn("services may still be running", p.stdout + p.stderr)
+                    self.assertTrue(path.is_file())
+                else:
+                    for loss in ("once", "sustained"):
+                        p = self.call(*setup, LOSS=loss)
+                        answers()
+                        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                        self.assertIn("user manager unavailable", p.stdout + p.stderr)
+                        self.assertIn("services may still be running", p.stdout + p.stderr)
+                        self.assertTrue(path.is_file())
+                        settings = (h / ".config/spark/spark.env").read_text()
+                        self.assertIn("SPARK_SERVICE=none", settings)
+                        self.assertIn("SPARK_FORGE=off", settings)
+                        for name in ("lost", "planned"):
+                            (h / name).unlink()
+                p = self.call(*setup, LOSS="absent" if system else "healthy")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("bootout " + domain + "/spark.serve", (h / "calls").read_text())
+                self.assertFalse(path.exists())
+                engine.wait(timeout=3)
+                if system:
+                    # A fresh managerless session still has nothing to stop.
+                    p = self.call(*setup, LOSS="absent")
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            finally:
+                if engine.poll() is None:
+                    engine.terminate()
+
+    def test_setup_loses_launchd_gui(self):
+        self.launch_setup()
+
+    def test_setup_stops_system_daemon_without_gui(self):
+        self.launch_setup(system=True)
+
     def test_launchd_detach(self):
         from pathlib import Path
         uninstall = self.displace()

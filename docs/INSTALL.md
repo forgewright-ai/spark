@@ -1032,6 +1032,9 @@ persistent systemd links. If a unit link is missing, inspect the
 remaining links and run `install.sh` from the verified checkout.
 On macOS, keep the original plists in place until launchd confirms
 the jobs are gone. Check both login agents and system daemons.
+If setup loses the login session, sign in and repeat the stop.
+A system daemon can run without a login and may need administrator
+access to stop.
 
 For rollback, first stop the servers with `spark serve off`, verify
 they are stopped and keep the explicit loopback setting. Check out
