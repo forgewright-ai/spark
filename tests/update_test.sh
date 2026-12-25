@@ -189,7 +189,8 @@ grep -q 'restart ' "$T/sv.log" 2>/dev/null && bad "the page on this tree, yet a 
 printf '0.0-old\n' > "$T/page-version"
 rm -rf "$HOME/.config/spark/sv/spark-forge" "$T/sv.log"
 out=$(urun) && ok "not moved, a stale page by hand: exits 0" || bad "stale hand page: rc $? $out"
-printf '%s\n' "$out" | grep -q "started by hand: spark serve off; spark serve on" \
+printf '%s\n' "$out" | grep -q "restart the page with its original command" \
+    && ! printf '%s\n' "$out" | grep -qE "spark serve (on|off)" \
     && ! grep -q "spark-forge" "$T/sv.log" 2>/dev/null && kill -0 "$page" 2>/dev/null \
     && ok "not moved, a stale page by hand: said in one line, the hand process left alone" \
     || bad "stale hand page: $out $(tr '\n' ' ' < "$T/sv.log" 2>/dev/null)"

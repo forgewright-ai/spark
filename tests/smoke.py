@@ -14153,7 +14153,7 @@ def main():
         os.write(_fd, b"t\n")
         os.close(_fd)
         rc, outf, _ = spark("check", "--porcelain")
-        t.ok(re.search(r"^CAPABILITY\twarn\tforge\tthe page runs 0\.0, spark is [^\t]+\tspark serve off; spark serve on", outf, re.M) is not None,
+        t.ok(re.search(r"^CAPABILITY\twarn\tforge\tthe page runs 0\.0, spark is [^\t]+\trestart the page with its original command$", outf, re.M) is not None,
              "check: the forge row warns when the FORGE runs an older version than the tree",
              "\n".join(l for l in outf.splitlines() if "\tforge\t" in l))
         # with a unit, the remedy restarts the page alone by its init's own

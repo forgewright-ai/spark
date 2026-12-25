@@ -271,10 +271,17 @@ def _ready(cfg, unit):
                 if wire.serve_url() == url and engine.bound_host(cfg) == host and wire.health(url) == "ok":
                     from . import site
                     key = wire._read_file(cfg.local_token_file)
-                    if (key and site._key_status(host, cfg.port, None) in (401, 403)
-                            and engine.bound_host(cfg) == host and site._key_status(host, cfg.port, key) == 200):
-                        return True
-                    break
+                    anonymous = site._key_status(host, cfg.port, None)
+                    if anonymous == 200:
+                        raise ValueError("engine accepts requests without an API key")
+                    if anonymous not in (401, 403) or not key or engine.bound_host(cfg) != host:
+                        raise ValueError("cannot verify engine authentication")
+                    status = site._key_status(host, cfg.port, key)
+                    if status in (401, 403):
+                        raise ValueError("engine rejected the local API key")
+                    if status != 200:
+                        raise ValueError("cannot verify engine authentication")
+                    return True
             else:
                 from . import version
                 url = forge_url()
@@ -285,7 +292,7 @@ def _ready(cfg, unit):
     return False
 
 
-def _restart_units(cfg, *, restart=True, expected=(), states=None):
+def _restart_units(cfg, *, restart=True, expected=(), states=None, stale_page=False):
     """Check or restart each loaded unit on this tree: the engine, the page,
     and on runit spark-check too (runit has no timer: that loop holds the
     old tree and its environment until runsv restarts it)."""
@@ -310,6 +317,8 @@ def _restart_units(cfg, *, restart=True, expected=(), states=None):
             if state not in ("active", "inactive"):
                 raise ValueError("%s is %s -- run spark check services" % (name, state))
             loaded = state == "active"
+        if unit == "forge" and stale_page and not loaded and unit not in expected:
+            say("%s update -- older version running -- restart the page with its original command" % MARK)
         bounce = restart
         if unit == "serve" and verify and (engine.unit_state(cfg, unit)[0] == "run" or engine.own_pids(cfg)):
             host = cfg.own("SPARK_SERVE_HOST", "127.0.0.1")
@@ -328,8 +337,13 @@ def _restart_units(cfg, *, restart=True, expected=(), states=None):
             failed = True
             continue
         if verify:
-            with _pulse():
-                ready = _ready(cfg, unit)
+            try:
+                with _pulse():
+                    ready = _ready(cfg, unit)
+            except ValueError as exc:
+                say("! %s" % exc)
+                failed = True
+                continue
             if not ready:
                 say("! cannot verify %s -- spark check %s" % (unit, "services" if unit == "check" else unit))
                 failed = True
@@ -389,12 +403,14 @@ def _finish(moved):
         if not (cfg.client or cfg.base_url or os.environ.get("SPARK_NO_APPLY")):
             states = lifecycle.check_units(applying=True)
         stale = not moved and not (cfg.client or cfg.base_url) and _page_is_stale()
-        if stale and engine.service_state(cfg, "forge") != "loaded":
-            say("%s update -- the page runs an older spark, started by hand: "
-                "spark serve off; spark serve on" % MARK)
         # The page can be this process's parent, so restart it last.
-        if _restart_units(cfg, restart=moved or stale, expected=expected, states=states):
+        if _restart_units(cfg, restart=moved or stale, expected=expected, states=states, stale_page=stale):
             return _pending()
+    except SystemExit as exc:
+        # Settings errors from die() already have a diagnostic and exit code.
+        if moved and exc.code:
+            _pending()
+        raise
     except (ValueError, OSError) as exc:
         say("! %s" % (exc if isinstance(exc, ValueError) else "cannot read service settings"))
         return _pending()

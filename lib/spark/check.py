@@ -723,13 +723,14 @@ def row_serve(ctx):
 
 
 def _page_restart(ctx):
-    """The page alone restarted: its unit by its init's own line (the
-    engine and spark.env untouched); a page by hand has no unit, so the
-    one verb that starts it again."""
-    from . import engine
-    if engine.forge_service_state(ctx.cfg) == "absent":
-        return "spark serve off; spark serve on"
-    return engine.restart_line("forge")
+    """Restart a managed page once, without changing login settings."""
+    from . import engine, lifecycle
+    name = engine.unit_name("forge")
+    if engine.forge_service_state(ctx.cfg) == "loaded" or (
+            init_shape() == "systemd" and lifecycle.owned(name) and not lifecycle.conflict(name)
+            and engine.unit_state(ctx.cfg, "forge")[0] == "run"):
+        return engine.restart_line("forge")
+    return "restart the page with its original command"
 
 
 @row("CAPABILITY")

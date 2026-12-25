@@ -188,6 +188,46 @@ lifecycle.main(["activation", "apply"])
                 self.assertEqual(update._restart_units(cfg, restart=False), 1)
                 start.assert_called_once_with(cfg, "serve", restart=True, only_running=True)
 
+    def test_stale_page_uses_the_same_manager_state_as_restart(self):
+        from spark import check, engine, lifecycle, update
+        for policy in ("linked", "linked-runtime", "enabled-runtime", "disabled"):
+            states = {"spark-forge.service": (policy, "active")}
+            with self.subTest(policy=policy), patch.dict(os.environ, {"SPARK_NO_APPLY": ""}), \
+                    patch.object(update, "_converge", return_value=0), patch.object(update, "_page_is_stale", return_value=True), \
+                    patch.object(update, "_notice"), patch.object(update, "_door"), patch.object(update, "_voice_pins"), \
+                    patch.object(check, "refresh"), patch.object(lifecycle, "check_units", return_value=states), \
+                    patch.object(engine, "init_shape", return_value="systemd"), \
+                    patch.object(engine, "unit_name", side_effect=lambda u: "spark-" + u + ".service"), \
+                    patch.object(engine, "unit_state", side_effect=lambda c, u: ("run", 12) if u == "forge" else ("down", 0)), \
+                    patch.object(engine, "service_state", return_value="absent"), patch.object(engine, "own_pids", return_value=[]), \
+                    patch.object(engine, "kickstart", return_value=True) as start, patch.object(update, "_ready", return_value=True), \
+                    patch.object(update, "say") as output:
+                self.assertEqual(update._finish(False), 0)
+                self.assertEqual(start.call_count, 1)
+                self.assertEqual(start.call_args.args[1], "forge")
+                output.assert_called_once_with("* the page restarted")
+
+    def test_page_restart_preserves_startup_policy(self):
+        from spark import check, engine, lifecycle
+        ctx = SimpleNamespace(cfg=None)
+        with patch.object(check, "init_shape", return_value="systemd"), \
+                patch.object(engine, "forge_service_state", return_value="absent"), \
+                patch.object(lifecycle, "owned", return_value=True) as owned, \
+                patch.object(lifecycle, "conflict", return_value=False) as conflict, \
+                patch.object(engine, "unit_state", return_value=("run", 12)) as state, \
+                patch.object(engine, "restart_line", return_value="restart once") as remedy:
+            self.assertEqual(check._page_restart(ctx), "restart once")
+            manual = "restart the page with its original command"
+            state.return_value = ("down", 0)
+            self.assertEqual(check._page_restart(ctx), manual)
+            state.return_value = ("run", 12)
+            conflict.return_value = True
+            self.assertEqual(check._page_restart(ctx), manual)
+            conflict.return_value = False
+            owned.return_value = False
+            self.assertEqual(check._page_restart(ctx), manual)
+            remedy.assert_called_once_with("forge")
+
     def test_preview_address_and_defer(self):
         (self.home / ".local/bin/spark").symlink_to(REPO + "/bin/spark")
         p = self.call(sys.executable, "-c", """
@@ -204,27 +244,38 @@ sys.exit(update.cmd_update(["--converge"]))
         self.assertFalse((self.home / ".config/spark/spark.env").exists())
 
     def test_choice_does_not_replace_concurrent_edit(self):
+        import fcntl
         path = self.home / ".config/spark/spark.env"
-        path.write_text("SPARK_SERVE_HOST=\n")
-        p = self.call(sys.executable, "-c", """
-import sys
+        original = "SPARK_SERVE_HOST=\n"
+        for moved in (False, True):
+            for change, code, diagnostic in (("# changed", 1, "settings changed"),
+                                              ("invalid", 2, "not KEY=value"),
+                                              ("", 1, "another writer is saving it")):
+                with self.subTest(change=change, moved=moved), open(str(path) + ".lock", "a") as lock:
+                    path.write_text(original)
+                    if not change:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    p = self.call(sys.executable, "-c", """
+import os, sys
 from unittest.mock import patch
 sys.path.insert(0, "lib")
 from spark import engine, update, SPARK_ENV
 engine.unit_state = lambda *_: ("run", 22)
 engine.live_args = lambda *_: ["engine", "--host", "192.0.2.7"]
 def answer(prompt):
-    with open(SPARK_ENV, "w") as f:
-        f.write("# changed")
+    if os.environ["CHANGE"]:
+        with open(SPARK_ENV, "w") as f:
+            f.write(os.environ["CHANGE"])
     return "local"
 with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
-    with patch("builtins.input", side_effect=answer):
-        sys.exit(update.cmd_update(["--converge"]))
-""", SPARK_NO_APPLY="")
-        self.assertEqual(p.returncode, 1)
-        self.assertEqual(path.read_text(), "# changed")
-        self.assertIn("settings changed", p.stdout + p.stderr)
-        self.assertIn("setup pending", p.stdout)
+    with patch("builtins.input", side_effect=answer), patch.object(update, "_git", return_value=(0, "")):
+        sys.exit(update.cmd_update(["--converge"] if os.environ["MOVED"] else []))
+""", SPARK_NO_APPLY="", CHANGE=change, MOVED="1" if moved else "")
+                    self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                    self.assertEqual(path.read_text(), change or original)
+                    self.assertIn(diagnostic, p.stdout + p.stderr)
+                    self.assertEqual(p.stdout.count("setup pending"), int(moved))
+                    self.assertEqual("services may still be running" in p.stdout, moved)
 
     def test_guided_choice(self):
         for answer, live, saved in (("local", True, "127.0.0.1"), ("keep", True, "192.0.2.7"),
@@ -289,9 +340,11 @@ with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdo
                 patch.object(wire, "health", return_value="ok"), \
                 patch.object(wire, "_read_file", return_value="fixture"), \
                 patch.object(site, "_key_status", return_value=401) as status:
-            self.assertFalse(update._ready(cfg, "serve"))
+            with self.assertRaisesRegex(ValueError, "rejected the local API key"):
+                update._ready(cfg, "serve")
             status.return_value = 200
-            self.assertFalse(update._ready(cfg, "serve"))
+            with self.assertRaisesRegex(ValueError, "without an API key"):
+                update._ready(cfg, "serve")
             status.side_effect = lambda host, port, key: 401 if key is None else 200
             self.assertTrue(update._ready(cfg, "serve"))
             status.reset_mock()
@@ -314,7 +367,8 @@ with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdo
             def do_GET(self):
                 key = self.headers.get("Authorization")
                 requests.append((self.path, key))
-                self.send_response(401 if self.path == "/v1/models" and not key and self.server.secure else 200)
+                denied = self.server.secure and (not key or self.server.secure == "deny")
+                self.send_response(401 if self.path == "/v1/models" and denied else 200)
                 self.end_headers()
                 self.wfile.write(b'{"status":"ok"}')
 
@@ -331,9 +385,28 @@ with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdo
                     for secure in (False, True):
                         requests.clear()
                         server.secure = secure
-                        self.assertEqual(update._ready(cfg, "serve"), secure)
+                        if secure:
+                            self.assertTrue(update._ready(cfg, "serve"))
+                        else:
+                            with self.assertRaisesRegex(ValueError, "without an API key"):
+                                update._ready(cfg, "serve")
                         self.assertEqual([k for path, k in requests if path == "/v1/models"],
                                          [None, "Bearer fixture"] if secure else [None])
+                    for mode, reason in ((False, "without an API key"), ("deny", "rejected the local API key")):
+                        server.secure = mode
+                        requests.clear()
+                        with self.subTest(mode=mode), patch.dict(os.environ, {"SPARK_NO_APPLY": "", "SPARK_FORGE": "off"}), \
+                                patch.object(engine, "service_state", return_value="loaded"), \
+                                patch.object(engine, "init_shape", return_value="systemd"), patch.object(update, "say") as output:
+                            self.assertEqual(update._restart_units(cfg, restart=False), 1)
+                            self.assertEqual(output.call_count, 1)
+                            message = output.call_args.args[0]
+                            self.assertIn(reason, message)
+                            self.assertNotIn("spark check serve", message)
+                            self.assertNotIn("fixture", message)
+                            self.assertEqual(requests[0], ("/health", None))
+                            self.assertEqual([k for path, k in requests if path == "/v1/models"],
+                                             [None, "Bearer fixture"] if mode else [None])
             finally:
                 server.shutdown()
                 thread.join()
