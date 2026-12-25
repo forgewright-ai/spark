@@ -94,6 +94,8 @@ spark chat                      talk with the model
 ```
 
 - `spark do WORDS`: a task, one confirmed command at a time.
+  If a sandbox apply stops, `spark do --review ID` shows what remains.
+  Add a project path to review an independent change separately.
 - `spark ask`, `spark read`, `spark drill`, `spark watch`: work with a
   text.
 - `spark model list`: the models and their licenses.
