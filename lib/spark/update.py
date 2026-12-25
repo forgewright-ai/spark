@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from . import MARK, REPO, STATE_DIR, run, say, state_dir
 from . import vault
@@ -33,7 +34,7 @@ SIGNERS = "allowed-signers"     # at the repo root: `spark-release namespaces="g
 USAGE = """%s update -- get the newest spark and set it up
 
   spark update             the newest signed release, or main on a branch
-  spark update --dry-run   check the release and server settings without applying
+  spark update --dry-run   preview the release and check server settings
 
   If asked, choose local access, keep the current address or cancel.
 """ % MARK
@@ -46,12 +47,12 @@ def _git(args, timeout=15):
 _USERINFO = re.compile(r"://[^/@\s]+@")    # a credential in a remote URL never reaches the terminal
 
 
-def _git_said(args, timeout=15):
+def _git_said(args, timeout=15, env=None):
     """(rc, git's own last line) of `git ARGS`, for a refusal that says
     why. rc is -1 when git hangs or is missing; the line is "" then."""
     try:
         p = subprocess.run(["git", "-C", REPO] + list(args), capture_output=True, text=True,
-                           errors="replace", timeout=timeout)
+                           errors="replace", timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return -1, ""
     lines = [ln.strip() for ln in p.stderr.splitlines() if ln.strip()]
@@ -213,7 +214,7 @@ def _preflight(dry):
         old = choice.host if choice.host and engine.bound_host(cfg) == choice.host else ""
         options = "local (127.0.0.1)"
         if old:
-            options += ", keep %s (network access)" % old
+            options += ", keep %s (network)" % old
         try:
             answer = input("engine access -- %s or cancel [cancel]? " % options).strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -230,7 +231,7 @@ def _preflight(dry):
 
 def _pending():
     from . import version
-    say("! spark %s installed, setup pending -- services may still run. Run spark update again"
+    say("! spark %s installed, setup pending -- services may still be running"
         % version.version())
     return 1
 
@@ -267,10 +268,13 @@ def _ready(cfg, unit):
                     if key and site._key_status(host, cfg.port, key) == 200:
                         return True
                     break
-            elif forge_url() and isinstance(wire.forge_health(forge_url()), dict):
-                return True
+            else:
+                from . import version
+                url = forge_url()
+                health = wire.forge_health(url) if url else None
+                if isinstance(health, dict) and health.get("version") == version.version():
+                    return True
         time.sleep(1)
-    say("! %s did not come up -- spark check services" % unit)
     return False
 
 
@@ -283,9 +287,13 @@ def _restart_units(cfg, *, restart=True, expected=()):
         return 0
     failed = False
     units = ["serve", "forge"] + (["check"] if engine.init_shape() == "runit" else [])
+    verify = not os.environ.get("SPARK_NO_APPLY")
     for unit in units:
         if (unit == "serve" and (cfg.service != "auto" or cfg.model_choice == "none")) or (
                 unit == "forge" and (cfg.model_choice == "none" or cfg.forge == "off")):
+            if verify and unit == "serve" and engine.own_pids(cfg):
+                say("! engine still running -- spark serve")
+                return 1
             continue
         loaded = engine.service_state(cfg, unit) == "loaded"
         if not loaded and engine.init_shape() == "systemd":
@@ -295,14 +303,13 @@ def _restart_units(cfg, *, restart=True, expected=()):
             loaded = (lifecycle.owned(name) and not lifecycle.conflict(name)
                       and engine.unit_state(cfg, unit)[0] == "run")
         bounce = restart
-        verify = not os.environ.get("SPARK_NO_APPLY")
-        if unit == "serve" and verify and (wire.serve_url() or engine.unit_state(cfg, unit)[0] == "run"):
+        if unit == "serve" and verify and (engine.unit_state(cfg, unit)[0] == "run" or engine.own_pids(cfg)):
             host = cfg.own("SPARK_SERVE_HOST", "127.0.0.1")
             url = "http://%s:%d" % (host, cfg.port)
             changed = wire.serve_url() != url or engine.bound_host(cfg) != host
             bounce = bounce or changed
-            if not loaded and changed and engine.own_pids(cfg):
-                say("! engine address differs -- check spark serve")
+            if not loaded and changed:
+                say("! engine address differs -- spark serve")
                 return 1
         if not loaded:
             if unit in expected:
@@ -312,9 +319,13 @@ def _restart_units(cfg, *, restart=True, expected=()):
         if bounce and not engine.kickstart(cfg, unit, restart=True):
             failed = True
             continue
-        if verify and not _ready(cfg, unit):
-            failed = True
-            continue
+        if verify:
+            with _pulse():
+                ready = _ready(cfg, unit)
+            if not ready:
+                say("! cannot verify %s -- spark check %s" % (unit, "services" if unit == "check" else unit))
+                failed = True
+                continue
         if bounce:
             say("* the %s restarted" % {"serve": "engine", "forge": "page"}.get(unit, unit))
     return int(failed)
@@ -397,14 +408,12 @@ def cmd_update(args):
             continue
         say("%s update -- no word %s; spark update -h lists them" % (MARK, a))
         return 2
-    moved = False
-
     lock = None if dry else _lock()
     if not dry and lock is None:
         say("%s update -- another spark update is running" % MARK)
         return 2
 
-    rc, out = _git(["status", "--porcelain"])
+    rc, out = _git(["--no-optional-locks", "status", "--porcelain"])
     if rc != 0:
         say("%s update -- not a git checkout: %s" % (MARK, REPO))
         return 1
@@ -418,8 +427,36 @@ def cmd_update(args):
         say("! %s" % (exc if isinstance(exc, ValueError) else "cannot read service settings"))
         return 1
 
+    if dry:
+        # Preview signatures and ancestry without publishing tags, tracking
+        # refs or FETCH_HEAD. Borrow the installed objects and trust file.
+        try:
+            with tempfile.TemporaryDirectory(prefix="spark-preview-") as repo:
+                rc, url = _git(["remote", "get-url", "origin"])
+                if rc or _git(["clone", "-q", "--bare", "--shared", ".", repo])[0]:
+                    say("! cannot preview this checkout -- check git remote -v")
+                    return 1
+                if os.path.isfile(os.path.join(REPO, SIGNERS)):
+                    shutil.copyfile(os.path.join(REPO, SIGNERS), os.path.join(repo, SIGNERS))
+                return _release(repo, None, url.strip())
+        except OSError:
+            say("! cannot create a temporary checkout for the preview")
+            return 1
+    return _release(REPO, lock)
+
+
+def _release(repo, lock, origin=None):
+    dry = origin is not None
+    moved = False
     with _pulse():
-        rc, why = _git_said(["fetch", "-q", "--tags", "origin"], timeout=30)
+        if dry:
+            # Keep credentials out of argv. A relative origin is relative
+            # to the installed checkout, even for this temporary fetch.
+            rc, why = _git_said(["--git-dir", repo, "--config-env=remote.preview.url=SPARK_PREVIEW_URL",
+                                "fetch", "-q", "--tags", "preview", "+refs/heads/*:refs/remotes/origin/*"],
+                               timeout=30, env=dict(os.environ, SPARK_PREVIEW_URL=origin))
+        else:
+            rc, why = _git_said(["fetch", "-q", "--tags", "origin"], timeout=30)
     if rc != 0:
         say("%s update -- could not reach origin (git fetch failed)" % MARK)
         say("  " + (why or "git fetch did not finish in 30 seconds"))
@@ -435,14 +472,17 @@ def cmd_update(args):
 
     rc, _ = _git(["symbolic-ref", "-q", "HEAD"])
     if rc == 0:
-        rc, _ = _git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+        rc, upstream = _git(["rev-parse", "--symbolic-full-name", "@{upstream}"])
         if rc != 0:
             say("%s update -- no upstream: git -C %s branch --set-upstream-to=origin/<branch>" % (MARK, REPO))
             return 1
         _, branch = _git(["symbolic-ref", "--short", "HEAD"])
         branch = branch.strip()
-        rc, out = _git(["rev-list", "--count", "HEAD..@{upstream}"])
-        n = int(out.strip()) if rc == 0 and out.strip() else 0
+        rc, out = _git(["-C", repo, "rev-list", "--count", "HEAD.." + upstream.strip()])
+        if rc or not out.strip().isdigit():
+            say("! cannot compare the upstream branch")
+            return 1
+        n = int(out.strip())
         if n == 0:
             say("%s update -- up to date" % MARK)
         elif dry:
@@ -457,7 +497,7 @@ def cmd_update(args):
             moved = True
     else:
         cur = here()
-        rc, tags = _git(["tag", "-l", "v[0-9]*", "--sort=-v:refname"])
+        rc, tags = _git(["-C", repo, "tag", "-l", "v[0-9]*", "--sort=-v:refname"])
         tags = tags.split() if rc == 0 else []
         if not tags:
             say("%s update -- no release found: git -C %s checkout main" % (MARK, REPO))
@@ -466,7 +506,7 @@ def cmd_update(args):
         # tag that fails one moves nothing and the walk goes on to the
         # next newest, so a bad tag is skipped, never a freeze; a dry run
         # says the same
-        newest, who, skipped = pick(tags)
+        newest, who, skipped = pick(tags, repo)
         if skipped and skipped[-1][1].startswith("unverifiable"):
             say("%s update -- %s is %s: refused" % ((MARK,) + skipped[-1]))
             return 1
@@ -477,7 +517,7 @@ def cmd_update(args):
                 % (MARK, cur or "an untagged commit"))
             return 1
         _, at = _git(["rev-parse", "HEAD"])
-        _, there = _git(["rev-parse", newest + "^{commit}"])
+        _, there = _git(["-C", repo, "rev-parse", newest + "^{commit}"])
         if at.strip() == there.strip():
             say("%s update -- already at %s" % (MARK, newest))
         else:

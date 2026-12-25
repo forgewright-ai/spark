@@ -146,7 +146,8 @@ lifecycle.main(["activation", "apply"])
 
     def test_failed_restart_is_not_success(self):
         from spark import engine, update
-        cfg = SimpleNamespace(client=False, base_url="", service="auto", model_choice="auto", forge="off")
+        cfg = SimpleNamespace(client=False, base_url="", service="auto", model_choice="auto", forge="off",
+                              port=41723, local_token_file=str(self.home / "key"))
         with patch.object(engine, "service_state", return_value="loaded"), \
                 patch.object(engine, "kickstart", return_value=True) as start, \
                 patch.object(engine, "init_shape", return_value="systemd"), \
@@ -165,6 +166,7 @@ lifecycle.main(["activation", "apply"])
         old = "192.0.2.7"
         for page in ("absent", "disabled", "loaded"):
             with patch.object(engine, "service_state", side_effect=lambda c, u: "loaded" if u == "serve" else page), \
+                    patch.object(engine, "unit_state", return_value=("run", 22)), \
                     patch.object(engine, "live_args", return_value=["llama-server", "--host", old]), \
                     patch.object(wire, "serve_url", return_value="http://%s:%d" % (old, cfg.port)), \
                     patch.object(engine, "kickstart", return_value=False) as start, \
@@ -187,6 +189,87 @@ sys.exit(update.cmd_update(["--converge"]))
         self.assertIn("setup pending", p.stdout)
         self.assertIn("SPARK_SERVE_HOST", p.stdout)
         self.assertFalse((self.home / ".config/spark/spark.env").exists())
+
+    def test_guided_choice(self):
+        for answer, live, saved in (("local", True, "127.0.0.1"), ("keep", True, "192.0.2.7"),
+                                    ("keep", False, ""), ("", True, ""), ("yes", True, "")):
+            with self.subTest(answer=answer, live=live):
+                path = self.home / ".config/spark/spark.env"
+                path.write_text("# preserve\nSPARK_FORGE=off\nSPARK_SERVE_HOST=\n")
+                p = self.call(sys.executable, "-c", """
+import os, sys
+from unittest.mock import patch
+sys.path.insert(0, "lib")
+from spark import engine, update
+engine.unit_state = lambda *_: ("run", 22)
+engine.live_args = lambda *_: ["engine", "--host", "192.0.2.7"]
+engine.bound_host = lambda *_: os.environ["VERIFIED"]
+with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
+    with patch("builtins.input", side_effect=AssertionError("dry run prompted")):
+        try:
+            update._preflight(True)
+        except ValueError:
+            pass
+        else:
+            sys.exit(2)
+    with patch("builtins.input", side_effect=lambda prompt: print(prompt) or os.environ["ANSWER"]):
+        try:
+            update._preflight(False)
+        except ValueError:
+            sys.exit(1)
+""", SPARK_NO_APPLY="", ANSWER=answer, VERIFIED="192.0.2.7" if live else "")
+                self.assertEqual(p.returncode, int(not saved), p.stderr)
+                self.assertEqual("keep 192.0.2.7" in p.stdout, live)
+                self.assertEqual(path.read_text(), "# preserve\nSPARK_FORGE=off\nSPARK_SERVE_HOST=" + saved + "\n")
+
+    def test_real_listener_and_foreign_pid(self):
+        import socket
+        from spark import engine
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            host, port = server.getsockname()
+            self.assertTrue(engine.listening(os.getpid(), host, port))
+            self.assertFalse(engine.listening(os.getppid(), host, port))
+            self.assertFalse(engine.listening(os.getpid(), "192.0.2.7", port))
+        self.assertFalse(engine.listening(os.getpid(), host, port))
+
+    def test_readiness_needs_exact_address_and_owner(self):
+        from spark import config, engine, site, update, wire
+        cfg = config.load()
+        with patch.object(engine, "unit_state", return_value=("run", 123)), \
+                patch.object(engine, "bound_host", return_value="127.0.0.1") as actual, \
+                patch.object(wire, "serve_url", return_value=cfg.loopback_url()) as published, \
+                patch.object(wire, "health", return_value="ok"), \
+                patch.object(wire, "_read_file", return_value="fixture"), \
+                patch.object(site, "_key_status", return_value=401) as status:
+            self.assertFalse(update._ready(cfg, "serve"))
+            status.return_value = 200
+            self.assertTrue(update._ready(cfg, "serve"))
+            status.reset_mock()
+            for url, host in ((cfg.loopback_url(), "192.0.2.7"), ("http://192.0.2.7:8080", "127.0.0.1")):
+                published.return_value, actual.return_value = url, host
+                with patch("time.monotonic", side_effect=[0, 1, 181]), patch("time.sleep"):
+                    self.assertFalse(update._ready(cfg, "serve"))
+            status.assert_not_called()
+
+    def test_restart_lost_manager_and_recovery(self):
+        from spark import config, engine, lifecycle, update, wire
+        cfg = config.load()
+        with patch.dict(os.environ, {"SPARK_NO_APPLY": ""}), \
+                patch.object(engine, "service_state", return_value="absent") as manager, \
+                patch.object(engine, "unit_state", return_value=("", 0)), \
+                patch.object(lifecycle, "owned", return_value=False), \
+                patch.object(engine, "own_pids", return_value=[]), \
+                patch.object(wire, "serve_url", return_value=""), \
+                patch.object(engine, "kickstart") as start:
+            self.assertEqual(update._restart_units(cfg, expected={"serve"}), 1)
+            start.assert_not_called()
+            manager.side_effect = lambda c, u: "loaded" if u == "serve" else "disabled"
+            with patch.object(update, "_ready", side_effect=[False, True]):
+                self.assertEqual(update._restart_units(cfg), 1)
+                self.assertEqual(update._restart_units(cfg), 0)
+            self.assertEqual(start.call_count, 2)
 
     def test_absent_sudo(self):
         from spark import setup

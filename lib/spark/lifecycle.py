@@ -480,8 +480,8 @@ class AddressChoice(ValueError):
 
     def __init__(self, host=""):
         self.host = host
-        super().__init__("existing engine address needs a choice -- run spark update at a terminal "
-                         "or set SPARK_SERVE_HOST in spark.env to 127.0.0.1 or the current address")
+        super().__init__("choose engine access -- run spark update at a terminal "
+                         "or set SPARK_SERVE_HOST in spark.env")
 
 
 def activation(apply, witness=None):

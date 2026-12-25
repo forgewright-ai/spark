@@ -220,7 +220,8 @@ def apply(rows, stream=False, *, settings_saved=False, setup_tmp=None, setup_qui
             # check itself once its server and voice are ready.
             p = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, TMPDIR=setup_tmp))
         else:
-            p = subprocess.run(cmd) if live else subprocess.run(cmd, capture_output=True, text=True)
+            env = dict(os.environ, SPARK_UPDATING="1") if updating else None
+            p = subprocess.run(cmd, env=env) if live else subprocess.run(cmd, env=env, capture_output=True, text=True)
     except OSError:
         # A launch or I/O error does not establish whether setup ran.
         say(prefix + "setup could not run to completion; changes may be partly applied")

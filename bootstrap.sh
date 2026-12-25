@@ -915,7 +915,7 @@ else
                 if [ "$wanted" = 1 ]; then
                     # A manually started linked unit has no permission
                     # to start at login. Keep its existing activation.
-                    if [ "$active" = active ] && [ "$unit" != spark-check.timer ]; then
+                    if [ "${SPARK_UPDATING:-}" = 1 ] && [ "$active" = active ] && [ "$unit" != spark-check.timer ]; then
                         ok "$label" "$en, active"
                         return 0
                     fi

@@ -92,6 +92,7 @@ otree=$(git -C "$T/origin.git" rev-parse "$tip^{tree}")
 newc=$(git -C "$T/origin.git" commit-tree "$otree" -p "$tip" -m "update_test: one more commit")
 git -C "$T/origin.git" update-ref "refs/heads/$branch" "$newc"
 
+refs=$(git -C "$T/work" show-ref)
 out=$("$SPARK" update --dry-run 2>&1) && ok "--dry-run (pull) exits 0" || bad "--dry-run pull: rc $? $out"
 printf '%s\n' "$out" | grep -q 'would pull' && ok "--dry-run says it would pull" || bad "--dry-run pull: $out"
 [ "$(git -C "$T/work" rev-parse HEAD)" = "$before" ] && ok "--dry-run (pull) changed nothing" || bad "--dry-run pull moved HEAD"
@@ -115,6 +116,7 @@ SH
     PATH="$T/bin:$PATH"; export PATH
 fi
 
+[ "$(git -C "$T/work" show-ref)" = "$refs" ] && ok "preview kept tracking refs" || bad "preview changed tracking refs"
 # 3. the real run pulls it and names the count
 out=$("$SPARK" update 2>&1) && ok "pull exits 0" || bad "pull: rc $? $out"
 printf '%s\n' "$out" | grep -q ": 1 new commit" && ok "pull names the count" || bad "pull: $out"
@@ -216,10 +218,12 @@ RELSPARK="$T/rel/bin/spark"
 r=$(row "$RELSPARK")
 [ "$r" = "warn: v1.0 is not signed" ] && ok "signed row: warns at an unsigned tag" || bad "signed row at v1.0: $r"
 
+refs=$(git -C "$T/rel" show-ref)
 out=$("$RELSPARK" update --dry-run 2>&1) && ok "detached --dry-run exits 0" || bad "detached --dry-run: rc $? $out"
 printf '%s\n' "$out" | grep -q 'would move to v1.1 (signed by spark-release; was v1.0)' && ok "detached --dry-run says it would move, signed" || bad "detached --dry-run: $out"
 [ "$(git -C "$T/rel" describe --tags --exact-match)" = v1.0 ] && ok "detached --dry-run stayed at v1.0" || bad "detached --dry-run moved"
 
+[ "$(git -C "$T/rel" show-ref)" = "$refs" ] && ok "preview kept tag refs" || bad "preview changed tag refs"
 out=$("$RELSPARK" update 2>&1) && ok "detached move exits 0" || bad "detached move: rc $? $out"
 printf '%s\n' "$out" | grep -q 'v1.1 (signed by spark-release; was v1.0)' && ok "detached move names old, new and the signer" || bad "detached move: $out"
 [ "$(git -C "$T/rel" describe --tags --exact-match)" = v1.1 ] && ok "detached move landed on v1.1" || bad "detached move: $(git -C "$T/rel" describe --tags --exact-match 2>&1)"

@@ -400,8 +400,16 @@ def row_services(ctx):
             worst = FAIL
         remedy = "spark update" if worst == FAIL else ""
         return Row(worst, SEP.join(parts), remedy)
-    from . import engine
+    from . import engine, lifecycle
     runit = init_shape() == "runit"
+
+    def on_demand(unit, enabled):
+        if enabled not in ("linked", "linked-runtime") or ctx.cfg.model_choice == "none":
+            return False
+        wanted = ctx.cfg.service == "auto" if unit == "serve" else ctx.cfg.forge != "off"
+        name = "spark-" + unit + ".service"
+        return wanted and lifecycle.owned(name) and not lifecycle.conflict(name)
+
     if runit:
         # runit: the three service dirs under the user's runsvdir; without
         # a booted /var/service (a container) there is nobody to ask
@@ -440,6 +448,8 @@ def row_services(ctx):
             worst = WARN if worst == OK else worst
         else:
             parts.append("serve on")
+    elif sac == "active" and on_demand("serve", sen):
+        parts.append("serve on (manual start)")
     elif sac == "active":
         parts.append("serve active, " + sen)
         worst = FAIL
@@ -457,6 +467,8 @@ def row_services(ctx):
         if fac != "active":
             remedies.append(engine.restart_line("forge"))
             worst = WARN if worst == OK else worst
+    elif fac == "active" and on_demand("forge", fen):
+        parts.append("forge on (manual start)")
     elif fac == "active":
         parts.append("forge active, " + fen)
         worst = FAIL
