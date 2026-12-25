@@ -229,10 +229,20 @@ with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdo
             server.bind(("127.0.0.1", 0))
             server.listen()
             host, port = server.getsockname()
-            self.assertTrue(engine.listening(os.getpid(), host, port))
+            if not engine.listening(os.getpid(), host, port):
+                info = engine.run(["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-Fpn"])
+                self.fail("listener pid %d port %d, IS_MAC=%s, lsof %r" % (os.getpid(), port, engine.IS_MAC, info))
             self.assertFalse(engine.listening(os.getppid(), host, port))
             self.assertFalse(engine.listening(os.getpid(), "192.0.2.7", port))
         self.assertFalse(engine.listening(os.getpid(), host, port))
+
+    def test_listener_fields(self):
+        from spark import engine
+        for output, ok in (("p23\nf7\nn127.0.0.1:8080", True),
+                           ("p24\nf7\nn127.0.0.1:8080", False),
+                           ("p23\nf7\nn127.0.0.1:8080\np24\nf8\nn192.0.2.7:8080", False)):
+            with patch.object(engine, "IS_MAC", True), patch.object(engine, "run", return_value=(0, output)):
+                self.assertEqual(engine.listening(23, "127.0.0.1", 8080), ok)
 
     def test_readiness_needs_exact_address_and_owner(self):
         from spark import config, engine, site, update, wire

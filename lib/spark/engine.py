@@ -696,7 +696,9 @@ def listening(pid, host, port):
     want = "%s:%d" % ("127.0.0.1" if host == "localhost" else host, port)
     if IS_MAC:
         rc, out = run(["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-Fpn"])
-        return rc == 0 and out.splitlines() == ["p%d" % pid, "n" + want]
+        # Older lsof also emits the file descriptor even with -Fpn.
+        fields = [line for line in out.splitlines() if line.startswith(("p", "n"))]
+        return rc == 0 and fields == ["p%d" % pid, "n" + want]
     inodes = _sockets([pid])
     found = False
     for table in ("tcp", "tcp6"):
