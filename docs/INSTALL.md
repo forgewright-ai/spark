@@ -996,11 +996,44 @@ with the files it rebuilds. It never runs the downloaded installer.
 Earlier manifests (schema 1) cover the installer and software inventory.
 Schema 2 adds a SHA-256 hash for each file in the signed tree.
 
+### Server upgrades
+
+Run `spark serve` before updating. Record the engine address, whether
+the servers are kept running and your settings. If another machine
+uses the raw engine intentionally, put its exact listening address in
+`SPARK_SERVE_HOST` in `~/.config/spark/spark.env` before upgrading.
+For local use set `SPARK_SERVE_HOST=127.0.0.1`. A running engine on an
+implicit network address stops the upgrade at setup until you choose.
+The checkout may have moved already. Save the address and rerun
+`spark update`. Apply a changed address with `spark serve off` then
+`spark serve on`. Check both addresses and test the intended clients.
+Raw HTTP carries keys in plaintext. Prefer the authenticated HTTPS
+page for other machines. Group sharing and starting at boot grant
+no network access by themselves.
+
+An older installation with inactive servers keeps them off. A new
+`spark setup --no-serve` saves that choice even with `--yes` and
+`--no-demo`. To start both deliberately, run `spark serve on`.
+The check timer can run with both servers off. Sign in to the user
+manager before updating enabled services. After a failure, inspect
+`spark check` and the user manager before retrying. Setup refuses
+unrecognized unit files. It saves a displaced ordinary tool beside
+it as `.before-spark`. Uninstall restores a verified, unchanged backup.
+A changed file or link needs your inspection.
+
+For rollback, first stop the servers with `spark serve off`, verify
+they are stopped and keep the explicit loopback setting. Check out
+the previously verified signed release and run its `bootstrap.sh`.
+Check the user units again, particularly on Debian with SSH where
+the old release can skip systemd. Restore intentional serving only
+after checking the address and authentication. Keep user data and
+the settings backup private.
+
 ## 8. What an attacker can and cannot do
 
-The page binds loopback by default. Sharing it requires HTTPS. The raw
-model engine is a separate listener: its address has not changed.
-Do not expose it just to share the page.
+The page and model engine bind loopback by default. Sharing the page
+over the network requires HTTPS. Keep the engine local when sharing
+the page.
 
 - With a token copied from an older plain HTTP setup, someone can still
   sign in until you rotate it. Rotate with `spark user token --new`,

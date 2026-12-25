@@ -4,6 +4,13 @@
 
 - Debian with openssh-server skipped systemd services. A systemd
   boot now takes precedence over installed runit files. (#220)
+- The engine now listens on loopback by default. Check
+  server settings in docs/INSTALL.md before upgrading.
+  Setup remembers `--no-serve`. Inactive legacy servers stay off.
+- Setup checks service ownership, repairs an inactive check timer
+  and saves displaced tools for uninstall. Updates report failed
+  restarts. Debian package checks work across locales and report
+  missing packages or sudo.
 
 ## v1.123
 

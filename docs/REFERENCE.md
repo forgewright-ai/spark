@@ -15,7 +15,7 @@ becomes a spark app as a client of `spark edit` (contract 10), in its
 own `spark-<app>` repository. When apps ask for it, another contract is
 defined and apps connect the same way. Inside, the `FORGE` is the
 identity spark builds and keeps on this machine: the model, one soul,
-one memory and the threads, served on the LAN by `spark serve`. It is
+one memory and the threads, served locally by `spark serve`. It is
 one identity per machine, the same one for the prompt line, the page and
 any program. `FORGE` is the code's name for it, and no verb carries the
 word.
@@ -2971,7 +2971,13 @@ keeps its totals.
 `spark setup --yes --no-demo` takes defaults without a terminal.
 `--no-demo` skips the example question, its speed and the closing
 hint. It keeps the account token out of the output. It still starts
-the server where needed unless you also give `--no-serve`.
+the server where needed unless serving is off. `--no-serve` writes
+`SPARK_SERVICE=none` and `SPARK_FORGE=off` before bootstrap. The
+check timer is independent. On the first upgrade, inactive legacy
+servers stay off until `spark serve on`. An implicit running network
+bind requires a choice in `spark.env`. The engine defaults to
+`127.0.0.1`. `SPARK_SERVE_HOST` selects one address for raw HTTP.
+See Server upgrades in docs/INSTALL.md.
 
 `spark awaken` alone needs a terminal. To give the answers directly,
 repeat `--answer KEY=VALUE` once for each of these three keys.
