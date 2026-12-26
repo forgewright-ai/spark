@@ -768,7 +768,7 @@ else
         else again="log in again"; seen="once you log in again"; fi
         if id -nG | tr " " "\n" | grep -qx render; then ok render "in the render group"
         elif need render "usermod -aG render $(id -un) (sudo; then $again)"; then
-            as_root usermod -aG render "$(id -un)"; made render; ok render "added -- the GPU works $seen"; fi
+            as_root usermod -aG render "$(id -un)"; made render; ok render "added to the render group -- takes effect $seen"; fi
     fi
     if [ "$INIT" = runit ]; then
         # runit (Void): no user manager and no timer, so the user's services
