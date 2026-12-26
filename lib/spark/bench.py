@@ -33,7 +33,16 @@ SIZES = {"full": (512, 128, 3), "quick": (256, 64, 2)}
 
 
 def settings_of(cfg):
-    return {"ngl": cfg.ngl, "fa": cfg.flash_attn, "kv": cfg.kv, "t": cfg.threads or ""}
+    return {"ngl": engine.layer_policy(cfg), "fa": cfg.flash_attn, "kv": cfg.kv, "t": cfg.threads or ""}
+
+
+def measured_settings(cfg):
+    """llama-bench accepts integers only. A full-layer trial is a proxy
+    for automatic placement, never a setting to save on a tie."""
+    settings = settings_of(cfg)
+    layers = engine.launch_layers(cfg)
+    settings["ngl"] = "999" if layers in ("auto", "all") else layers
+    return settings
 
 
 def key_of(s):
@@ -42,8 +51,9 @@ def key_of(s):
 
 def _args(s):
     a = ["-ngl", str(s["ngl"]), "-fa", s["fa"], "-ctk", s["kv"], "-ctv", s["kv"]]
-    if s.get("t"):
-        a += ["-t", str(s["t"])]
+    threads = s.get("t") or engine.cpu_workers()
+    if threads:
+        a += ["-t", str(threads)]
     return a
 
 
@@ -52,7 +62,7 @@ def run_one(cfg, model, s, size):
     p, n, r = SIZES[size]
     cmd = [engine.bench_bin(cfg), "-m", model, "-p", str(p), "-n", str(n), "-r", str(r), "-o", "json"] + _args(s)
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=engine.server_env(cfg))
+        out = subprocess.run(engine.render_wrap(cmd), capture_output=True, text=True, timeout=1800, env=engine.server_env(cfg))
     except (OSError, subprocess.TimeoutExpired) as e:
         raise engine.EngineError("llama-bench failed: %s" % e)
     if out.returncode != 0:
@@ -170,9 +180,10 @@ USAGE = """%s bench -- how fast this machine runs a model
 
 
 def _matrix(cfg):
-    cur = settings_of(cfg)
-    ngls = [cur["ngl"] if cur["ngl"] != "0" else "999", "0"]
-    threads = [""] if IS_MAC else sorted({str(max(1, (os.cpu_count() or 2) // 2)), str(os.cpu_count() or 2)})
+    cur = measured_settings(cfg)
+    ngls = [cur["ngl"], "0"] if cur["ngl"] != "0" else ["0"]
+    workers = int(engine.cpu_workers() or 1)
+    threads = [""] if IS_MAC else sorted({str(max(1, workers // 2)), str(workers)})
     rows = []
     for ngl in ngls:
         for fa in ("on", "off"):
@@ -218,7 +229,7 @@ def cmd_bench(args):
         say("* the engine pauses while this runs")
     try:
         if not tune:
-            s = settings_of(cfg)
+            s = measured_settings(cfg)
             if not porcelain:
                 say("%s bench%s%s (%s)%s%s" % (MARK, glyph("sep"), config.model_name(model), ROLE_WORD[role], glyph("sep"), key_of(s)))
                 say("  this takes a few minutes")
@@ -233,6 +244,8 @@ def cmd_bench(args):
                 say("  saved as the baseline")
             return 0
         rows, cur = _matrix(cfg)
+        policy = engine.layer_policy(cfg)
+        label = "current" if cur["ngl"] == policy else "server ngl=" + policy
         if not porcelain:
             say("%s bench tune%s%s (%s)%s%d settings" % (MARK, glyph("sep"), config.model_name(model), ROLE_WORD[role], glyph("sep"), len(rows)))
             say("  a few minutes, one row per setting")
@@ -247,7 +260,7 @@ def cmd_bench(args):
                 continue
             results.append((tg, pp, s))
             if not porcelain:
-                say("  %2d/%d %-34s pp %6.1f  tg %6.1f%s" % (i, len(rows), key_of(s), pp, tg, "   (current)" if s == cur else ""))
+                say("  %2d/%d %-34s pp %6.1f  tg %6.1f%s" % (i, len(rows), key_of(s), pp, tg, "   (%s)" % label if s == cur else ""))
         if not results:
             say("! every setting failed")
             return 1
@@ -261,6 +274,7 @@ def cmd_bench(args):
         state_dir()
         vault.write_private(TUNE_FILE, json.dumps(
             {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "model": os.path.basename(model), "current": cur,
+             "server_ngl": policy,
              "winner": best, "winner_pp": round(pp, 1), "winner_tg": round(tg, 1),
              "table": [{"settings": s, "pp": round(p, 1), "tg": round(t, 1)} for t, p, s in results]}).encode("utf-8"))
         if porcelain:
@@ -528,6 +542,15 @@ def load_tune():
 _load_tune = load_tune
 
 
+def _apply_settings(t):
+    """An unchanged layer count needs no write. Older tune files also
+    recorded 999 for an unset SPARK_NGL. Leave the next launch to probe."""
+    winner = dict(t["winner"])
+    if winner["ngl"] == t.get("current", {}).get("ngl"):
+        del winner["ngl"]
+    return winner
+
+
 def cmd_tune(args):
     sub = args[0] if args else "show"
     if sub in ("-h", "--help", "help"):
@@ -545,13 +568,14 @@ def cmd_tune(args):
         say("  winner: %s  (tg %.1f, pp %.1f tok/s)" % (key_of(t["winner"]), t["winner_tg"], t["winner_pp"]))
         for row in t["table"][:6]:
             say("    %-34s pp %6.1f  tg %6.1f" % (key_of(row["settings"]), row["pp"], row["tg"]))
-        if t["winner"] != cur:
+        if dict(cur, **_apply_settings(t)) != cur:
             say("  spark bench tune apply uses the winner")
         return 0
     if sub == "apply":
         from . import model, site
-        w = t["winner"]
-        site.set_keys(_file=SPARK_ENV, SPARK_NGL=w["ngl"], SPARK_FLASH_ATTN=w["fa"], SPARK_KV=w["kv"], SPARK_THREADS=w.get("t", ""))
+        w = _apply_settings(t)
+        changes = {"SPARK_NGL": w["ngl"]} if "ngl" in w else {}
+        site.set_keys(_file=SPARK_ENV, SPARK_FLASH_ATTN=w["fa"], SPARK_KV=w["kv"], SPARK_THREADS=w.get("t", ""), **changes)
         model._restart_server(cfg)     # narrates: restarting ... ready
         return 0
     say("spark bench -- no word %s; spark bench -h lists them" % sub)

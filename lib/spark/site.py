@@ -323,8 +323,9 @@ def headless_facts(cfg):
                           "pmset %s %s" % (key, cur if cur is not None else "(not on this hardware)")))
         return facts
     render = []
-    if os.path.exists("/dev/dri/renderD128"):
-        render.append(render_fact("/dev/dri/renderD128"))
+    node = engine.render_node()
+    if os.path.exists(node):
+        render.append(render_fact(node))
     user = os.environ.get("USER") or cfg.user
     if init_shape() == "runit":
         # runit: the user's runsvdir is a root service linked into

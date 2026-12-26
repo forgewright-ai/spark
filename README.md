@@ -31,8 +31,9 @@ range from 1.3 to 17.4 GB and need a separate 3 to 21 GB model memory
 budget. That budget is not the whole machine's RAM. Leave more
 free disk space than the model file for the engine and setup. A CPU
 works without a GPU; download and setup time depend on your connection
-and machine. [Model sizes and choices](docs/INSTALL.md#4-models) has
-details.
+and machine. On Linux, spark checks available CPU cores and can use
+Intel graphics with shared memory.
+[Model sizes and choices](docs/INSTALL.md#4-models) has details.
 
 1. Install the basics:
 

@@ -48,6 +48,7 @@ def facts():
     return [
         ("DISTRO", distro()),
         ("AI_BUILD", build),
+        ("RENDER_NODE", engine.render_node()),
         ("IS_WSL", "1" if is_wsl() else "0"),
         # the init (systemd, runit, launchd), whether runit is booted here
         # (/var/service resolves) and where that tree is
