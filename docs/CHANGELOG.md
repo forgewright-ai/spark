@@ -2,6 +2,10 @@
 
 ## v1.126
 
+- Linux could use just one worker on hybrid CPUs. The engine now
+  counts available cores and respects CPU limits. Setup recognizes
+  Intel graphics with shared memory. (#221)
+
 - `spark do --review` finds waiting copies from older Bubblewrap
   versions again. After a failed apply, you can review an independent
   path with `spark do --review ID PATH`.

@@ -775,13 +775,18 @@ macOS:
 
 Linux:
 
-- With a GPU, the engine is the Vulkan build. `SITE_AI_BUILD=cpu` or
-  `vulkan` chooses one.
+- By default, spark counts the CPU cores it can use and checks the
+  CPU quota. `SPARK_THREADS` sets the worker count by hand.
+- Setup chooses Vulkan for a GPU with dedicated memory or an Intel
+  render device. On Intel graphics with shared memory, the server
+  checks for a usable Vulkan device at startup. If it finds none,
+  it runs on the CPU. `spark check gpu` reports what it can verify.
+  `SITE_AI_BUILD=cpu` or `vulkan` selects a build by hand. Use
+  `SPARK_NGL=0` to keep all model layers on the CPU.
 - With no engine pinned for your CPU, spark uses a `llama-server` on
   your `PATH`. Or set `SPARK_ENGINE_DIR` to your own build.
-- An integrated GPU gets its memory from the BIOS. If the `gpu` row
-  says the model does not fit, raise it there: 8 GB for a 4B to 8B
-  model.
+- Shared memory counts once. Some machines reserve graphics memory
+  in the BIOS. Others share RAM as needed.
 - On a Vulkan build you join the `render` group. Log out of every
   session and in again.
 - `spark do --sandbox` needs bubblewrap. With 0.11 or newer, as in

@@ -42,8 +42,9 @@ def key_of(s):
 
 def _args(s):
     a = ["-ngl", str(s["ngl"]), "-fa", s["fa"], "-ctk", s["kv"], "-ctv", s["kv"]]
-    if s.get("t"):
-        a += ["-t", str(s["t"])]
+    threads = s.get("t") or engine.cpu_workers()
+    if threads:
+        a += ["-t", str(threads)]
     return a
 
 
@@ -172,7 +173,8 @@ USAGE = """%s bench -- how fast this machine runs a model
 def _matrix(cfg):
     cur = settings_of(cfg)
     ngls = [cur["ngl"] if cur["ngl"] != "0" else "999", "0"]
-    threads = [""] if IS_MAC else sorted({str(max(1, (os.cpu_count() or 2) // 2)), str(os.cpu_count() or 2)})
+    workers = int(engine.cpu_workers() or 1)
+    threads = [""] if IS_MAC else sorted({str(max(1, workers // 2)), str(workers)})
     rows = []
     for ngl in ngls:
         for fa in ("on", "off"):

@@ -147,6 +147,7 @@ THE MACHINE
   spark check                     is spark ok: every check, what to fix
                                   engine settings come from spark's own engine
   spark check --all | NAME...     every row, or those rows. exit 0 = no failure
+  spark check gpu                 check graphics support
   spark check --history [NAME]    what changed and when, newest first
   spark check --fresh | --watch N ask again now, or every N seconds
   spark check --report            a block to paste into a bug report

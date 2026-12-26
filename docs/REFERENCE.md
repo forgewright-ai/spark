@@ -783,7 +783,16 @@ and may change freely.
    model table with a RAM fit per row and marks the chosen one. Its
    header names the engine build this machine gets: `engine.backend`,
    metal, vulkan or cpu. Bootstrap evals every such decision from
-   `lib/spark/facts.py`. A line of its own says what the speed cap held
+   `lib/spark/facts.py`. With automatic settings on Linux, positive
+   VRAM or an Intel i915 or xe render node selects the Vulkan build.
+   Without VRAM counters on Intel, serve checks the engine's
+   `--list-devices` under its render group before requesting automatic
+   layer placement. A failed probe selects zero GPU layers. The build
+   and the requested layers alone cannot confirm GPU use.
+   With `SPARK_THREADS` empty, Linux counts physical cores within
+   process affinity and limits workers to the visible CPU quota.
+   The engine uses the same count for prompt processing by default.
+   A line of its own says what the speed cap held
    back, when it did. `--fetch URL DEST SHA` runs the download primitive
    alone: download, verify sha256, or die having removed its own partial
    file. `spark check --chaos` rehearses that. Nothing else calls it.

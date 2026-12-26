@@ -287,11 +287,80 @@ def _check_files(cfg, files):
         raise EngineError("selected model damaged or unavailable -- spark model verify", EX_CONFIG)
 
 
-def tuning_args(cfg):
+CPU_ROOT = "/sys/devices/system/cpu"
+CGROUP_ROOT = "/sys/fs/cgroup"
+PROC_CGROUP = "/proc/self/cgroup"
+
+
+def _cpu_limit(count):
+    """Whole workers within the tightest visible quota, including parents."""
+    from pathlib import Path
+    root = Path(CGROUP_ROOT)
+    try:
+        groups = Path(PROC_CGROUP).read_text().splitlines()
+    except (OSError, UnicodeError):
+        groups = []
+    for group in groups or ["0::/"]:
+        fields = group.split(":", 2)
+        if len(fields) != 3:
+            continue
+        controllers = fields[1]
+        if controllers and "cpu" not in controllers.split(","):
+            continue
+        base = root
+        if controllers:
+            base = next((root / d for d in ("cpu", "cpu,cpuacct", "cpuacct,cpu")
+                         if (root / d).is_dir()), root)
+        path = base if ".." in fields[2].split("/") else base / fields[2].lstrip("/")
+        while True:
+            try:
+                if controllers:
+                    quota = (path / "cpu.cfs_quota_us").read_text()
+                    period = (path / "cpu.cfs_period_us").read_text()
+                else:
+                    quota, period = (path / "cpu.max").read_text().split()
+                if int(quota) > 0 and int(period) > 0:
+                    count = min(count, max(1, int(quota) // int(period)))
+            except (OSError, ValueError):
+                pass
+            if path == base:
+                break
+            path = path.parent
+    return count
+
+
+def cpu_workers():
+    """b11960 skips efficiency cores and assumes a second thread per
+    performance core. Count the actual sibling sets in our affinity mask.
+    The batch pool inherits -t unless explicitly set."""
+    if IS_MAC:
+        return ""
+    try:
+        allowed = os.sched_getaffinity(0)
+    except (AttributeError, OSError):
+        allowed = range(os.cpu_count() or 0)
+    if not allowed:
+        return ""
+    limit = _cpu_limit(len(allowed))
+    cores = set()
+    for cpu in allowed:
+        try:
+            with open(os.path.join(CPU_ROOT, "cpu%d/topology/thread_siblings_list" % cpu)) as f:
+                siblings = f.read().strip()
+        except (OSError, UnicodeError):
+            siblings = ""
+        cores.add(siblings or cpu)
+        if len(cores) >= limit:
+            break
+    return str(len(cores))
+
+
+def tuning_args(cfg, layers=None):
     """The performance knobs, as llama-server and llama-bench both take them."""
-    args = ["-ngl", cfg.ngl, "-fa", cfg.flash_attn, "-ctk", cfg.kv, "-ctv", cfg.kv]
-    if cfg.threads:
-        args += ["-t", cfg.threads]
+    args = ["-ngl", layers or cfg.ngl, "-fa", cfg.flash_attn, "-ctk", cfg.kv, "-ctv", cfg.kv]
+    threads = cfg.threads or cpu_workers()
+    if threads:
+        args += ["-t", threads]
     return args
 
 
@@ -300,20 +369,21 @@ def settings_key(cfg):
     return "ngl=%s fa=%s kv=%s t=%s" % (cfg.ngl, cfg.flash_attn, cfg.kv, cfg.threads or "auto")
 
 
-def _preset(name, path, ctx, cfg, reasoning):
+def _preset(name, path, ctx, cfg, reasoning, layers=None):
     """One [name] section of presets.ini: the long option names llama-server
     takes, without dashes. reasoning = off makes a thinking model answer
     the prompt line plainly, and a budget of 0 holds a model that thinks
     with the switch off; the ember keeps the model's own default."""
-    lines = ["[%s]" % name, "model = %s" % path, "ctx-size = %s" % ctx, "n-gpu-layers = %s" % cfg.ngl]
+    lines = ["[%s]" % name, "model = %s" % path, "ctx-size = %s" % ctx, "n-gpu-layers = %s" % (layers or cfg.ngl)]
     if reasoning:
         lines.append("reasoning = %s" % reasoning)
     if reasoning == "off":
         lines.append("reasoning-budget = 0")
     lines += ["webui = 0", "cache-ram = 0", "parallel = 1", "flash-attn = %s" % cfg.flash_attn,
               "cache-type-k = %s" % cfg.kv, "cache-type-v = %s" % cfg.kv]
-    if cfg.threads:
-        lines.append("threads = %s" % cfg.threads)
+    threads = cfg.threads or cpu_workers()
+    if threads:
+        lines.append("threads = %s" % threads)
     return "\n".join(lines) + "\n"
 
 
@@ -333,7 +403,7 @@ def _link(path, target):
         os.symlink(target, path)
 
 
-def write_router(cfg):
+def write_router(cfg, layers=None):
     """The router's directory: spark.gguf and ember.gguf (symlinks to the
     two roles' files; a stale ember link goes when there is none) and
     presets.ini rendered from the config. Returns (dir, presets path)."""
@@ -343,9 +413,9 @@ def write_router(cfg):
     files = roles(cfg)
     for role in ROLES:
         _link(os.path.join(ROUTER_DIR, role + ".gguf"), files[role])
-    ini = _preset("spark", files["spark"], SPARK_LINE_CTX, cfg, "off")
+    ini = _preset("spark", files["spark"], SPARK_LINE_CTX, cfg, "off", layers)
     if files["ember"]:
-        ini += "\n" + _preset("ember", files["ember"], cfg.ctx, cfg, "")
+        ini += "\n" + _preset("ember", files["ember"], cfg.ctx, cfg, "", layers)
     path = os.path.join(ROUTER_DIR, "presets.ini")
     fd = vault.open_private(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -406,11 +476,12 @@ def server_cmd(cfg, host, *, launch=False):
     cache = host_cache_budget(cfg)
     common = (["--host", host, "--port", str(cfg.port), "--cache-ram", cache]
               + (["--swa-full"] if cache != "0" else []) + ["--offline", "-np", "1"])
+    layers = launch_layers(cfg) if launch else cfg.ngl
     if files["ember"]:
-        d, ini = write_router(cfg)
+        d, ini = write_router(cfg, layers)
         return ([engine_bin(cfg), "--models-dir", d, "--models-preset", ini, "--models-max", "2"] + common
                 + ["--api-key-file", cfg.local_token_file, "--no-webui", "--no-slots"] + cfg.extra_args)
-    write_router(cfg)                      # keeps the dir honest: drops a stale ember link
+    write_router(cfg, layers)              # keeps the dir honest: drops a stale ember link
     m = files["spark"]
     # one model in both roles answers the prompt line: no thinking, as the
     # router's [spark] preset says (a thinking model's reasoning is not
@@ -419,7 +490,7 @@ def server_cmd(cfg, host, *, launch=False):
     return ([engine_bin(cfg), "-m", m, "--alias", "spark," + model_stem(m)] + common
             + ["-c", cfg.ctx, "--reasoning", "off", "--reasoning-budget", "0",
                "--api-key-file", cfg.local_token_file, "--no-webui", "--no-slots"]
-            + tuning_args(cfg) + cfg.extra_args)
+            + tuning_args(cfg, layers) + cfg.extra_args)
 
 
 def live_args(cfg):
@@ -621,10 +692,50 @@ def gpu_info():
                     info[key] = int(f.read().strip())
             except (OSError, ValueError):
                 pass
-        if "vram_total" in info:
+        if info.get("vram_total", 0) > 0:
             info["name"] = c
             return info
     return {}
+
+
+def intel_render():
+    """An Intel DRM render node can use shared RAM without a VRAM counter.
+    This selects the installer packages only. It proves no Vulkan support."""
+    if IS_MAC:
+        return False
+    from pathlib import Path
+    for card in Path(SYSFS_DRM).glob("card[0-9]*"):
+        device = card / "device"
+        try:
+            if (card.name[4:].isdigit() and (device / "vendor").read_text().strip().lower() == "0x8086"
+                    and os.path.basename(os.readlink(device / "driver")) in ("i915", "xe")
+                    and any(re.fullmatch(r"renderD[0-9]+", p.name) for p in (device / "drm").iterdir())):
+                return True
+        except (OSError, UnicodeError):
+            continue
+    return False
+
+
+def launch_layers(cfg):
+    """For an automatic Intel build, ask this engine under the same render
+    group and driver environment as serve. Let b11960 fit layers to memory
+    only with hardware available. Discovery alone never proves offload."""
+    if IS_MAC or cfg.get("SPARK_NGL") or cfg.ai_build == "vulkan":
+        return cfg.ngl
+    if any(
+            arg.split("=")[0] in ("-dev", "--device", "-ngl", "--gpu-layers", "--n-gpu-layers")
+            for arg in cfg.extra_args):
+        return cfg.ngl
+    if cfg.ai_build == "cpu":
+        return "0"
+    if gpu_info() or not intel_render():
+        return cfg.ngl
+    rc, out = run(render_wrap([engine_bin(cfg), "--list-devices"]), timeout=5, env=server_env(cfg), stdin="")
+    if rc == 0:
+        for line in out.splitlines():
+            if re.fullmatch(r"Vulkan[0-9]+: Intel.* \([1-9][0-9]* MiB, [1-9][0-9]* MiB free\)", line.strip(), re.I):
+                return "auto"
+    return "0"
 
 
 # the engine's environment, a named line each. llama-server reads every
@@ -1496,13 +1607,13 @@ def backend(cfg):
     """The engine build this machine gets, the one home (bootstrap.sh
     eval's it through lib/spark/facts.py): metal on macOS (SITE_AI_BUILD is ignored there); on Linux
     cpu or vulkan as SITE_AI_BUILD says, and auto (the default) = vulkan
-    when a DRM device reports VRAM in sysfs (gpu_info), else cpu."""
+    for reported VRAM or an Intel render node, else cpu."""
     if IS_MAC:
         return "metal"
     if cfg.ai_build in ("cpu", "vulkan"):
         return cfg.ai_build
     try:
-        return "vulkan" if gpu_info() else "cpu"
+        return "vulkan" if gpu_info() or intel_render() else "cpu"
     except OSError:
         return "cpu"
 

@@ -1103,6 +1103,16 @@ def row_gpu(ctx):
             return na("%s; macOS shows no GPU numbers" % build)
         if is_wsl():
             return na("%s; WSL 2 does not reach the GPU" % build)
+        if engine.intel_render():
+            args = engine.live_args(ctx.cfg) or []
+            layers = ""
+            for i, arg in enumerate(args):
+                flag, sep, value = arg.partition("=")
+                if flag in ("-ngl", "--gpu-layers", "--n-gpu-layers"):
+                    layers = value if sep else (args[i + 1] if i + 1 < len(args) else "")
+            if layers == "0":
+                return na("Intel graphics, GPU layers off")
+            return na("Intel graphics, %s build selected, offload unconfirmed" % build)
         return na("%s; no GPU numbers here" % build)
     node = "/dev/dri/renderD128"
     if not IS_MAC and os.path.exists(node) and not os.access(node, os.R_OK | os.W_OK):
@@ -1112,7 +1122,7 @@ def row_gpu(ctx):
         again = ("sudo sv restart runsvdir-%s" % (os.environ.get("USER") or ctx.cfg.user)
                  if runit else "log out of every session and in again")
         if engine.render_wrap(["x"])[0] == "sg":
-            return ok("GPU in use")
+            return ok("GPU accessible through the render group")
         return warn("the GPU is not yours to use: new servers use the CPU",
                     "spark update; then " + again)
     files = [f for f in engine.roles(ctx.cfg).values() if f and os.path.isfile(f)]

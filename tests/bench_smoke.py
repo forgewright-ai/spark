@@ -68,15 +68,15 @@ def main():
             return p.returncode, p.stdout, p.stderr
 
         print("bench_smoke: HOME %s" % home)
-        rc, out, err = spark("bench")
+        rc, out, err = spark("bench", extra={"SPARK_THREADS": "4"})
         ok(rc == 0 and "pp512" in out and "tg128" in out, "spark bench runs llama-bench with the current settings", out + err)
         ok(os.path.exists(state + "/bench.jsonl"), "bench.jsonl written")
         row = json.loads(open(state + "/bench.jsonl").read().splitlines()[-1])
-        ok(row["settings"] == "ngl=999 fa=auto kv=f16 t=auto" and row["tg"] == 15.4, "baseline row: settings and tg", row)
-        rc, out, _ = spark("bench", "--porcelain")
-        ok(rc == 0 and out.startswith("stub.gguf\tngl=999 fa=auto kv=f16 t=auto\t"), "bench --porcelain", out)
+        ok(row["settings"] == "ngl=999 fa=auto kv=f16 t=4" and row["tg"] == 15.4, "baseline row: settings and tg", row)
         rc, out, _ = spark("stats", "--porcelain")
         ok("baseline_tg\t15.4" in out, "stats shows the baseline", out)
+        rc, out, _ = spark("bench", "--porcelain")
+        ok(rc == 0 and out.startswith("stub.gguf\tngl=999 fa=auto kv=f16 t=auto\t"), "bench --porcelain", out)
 
         rc, out, _ = spark("bench", "--tune")
         ok(rc == 0 and "winner:" in out and "ngl=999 fa=on kv=q8_0" in out.split("winner:")[1], "tune finds GPU + flash attention + q8_0", out)
