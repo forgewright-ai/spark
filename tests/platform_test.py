@@ -117,6 +117,23 @@ class PlatformTests(unittest.TestCase):
             (dev / "mem_info_vram_total").write_text("8589934592")
             self.assertEqual(engine.backend(cfg), "vulkan")
 
+    def test_secondary_render_node(self):
+        from spark import engine, facts
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "IS_MAC", False), \
+             patch.object(engine, "SYSFS_DRM", tmp), patch.dict(os.environ, {}, clear=True):
+            dev = Path(tmp) / "card1/device"
+            (dev / "drm/renderD129").mkdir(parents=True)
+            (dev / "vendor").write_text("0x8086")
+            (dev / "driver").symlink_to("../xe")
+            node = "/dev/dri/renderD129"
+            with patch("os.path.exists", return_value=True), \
+                 patch("os.access", side_effect=lambda path, mode: path != node), \
+                 patch("pwd.getpwuid", return_value=SimpleNamespace(pw_name="user")), \
+                 patch("grp.getgrnam", return_value=SimpleNamespace(gr_mem=["user"])), \
+                 patch("shutil.which", return_value="/usr/bin/sg"):
+                self.assertEqual(engine.render_wrap(["llama-server"])[:2], ["sg", "render"])
+            self.assertEqual(dict(facts.facts())["RENDER_NODE"], node)
+
     def test_intel_server_command(self):
         from spark import engine, config, check
         with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "IS_MAC", False), \

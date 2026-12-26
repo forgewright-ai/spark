@@ -761,7 +761,7 @@ else
     # the CPU; headless, the group is durable where a logind seat ACL
     # vanishes with the console session. A workstation on a cpu build sets
     # nothing here.
-    if [ -e /dev/dri/renderD128 ] && getent group render >/dev/null 2>&1 && { [ "$headless" = 1 ] || [ "$AI_BUILD" = vulkan ]; }; then
+    if [ -e "$RENDER_NODE" ] && getent group render >/dev/null 2>&1 && { [ "$headless" = 1 ] || [ "$AI_BUILD" = vulkan ]; }; then
         # runit: the services take their groups from runsvdir-USER when it
         # starts, never from a login (until then the servers use sg render)
         if [ "$INIT" = runit ]; then again="sudo sv restart runsvdir-$(id -un)"; seen="after $again"

@@ -702,24 +702,28 @@ def intel_render():
     """An Intel DRM render node can use shared RAM without a VRAM counter.
     This selects the installer packages only. It proves no Vulkan support."""
     if IS_MAC:
-        return False
+        return ""
     from pathlib import Path
-    for card in Path(SYSFS_DRM).glob("card[0-9]*"):
+    for card in sorted(Path(SYSFS_DRM).glob("card[0-9]*")):
         device = card / "device"
         try:
             if (card.name[4:].isdigit() and (device / "vendor").read_text().strip().lower() == "0x8086"
-                    and os.path.basename(os.readlink(device / "driver")) in ("i915", "xe")
-                    and any(re.fullmatch(r"renderD[0-9]+", p.name) for p in (device / "drm").iterdir())):
-                return True
+                    and os.path.basename(os.readlink(device / "driver")) in ("i915", "xe")):
+                for p in sorted((device / "drm").iterdir()):
+                    if re.fullmatch(r"renderD[0-9]+", p.name):
+                        return "/dev/dri/" + p.name
         except (OSError, UnicodeError):
             continue
-    return False
+    return ""
 
 
-def launch_layers(cfg):
-    """For an automatic Intel build, ask this engine under the same render
-    group and driver environment as serve. Let b11960 fit layers to memory
-    only with hardware available. Discovery alone never proves offload."""
+def render_node():
+    """Use the same Intel node for setup, discovery and the actual run."""
+    return (not gpu_info() and intel_render()) or "/dev/dri/renderD128"
+
+
+def layer_policy(cfg):
+    """The requested server setting, without starting a device probe."""
     if IS_MAC or cfg.get("SPARK_NGL") or cfg.ai_build == "vulkan":
         return cfg.ngl
     if any(
@@ -728,8 +732,15 @@ def launch_layers(cfg):
         return cfg.ngl
     if cfg.ai_build == "cpu":
         return "0"
-    if gpu_info() or not intel_render():
-        return cfg.ngl
+    return "auto" if not gpu_info() and intel_render() else cfg.ngl
+
+
+def launch_layers(cfg):
+    """Probe once per automatic Intel launch or benchmark, with the same
+    render group and driver environment. Discovery alone proves no offload."""
+    layers = layer_policy(cfg)
+    if layers != "auto" or cfg.get("SPARK_NGL"):
+        return layers
     rc, out = run(render_wrap([engine_bin(cfg), "--list-devices"]), timeout=5, env=server_env(cfg), stdin="")
     if rc == 0:
         for line in out.splitlines():
@@ -1116,16 +1127,14 @@ def _rotate_log():
         pass
 
 
-RENDER_NODE = "/dev/dri/renderD128"
-
-
 def render_wrap(argv):
     """Linux: a user just added to the render group has the GPU on the
     next login, not in this session (the user manager keeps its groups),
     so a server started now would fall back to the CPU. `sg render`
     reads the group file afresh; `exec` inside it keeps the pid. Only
     when the node is there, not open to us, and the group lists us."""
-    if IS_MAC or not os.path.exists(RENDER_NODE) or os.access(RENDER_NODE, os.R_OK | os.W_OK):
+    node = render_node()
+    if IS_MAC or not os.path.exists(node) or os.access(node, os.R_OK | os.W_OK):
         return argv
     try:
         import grp

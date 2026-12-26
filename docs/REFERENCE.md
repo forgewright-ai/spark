@@ -789,6 +789,12 @@ and may change freely.
    `--list-devices` under its render group before requesting automatic
    layer placement. A failed probe selects zero GPU layers. The build
    and the requested layers alone cannot confirm GPU use.
+   The Intel path uses the detected render node for setup, device
+   discovery, benchmarks and serving. A benchmark needs a number:
+   it requests 0 layers after a failed probe and 999 for a full
+   layer trial when automatic placement is available. The tune file
+   keeps the server policy separately. Applying an unchanged layer
+   count leaves `SPARK_NGL` alone, so startup can probe again.
    With `SPARK_THREADS` empty, Linux counts physical cores within
    process affinity and limits workers to the visible CPU quota.
    The engine uses the same count for prompt processing by default.

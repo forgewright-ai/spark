@@ -782,7 +782,9 @@ Linux:
   checks for a usable Vulkan device at startup. If it finds none,
   it runs on the CPU. `spark check gpu` reports what it can verify.
   `SITE_AI_BUILD=cpu` or `vulkan` selects a build by hand. Use
-  `SPARK_NGL=0` to keep all model layers on the CPU.
+  `SPARK_NGL=0` to keep all model layers on the CPU. When the layer
+  count ties, `spark bench tune apply` keeps automatic detection
+  or your existing setting.
 - With no engine pinned for your CPU, spark uses a `llama-server` on
   your `PATH`. Or set `SPARK_ENGINE_DIR` to your own build.
 - Shared memory counts once. Some machines reserve graphics memory

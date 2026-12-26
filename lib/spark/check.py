@@ -1114,7 +1114,7 @@ def row_gpu(ctx):
                 return na("Intel graphics, GPU layers off")
             return na("Intel graphics, %s build selected, offload unconfirmed" % build)
         return na("%s; no GPU numbers here" % build)
-    node = "/dev/dri/renderD128"
+    node = engine.render_node()
     if not IS_MAC and os.path.exists(node) and not os.access(node, os.R_OK | os.W_OK):
         # runit: the services take their groups from runsvdir-USER when it
         # starts, not from a login -- a new login changes nothing for them
