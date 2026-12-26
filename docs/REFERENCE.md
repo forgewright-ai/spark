@@ -730,8 +730,11 @@ State is `~/.local/state/spark/`, 0700:
 - `runs/<id>/` 0700: a sandboxed run. `meta.json` 0600 holds numbers and
   names only. `lock` is the flock its driver or a `--review`, `--accept`
   or `--discard` holds. `up/` and `wk/` are the overlay's on Linux.
-  `clone/`, `manifest.json`, `home/`, `tmp/` and `profile.sb` are
-  macOS's. The dir is removed whole once the run is applied or
+  Older Bubblewrap uses `copy/`, macOS uses `clone/`, and both record
+  the initial copy in `manifest.json`. The macOS run also has `home/`,
+  `tmp/` and `profile.sb`. During apply, private `staged.json` and
+  `delete-*` records identify temporary files and track removals.
+  The dir is removed whole once the run is applied or
   discarded. `runs/.lock` serialises a new run's count and mkdir.
   `runs/detach.lock` is the one detached run's flock.
 - `sandbox/probe.json`: the probe's answer, keyed by the bwrap version,
@@ -1499,8 +1502,8 @@ and may change freely.
    config.worktree, hooks, commondir and gitdir, worktrees and modules,
    anything else. A `.git` that is not a directory is held (`GITFILE`).
    `sandbox.apply(run, reviewed)` applies only what the review showed.
-   The entries' fingerprint (path, status, kind, modes, sha256) must
-   match the copy's now, and every file's bytes are hashed against it as
+   The entries' fingerprint (path, status, kind, modes, sha256 and
+   target identity) must still match. File bytes are hashed again as
    they are staged, before the project is touched. A copy changed after
    the review is `the copy changed after the review -- nothing applied`,
    and the run waits. `--accept` passes nothing, since nothing was
@@ -1515,20 +1518,37 @@ and may change freely.
    waiting. An I/O error stops apply at the failed operation and keeps
    the copy waiting. Staging finishes before any delete or placement;
    a staging error applies nothing. `ApplyError` carries the count of
-   completed changes and the intentional exclusions separately. A
-   failed operation may itself be partial, such as deleting a tree.
+   completed and remaining changes, the blocked path and the
+   intentional exclusions separately. A failed operation can be partial,
+   such as deleting a tree.
    Both interfaces report error, never done, and retain the run.
    A retry computes the remaining differences and needs a fresh review.
    Completed files already matching the copy are skipped. The original
-   start time and conflict checks stay: a partly deleted tree can
-   require manual recovery before the run is discarded.
+   start time stays. Before deleting a tree, spark records its inventory
+   and file identities. It records each intended removal and the parent
+   directory's resulting metadata. After a crash the last removal
+   can lack its receipt. Only that child may be absent with the same
+   parent and an otherwise matching inventory. Other changes or missing
+   evidence can require manual recovery. New runs record the project
+   directory's device and inode. Cleanup checks each recorded temporary
+   file's identity. An unverified file stays in place.
+
+   At a terminal, `--review ID PATH` takes an exact project-relative
+   change from the list. A changed parent brings its children with it.
+   The full review fingerprint, lock and conflict checks still apply.
+   Only the group shown can land, after a typed `yes`. Other changes
+   wait. A deletion, type change, link, Git item or excluded path in
+   the group requires a whole review. So does a move that preserves
+   bytes on a run that must keep files. `--accept ID` always treats
+   the run as a whole.
    A run that changed nothing is said and removed. Ctrl-C or
    `SIGTERM` leaves it waiting too. A run's life is `sandbox.STATES`:
    `running` while a process drives it and holds the run's flock,
    `runs/<id>/lock`, then `waiting`. Applied or discarded, its dir is
    removed whole. A run recorded running whose lock is free lost its
    driver and reads waiting. `runs/<id>/meta.json` holds numbers and
-   names (id, thread, cwd, start, os, state). The goal's words live in
+   names (id, thread, cwd, start, os, state, keep and, on new runs,
+   project identity). The goal's words live in
    the sealed thread. `--detach` needs no tty. It holds
    `runs/detach.lock` (`sandbox.detach_lock`, an flock: one detached run
    at a time, refused in one signed line), prints the id and leaves the

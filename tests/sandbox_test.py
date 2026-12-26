@@ -400,6 +400,63 @@ def test_apply_stage_failure():
                   n == 3 and not problems and sorted(os.listdir(root)) == ["a", "b"] and gone(run))
 
 
+def test_selective_review():
+    from spark import do
+    root, run, src = linux_run({"a": "old", "b": "old"}, {"a": "first", "b": "blocked", "c": "last"})
+    place = sandbox._place
+
+    def deny(fd, tmp, path):
+        if path == "b":
+            raise OSError(errno.EACCES, "permission denied")
+        return place(fd, tmp, path)
+
+    with patch.object(sandbox, "_place", side_effect=deny):
+        err = refused("recovery: stop by default", lambda: sandbox.apply(run), "place")
+        check("recovery: names blocked path and counts incomplete work",
+              err.applied == 1 and err.paths == ["b"] and "2 remaining" in str(err), err)
+    sandbox.release(run)
+
+    def review(path, answer):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out), patch("builtins.input", return_value=answer), \
+                patch.dict(os.environ, {do.STDIN_HOOK: "1", "PAGER": "cat"}):
+            rc = do.cmd_do(["--review", run["id"], path])
+        return rc, out.getvalue()
+
+    rc, out = review("c", "no")
+    check("recovery: no means wait", rc == 0 and not os.path.exists(os.path.join(root, "c")), out)
+    rc, out = review("c", "yes")
+    check("recovery: only the reviewed bytes land, the blocked entry waits",
+          rc == 0 and "+last" in out and "+blocked" not in out and "1 change" in out and "waits" in out
+          and read(os.path.join(root, "c")) == "last" and read(os.path.join(root, "b")) == "old", out)
+    box = sandbox.claim(run["id"])
+    pending = sandbox.changes(box)
+    check("recovery: one pending path", [e["path"] for e in pending] == ["b"])
+    sandbox.apply(box, pending)
+    check("recovery: repaired and closed", read(os.path.join(root, "b")) == "blocked" and gone(box))
+
+
+def test_review_group():
+    root, run, src = linux_run({}, {"new/a": "a", "new/b": "b", "other": "c", ".git/config": "held"})
+    entries = sandbox.changes(run)
+    group = sandbox.group(run, entries, "new/a")
+    check("review group: a new parent goes with its children", [e["path"] for e in group] == ["new", "new/a", "new/b"])
+    for bad in ("", "../new", "missing", ".git/config"):
+        refused("review group: an invalid selection cannot apply everything", lambda: sandbox.group(run, entries, bad))
+    refused("review group: no unattended selection", lambda: sandbox.apply(run, only="other"))
+    put(src, "new/b", "changed")
+    refused("review group: a stale review cannot apply a sibling",
+            lambda: sandbox.apply(run, entries, only="new/a"), sandbox.CHANGED)
+    n, _ = sandbox.apply(run, sandbox.changes(run), only="new/a")
+    check("review group: no unreviewed sibling outside the group", n == 3 and not os.path.exists(os.path.join(root, "other"))
+          and read(os.path.join(root, "new/b")) == "changed" and run["state"] == "waiting")
+    sandbox.discard(run)
+    root, run, src = linux_run({"file": "old"}, {"file/new": "replacement", "other": "c"})
+    refused("review group: a type change cannot be split",
+            lambda: sandbox.group(run, sandbox.changes(run), "file/new"))
+    sandbox.discard(run)
+
+
 def test_apply_place_retry():
     for make in (linux_run, manifest_run):
         root, run, src = make({"a": "old a\n", "b": "old b\n"},
@@ -475,6 +532,24 @@ def test_apply_copy_missing():
     check("apply failure: the project is untouched when the copy does not open",
           read(os.path.join(root, "a")) == "a\n" and not os.path.exists(os.path.join(root, "new")))
     sandbox.discard(run)
+
+
+def test_incomplete_review():
+    for operation in (sandbox.changes, sandbox.apply):
+        root, run, up = linux_run({"d/original": "mine"}, {"d/pending": "new"})
+        ls = os.listdir
+
+        def deny(path):
+            if path == os.path.join(up, "d"):
+                raise PermissionError(errno.EACCES, "denied")
+            return ls(path)
+
+        with patch.object(os, "listdir", side_effect=deny):
+            refused("overlay: unreadable subtree stops " + operation.__name__, lambda: operation(run), "nothing applied")
+        check("overlay: retain unseen bytes", os.path.isfile(os.path.join(up, "d/pending"))
+              and not os.path.exists(os.path.join(root, "d/pending")))
+        if not gone(run):
+            sandbox.discard(run)
 
 
 def _delete_mark(path):
@@ -558,11 +633,123 @@ def test_apply_delete_retry_linux():
           and gone(run), (n, problems, sorted(os.listdir(root))))
 
 
+def test_proven_delete_retry():
+    for change in ("retry", "type change", "new child", "link", "edit", "replacement", "directory", "metadata"):
+        parent = "tree" if change == "type change" else "tree/sub"
+        root, run, src = manifest_run({parent + "/a": "a", parent + "/b": "b"}, {"new": "pending"}, ["tree"])
+        if change == "type change":
+            put(src, "tree", "replacement")
+        path = os.path.join(root, parent, "b")
+        start = run["start"]
+        unlink = os.unlink
+
+        def stop(name, **kw):
+            if name == "b":
+                raise PermissionError(errno.EACCES, "permission denied")
+            return unlink(name, **kw)
+
+        with patch.object(os, "unlink", side_effect=stop):
+            refused("tree: a denied child stops this apply", lambda: sandbox.apply(run), "delete")
+        check("tree: only a prefix removed", os.path.isfile(path) and not os.path.exists(os.path.join(root, parent, "a")))
+        sandbox.release(run)
+        box = sandbox.claim(run["id"])
+        if change == "type change":
+            n, _ = sandbox.apply(box, sandbox.changes(box))
+            check("tree: one proof covers the delete part of a type change", n == 3 and gone(box)
+                  and read(os.path.join(root, "tree")) == "replacement")
+            continue
+        if change == "retry":
+            n, _ = sandbox.apply(box, sandbox.changes(box))
+            check("tree: verified retry uses the original start", box["start"] == start and n == 2 and gone(box)
+                  and not os.path.exists(os.path.join(root, "tree")) and read(os.path.join(root, "new")) == "pending")
+            continue
+        time.sleep(0.01)
+        if change == "new child":
+            put(root, "tree/sub/new", "user")
+        elif change == "link":
+            os.unlink(path)
+            os.symlink(put(root, "outside", "safe"), path)
+        elif change == "edit":
+            put(root, "tree/sub/b", "user")
+            os.utime(path, (1, 1))
+        elif change == "replacement":
+            os.rename(path, path + ".old")
+            put(root, "tree/sub/b", "b")
+        elif change == "directory":
+            os.rename(os.path.dirname(path), os.path.join(root, "old"))
+            put(root, "tree/sub/b", "b")
+        elif change == "metadata":
+            os.chmod(os.path.dirname(path), 0o755)
+        refused("tree: retry refuses " + change, lambda: sandbox.apply(box), "changed here")
+        check("tree: user paths and recovery bytes survive " + change, os.path.lexists(path)
+              and read(os.path.join(src, "new")) == "pending" and not os.path.exists(os.path.join(root, "new")))
+        sandbox.discard(box)
+
+
+def test_interrupted_delete():
+    if not hasattr(os, "fork"):
+        return
+    for replacement in (False, True):
+        root, run, src = manifest_run({"tree/a": "first", "tree/b": "second"}, {"new": "new"}, ["tree"])
+        sandbox.mark(run, "waiting")
+        sandbox.release(run)
+        pid = os.fork()
+        if not pid:
+            # Emulate death just after unlink, before normal cleanup or the
+            # return to the recursive walker. The kernel releases the lock.
+            unlink = os.unlink
+
+            def crash(name, **kw):
+                unlink(name, **kw)
+                if name == "a":
+                    os._exit(91)
+
+            try:
+                with patch.object(os, "unlink", side_effect=crash):
+                    sandbox.apply(sandbox.claim(run["id"]))
+            finally:
+                os._exit(92)
+        status = os.waitpid(pid, 0)[1]
+        temps = [n for n in os.listdir(root) if n.startswith(".spark-apply-")]
+        check("interrupt: a child went and the staged file stayed", status == 91 << 8 and len(temps) == 1)
+        if replacement:
+            os.unlink(os.path.join(root, temps[0]))
+            put(root, temps[0], "mine")
+        put(root, ".spark-apply-abcdefabcdef.tmp", "unrelated")
+        box = sandbox.claim(run["id"])
+        n, _ = sandbox.apply(box, sandbox.changes(box))
+        check("interrupt: restart finishes only verified work", n == 2 and gone(box) and read(os.path.join(root, "new")) == "new")
+        check("interrupt: remove only owned temps", read(os.path.join(root, ".spark-apply-abcdefabcdef.tmp")) == "unrelated"
+              and (read(os.path.join(root, temps[0])) == "mine" if replacement else not os.path.lexists(os.path.join(root, temps[0]))))
+
+
+def test_concurrent_apply():
+    for change in ("target", "stage", "child"):
+        root, run, src = manifest_run({"old": "old", "tree/a": "a"}, {"old": "new"}, ["tree"])
+        stage = sandbox._stage
+
+        def concurrent(*args):
+            tmp, stamp = stage(*args)
+            if change == "stage":
+                os.rename(os.path.join(root, tmp), os.path.join(root, "moved"))
+                put(root, tmp, "mine")
+            else:
+                put(root, "old" if change == "target" else "tree/user", "mine")
+            return tmp, stamp
+
+        with patch.object(sandbox, "_stage", side_effect=concurrent):
+            refused("concurrent: refuse changed " + change, lambda: sandbox.apply(run))
+        check("concurrent: the new bytes survive " + change,
+              read(os.path.join(root, "old")) == ("mine" if change == "target" else "old")
+              and os.path.exists(os.path.join(root, "tree/a")) and read(os.path.join(src, "old")) == "new")
+        sandbox.discard(run)
+
+
 def test_apply_partial_delete_conflict():
     root, run, src = manifest_run({"tree/a": "a\n", "tree/b": "b\n"}, {"new": "new\n"}, ["tree"])
     rm = sandbox._rm
 
-    def partial_delete(fd, name):
+    def partial_delete(fd, name, *args):
         if name != "tree":
             return rm(fd, name)
         tree_fd = os.open(name, sandbox._DIR_FLAGS, dir_fd=fd)
@@ -1180,6 +1367,71 @@ def test_seccomp():
 
 
 # ------------------------------------------------------------------ the copy mode (#155)
+def test_reopen_copy():
+    root = project({"kept": "mine"})
+    for action in ("accept", "discard"):
+        run = sandbox.new_run(root, "", platform="copy", keep=True)
+        src = sandbox._copy_dir(run)
+        os.remove(os.path.join(src, "kept"))
+        put(src, action, "pending")
+        sandbox.mark(run, "waiting")
+        sandbox.release(run)
+        # v1.109 through v1.125 recorded these seven fields.
+        old = {k: run[k] for k in ("id", "thread", "cwd", "start", "os", "state", "keep")}
+        sandbox._write_private(os.path.join(run["dir"], "meta.json"), json.dumps(old).encode())
+        check("copy recovery: visible after exit", any(r["id"] == run["id"] for r in sandbox.runs()))
+        box = sandbox.claim(run["id"])
+        if action == "accept":
+            pending = sandbox.changes(box)
+            check("copy recovery: keep survives reload", by_path(pending)["kept"]["status"] == "refused")
+            sandbox.apply(box, pending)
+            check("copy recovery: approved bytes only", read(os.path.join(root, action)) == "pending"
+                  and read(os.path.join(root, "kept")) == "mine" and gone(box))
+        else:
+            sandbox.discard(box)
+            check("copy recovery: discard", gone(box) and not os.path.exists(os.path.join(root, action)))
+
+
+def test_replaced_project():
+    root, run, src = linux_run({}, {"pending": "new"})
+    os.rename(root, root + ".old")
+    os.mkdir(root)
+    refused("replaced project: no write to a new directory", lambda: sandbox.apply(run), "project directory")
+    check("replaced project: the new directory stays empty and the copy waits",
+          not os.listdir(root) and read(os.path.join(src, "pending")) == "new")
+    sandbox.discard(run)
+
+
+def test_invalid_copy():
+    root = project({"kept": "mine"})
+    run = sandbox.new_run(root, "t", platform="copy", keep=True)
+    sandbox.mark(run, "waiting")
+    sandbox.release(run)
+    meta = os.path.join(run["dir"], "meta.json")
+    original = json.loads(read(meta))
+    for bad in ({"cwd": ".."}, {"cwd": "/"}, {"start": True}, {"start": -1}, {"keep": 1},
+                {"thread": []}, {"os": "linux"}):
+        sandbox._write_private(meta, json.dumps(dict(original, **bad)).encode())
+        refused("copy recovery: invalid metadata %s" % bad, lambda: sandbox.load(run["id"]), "record")
+    sandbox._write_private(meta, json.dumps(original).encode())
+    man = os.path.join(run["dir"], "manifest.json")
+    saved = read(man)
+    for bad in ([], {"../bad": ["file", 1, 2, 420, 3]}, {"kept": []}, {"kept": ["file", 1, 2, 420, True]},
+                {"missing/child": ["file", 1, 2, 420, 3]}):
+        sandbox._write_private(man, json.dumps(bad).encode())
+        refused("copy recovery: invalid manifest", lambda: sandbox.changes(run), "manifest")
+    os.unlink(man)
+    os.symlink(put(root, "foreign", saved), man)
+    refused("copy recovery: manifest link", lambda: sandbox.changes(run), "manifest")
+    sandbox._write_private(man, saved.encode())
+    src = sandbox._copy_dir(run)
+    os.rename(src, src + ".saved")
+    os.symlink(root, src)
+    refused("copy recovery: redirected source", lambda: sandbox.apply(run), "copy")
+    check("copy recovery: no edits or lost records", read(os.path.join(root, "kept")) == "mine"
+          and os.path.exists(meta))
+
+
 def test_copy_mode():
     """bwrap before 0.11 has no overlay: the project is copied into the
     run and bound over itself. The review reads the copy against the
@@ -1719,13 +1971,13 @@ def main():
     parser.add_argument("--require-real", action="store_true")
     args = parser.parse_args()
     tests = (test_required_capability, test_upper_walk, test_visible, test_whiteout_and_opaque, test_overlay_marks, test_review_max,
-              test_apply, test_apply_stage_failure, test_apply_place_retry, test_apply_delete_retry,
-              test_apply_copy_missing, test_apply_delete_retry_linux, test_apply_partial_delete_conflict, test_apply_retry_conflict, test_apply_exclusions_and_output, test_unapplied_visible,
+              test_apply, test_selective_review, test_review_group, test_apply_stage_failure, test_apply_place_retry, test_apply_delete_retry,
+              test_apply_copy_missing, test_incomplete_review, test_apply_delete_retry_linux, test_apply_partial_delete_conflict, test_proven_delete_retry, test_interrupted_delete, test_concurrent_apply, test_apply_retry_conflict, test_apply_exclusions_and_output, test_unapplied_visible,
               test_apply_create_and_mode_retry, test_apply_failure_record, test_apply_hash_failure,
               test_reviewed, test_lock_refused, test_conflict_refused, test_git, test_gitfile_bypass,
               test_git_shapes, test_symlink_redirect, test_discard_mode000, test_run_lock, test_cap_lock,
               test_detach_lock, test_records, test_ids, test_home_and_root, test_waiting_cap,
-              test_step_linux_shape, test_seccomp, test_copy_mode, test_lost_keep, test_step_mac_shape, test_mac_manifest, test_check_row, test_real)
+              test_step_linux_shape, test_seccomp, test_reopen_copy, test_replaced_project, test_invalid_copy, test_copy_mode, test_lost_keep, test_step_mac_shape, test_mac_manifest, test_check_row, test_real)
     for t in ((test_real,) if args.real_only else tests):
         PHASE = "fixtures"
         try:

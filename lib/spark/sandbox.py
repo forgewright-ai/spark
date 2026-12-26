@@ -213,7 +213,7 @@ ID_SHAPE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 # what meta.json may hold: numbers and names, never the goal's words.
 # `keep`: the goal asked for no deletion, so what the copy lost is
 # refused in the review (lost, KEPT)
-META_FIELDS = ("id", "thread", "cwd", "start", "os", "state", "keep")
+META_FIELDS = ("id", "thread", "cwd", "start", "os", "state", "keep", "project")
 # A run that keeps (its goal asked for no deletion): what the copy lost
 # against the project never applies, however the run is applied (the
 # review, --accept, a program's accept). Lost is a file, a link or a
@@ -437,10 +437,14 @@ class ApplyError(SandboxError):
     The failing operation may itself be partial (a directory deletion).
     `problems` are intentional exclusions, never the operational error."""
 
-    def __init__(self, action, path, err, applied, problems):
-        super().__init__("could not %s %s (%s) -- %d change%s completed; the copy is kept"
-                         % (action, visible(path), err.strerror or err, applied,
-                            "" if applied == 1 else "s"), [path])
+    def __init__(self, action, path, err, applied, problems, remaining=None):
+        count = "%d change%s completed" % (applied, "" if applied == 1 else "s")
+        if remaining is not None:
+            count += ", %d remaining" % remaining
+        if action == "delete":
+            count += " (deletion may be partial)"
+        super().__init__("could not %s %s (%s) -- %s" % (action, visible(path), err.strerror or err, count), [path])
+        self.remaining = remaining
         self.applied = applied
         self.problems = list(problems)
 
@@ -501,12 +505,14 @@ def _lower(low, rel):
     through a link (it would be some other place's file)."""
     parts = rel.split("/")
     p = low
-    for part in parts[:-1]:
-        p = os.path.join(p, part)
-        st = _lstat(p)
-        if st is None or not stat.S_ISDIR(st.st_mode):
-            return None
-    return _lstat(os.path.join(low, rel))
+    try:
+        for part in parts[:-1]:
+            p = os.path.join(p, part)
+            if not stat.S_ISDIR(os.lstat(p).st_mode):
+                return None
+        return os.lstat(os.path.join(low, rel))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
 
 def _kind(st):
@@ -550,7 +556,7 @@ def _rmtree(path):
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _walk(root, cap=None, seconds=None):
+def _walk(root, cap=None, seconds=None, *, strict=False):
     """{rel: lstat} of everything under root, never following a link.
     Over `cap` entries or `seconds` it refuses (the persona.blast bound)."""
     out = {}
@@ -561,6 +567,8 @@ def _walk(root, cap=None, seconds=None):
         try:
             it = os.scandir(os.path.join(root, rel) if rel else root)
         except OSError:
+            if strict:
+                raise
             continue
         with it:
             for e in it:
@@ -568,6 +576,8 @@ def _walk(root, cap=None, seconds=None):
                 try:
                     st = e.stat(follow_symlinks=False)
                 except OSError:
+                    if strict:
+                        raise
                     continue
                 out[r] = st
                 if stat.S_ISDIR(st.st_mode):
@@ -681,20 +691,55 @@ def _save(run):
     _write_private(os.path.join(run["dir"], "meta.json"), json.dumps(meta, sort_keys=True).encode())
 
 
+def _record(path):
+    """Only read a private regular file inside the run, never a link or a pipe."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+            raise ValueError
+        return json.load(f)
+
+
+def _directory(path):
+    st = _lstat(path)
+    return st is not None and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+
+
 def load(rid):
     """The run with this id, its lock not taken -- the id's shape is
     checked before any path is built from it."""
-    if not isinstance(rid, str) or not ID_SHAPE.match(rid):
+    if not isinstance(rid, str) or not ID_SHAPE.fullmatch(rid):
         raise SandboxError("that is not a sandboxed run's id -- spark do --review lists them")
     d = _run_dir(rid)
-    try:
-        with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
-            meta = json.load(f)
-    except (OSError, ValueError):
+    if not os.path.lexists(d):
         raise SandboxError(NO_RUN % rid)
-    if not isinstance(meta, dict) or meta.get("id") != rid or meta.get("state") not in STATES \
-            or meta.get("os") not in ("linux", "macos"):
-        raise SandboxError("run %s's record does not read -- spark do --discard %s" % (rid, rid))
+    try:
+        if not _directory(RUNS_DIR) or not _directory(d) or os.lstat(d).st_mode & 0o077:
+            raise ValueError
+        meta = _record(os.path.join(d, "meta.json"))
+        if not isinstance(meta, dict):
+            raise ValueError
+        cwd, start, platform = meta.get("cwd"), meta.get("start"), meta.get("os")
+        if (meta.get("id") != rid or meta.get("state") not in STATES or platform not in ("linux", "macos", "copy")
+                or not isinstance(meta.get("thread"), str) or type(start) is not int or not 0 < start < 1 << 63
+                or not isinstance(cwd, str) or not os.path.isabs(cwd) or os.path.realpath(cwd) != cwd
+                or _inside(os.path.realpath(d), cwd) or type(meta.get("keep", False)) is not bool):
+            raise ValueError
+        project = meta.get("project")
+        if project is not None and (not isinstance(project, list) or len(project) != 2
+                                    or not all(type(i) is int for i in project)):
+            raise ValueError
+        if platform == "copy":
+            # Copy mode arrived after keep. A missing guard is not consent.
+            if ("keep" not in meta or os.path.lexists(os.path.join(d, "up"))
+                    or os.path.lexists(os.path.join(d, "clone"))
+                    or (meta["state"] != "running" and not _directory(os.path.join(d, "copy")))):
+                raise ValueError
+        elif os.path.lexists(os.path.join(d, "copy")):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        raise SandboxError("run %s's record does not read" % rid) from None
     run = {k: meta.get(k) for k in META_FIELDS}
     run["keep"] = meta.get("keep") is True        # a record from before v1.101 has none
     run["dir"] = d
@@ -810,8 +855,9 @@ def new_run(cwd, thread, platform=None, keep=False):
             except FileExistsError:
                 continue
         os.chmod(d, 0o700)
+        project = os.stat(cwd)
         run = {"id": rid, "thread": thread or "", "cwd": cwd, "start": 0, "os": plat, "state": "running", "dir": d,
-               "keep": bool(keep)}
+               "keep": bool(keep), "project": [project.st_dev, project.st_ino]}
         try:
             fd = _open_lock(os.path.join(d, RUN_LOCK))
             run["lock"] = fd
@@ -1390,10 +1436,21 @@ def _probe_mac(key):
 # ------------------------------------------------------------------ changes
 def _manifest(run):
     try:
-        with open(os.path.join(run["dir"], "manifest.json"), encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        raise SandboxError("run %s's manifest does not read -- spark do --discard %s" % (run["id"], run["id"]))
+        man = _record(os.path.join(run["dir"], "manifest.json"))
+        if not isinstance(man, dict) or len(man) > SANDBOX_MAX_ENTRIES:
+            raise ValueError
+        for path, row in man.items():
+            if (any(p in ("", ".", "..") or "\0" in p for p in path.split("/"))
+                    or not isinstance(row, list) or len(row) != 5 or row[0] not in ("dir", "file", "link", "other")
+                    or not all(type(n) is int for n in row[1:]) or row[1] < 0 or not 0 <= row[3] <= 0o7777):
+                raise ValueError
+        for path in man:
+            parent = os.path.dirname(path)
+            if parent and (parent not in man or man[parent][0] != "dir"):
+                raise ValueError
+        return man
+    except (OSError, ValueError, RecursionError):
+        raise SandboxError("run %s's manifest does not read" % run["id"]) from None
 
 
 def _src_root(run):
@@ -1415,16 +1472,11 @@ def _upper_raw(up, low):
     while stack:
         rel = stack.pop()
         udir = os.path.join(up, rel) if rel else up
-        try:
-            names = os.listdir(udir)
-        except OSError:
-            continue
+        names = os.listdir(udir)
         for n in names:
             r = rel + "/" + n if rel else n
             p = os.path.join(up, r)
-            st = _lstat(p)
-            if st is None:
-                continue
+            st = os.lstat(p)
             old = _lower(low, r)
             if _is_whiteout(p, st):
                 if old is not None:
@@ -1435,7 +1487,7 @@ def _upper_raw(up, low):
                 stack.append(r)
         if rel and _xattr(udir, OPAQUE_XATTR) == OPAQUE_VALUE:
             ldir = os.path.join(low, rel)
-            lst = _lstat(ldir)
+            lst = _lower(low, rel)
             if lst is not None and stat.S_ISDIR(lst.st_mode):
                 for n in os.listdir(ldir):
                     if n not in names:
@@ -1449,7 +1501,13 @@ def _clone_raw(run):
     lower as it is now."""
     man = _manifest(run)
     clone, low = _copy_dir(run), run["cwd"]
-    now = _walk(clone, SANDBOX_MAX_ENTRIES * 2, SANDBOX_LIST_SECONDS * 3)
+    # An unreadable subtree must never turn into a list of deletions.
+    try:
+        if not _directory(clone):
+            raise OSError
+        now = _walk(clone, SANDBOX_MAX_ENTRIES * 2, SANDBOX_LIST_SECONDS * 3, strict=True)
+    except OSError:
+        raise SandboxError("the run's copy does not open -- nothing applied") from None
     raw = []
     for r, st in now.items():
         m = man.get(r)
@@ -1530,7 +1588,7 @@ def _classify(run, r, st, old, texts=True):
     if st is not None and old is not None and _kind(st) != _kind(old):
         return _classify(run, r, None, old, texts) + _classify(run, r, st, None, texts)
     src, low = os.path.join(_src_root(run), r), os.path.join(run["cwd"], r)
-    e = {"path": r, "status": "", "kind": _kind(st if st is not None else old), "old": None, "new": None,
+    e = {"path": r, "before": _stamp(old), "status": "", "kind": _kind(st if st is not None else old), "old": None, "new": None,
          "mode_old": stat.S_IMODE(old.st_mode) if old is not None else None,
          "mode_new": stat.S_IMODE(st.st_mode) if st is not None else None,
          "exec_added": False, "reason": "", "sha": None, "control": False, "git": ""}
@@ -1690,6 +1748,12 @@ def _budget(entries):
             e["reason"] = e["reason"] + "; " + TOO_LARGE if e["reason"] else TOO_LARGE
 
 
+def _check_project(run, st):
+    if (st is None or not stat.S_ISDIR(st.st_mode) or os.path.realpath(run["cwd"]) != run["cwd"]
+            or (run.get("project") and run["project"] != [st.st_dev, st.st_ino])):
+        raise SandboxError("the project directory changed -- nothing applied")
+
+
 def changes(run):
     """The review: entries sorted by path, each {path, status, kind, old,
     new, mode_old, mode_new, exec_added, reason, sha, control, git};
@@ -1698,11 +1762,17 @@ def changes(run):
     None for a delete or a directory); control says the name or the text
     holds a VISIBLE character; git names the git directory an item is in.
     Every git item is its own entry."""
-    raw = _clone_raw(run) if _copy_dir(run) else _upper_raw(os.path.join(run["dir"], "up"), run["cwd"])
-    raw.sort(key=lambda t: t[0].split("/"))
-    entries = []
-    for r, st, old in raw:
-        entries.extend(_classify(run, r, st, old))
+    _check_project(run, _lstat(run["cwd"]))
+    if not _directory(_src_root(run)):
+        raise SandboxError("the run's copy does not open -- nothing applied")
+    try:
+        raw = _clone_raw(run) if _copy_dir(run) else _upper_raw(os.path.join(run["dir"], "up"), run["cwd"])
+        raw.sort(key=lambda t: t[0].split("/"))
+        entries = []
+        for r, st, old in raw:
+            entries.extend(_classify(run, r, st, old))
+    except OSError as err:
+        raise SandboxError("cannot read all changes (%s) -- nothing applied" % err.strerror) from err
     # a deleted directory speaks for everything under it (an opaque one's
     # children, a type change's)
     gone = [e["path"] for e in entries if e["status"] == "deleted" and e["kind"] == "dir"]
@@ -1795,11 +1865,31 @@ def count(entries):
     return len(_flatten(entries))
 
 
+def group(run, entries, path):
+    """One reviewed write and its structural dependencies. An added
+    parent, or one whose mode changes, needs all its children. Deletions
+    can be part of moves, and links and Git metadata can refer across
+    subtrees. Leave those for a whole review."""
+    paths = {e["path"] for e in entries}
+    if path not in paths:
+        raise SandboxError("no pending change at that path")
+    root = path
+    while "/" in path:
+        path = os.path.dirname(path)
+        if path in paths:
+            root = path
+    selected = [e for e in entries if e["path"] == root or e["path"].startswith(root + "/")]
+    if (any(e["git"] or e["kind"] == "link" or e["status"] in ("deleted", "held", "refused") for e in selected)
+            or (run.get("keep") and any(e["status"] == "deleted" for e in entries))):
+        raise SandboxError("review these changes together")
+    return selected
+
+
 def fingerprint(entries):
     """What a review showed, as one sha256 hex: every entry's path, status,
     kind, modes and sha -- apply(run, reviewed) applies only a copy that
     still has it."""
-    rows = sorted([e["path"], e["status"], e["kind"], e.get("mode_old"), e.get("mode_new"), e.get("sha")]
+    rows = sorted([e["path"], e["status"], e["kind"], e.get("mode_old"), e.get("mode_new"), e.get("sha"), e.get("before")]
                   for e in _flatten(entries))
     return hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode()).hexdigest()
 
@@ -1888,35 +1978,142 @@ def _walk_to(root_fd, rel, create):
     return fd, parts[-1]
 
 
-def _rm(pfd, name):
-    """Remove name (a tree when it is a directory) under pfd, never
-    following a link."""
+def _stamp(st):
+    """File identity and metadata. Only directory contents can account
+    for the last three fields changing during a recursive delete."""
+    return [st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns] if st is not None else None
+
+
+def _at(fd, name):
     try:
-        st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        return _stamp(os.stat(name, dir_fd=fd, follow_symlinks=False))
     except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(st.st_mode):
-        os.unlink(name, dir_fd=pfd)
-        return
-    fd = os.open(name, _DIR_FLAGS, dir_fd=pfd)
-    try:
-        for n in os.listdir(fd):
-            _rm(fd, n)
-    finally:
-        os.close(fd)
-    os.rmdir(name, dir_fd=pfd)
+        return None
 
 
-def _unlink(dfd, name):
+def _unchanged(actual, expected):
+    if actual != expected:
+        raise OSError(errno.EBUSY, "changed during apply")
+
+
+def _journal(run, rel):
+    return os.path.join(run["dir"], "delete-" + hashlib.sha256(os.fsencode(rel)).hexdigest())
+
+
+def _resume(run, rel, current):
+    """Replay only under the run lock. One intent precedes each removal,
+    then its parent's resulting stamp. No paths from the log are opened.
+    A killed process can leave just the last unlink unacknowledged."""
     try:
-        os.unlink(name, dir_fd=dfd)
+        fd = os.open(_journal(run, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as log:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+                return False
+            header, tree = json.loads(log.readline())
+            if header != [run["id"], run["start"], rel] or not isinstance(tree, dict):
+                return False
+            for line in log:
+                child = json.loads(line)
+                parent = os.path.dirname(child)
+                receipt = log.readline()
+                if not receipt:
+                    if child not in current:
+                        # Death between unlink and receipt. Exactly the
+                        # named child is absent, its parent is the same
+                        # directory and every survivor must match below.
+                        del tree[child]
+                        if current[parent][:5] != tree[parent][:5] or current[parent][-1] != current[parent][-2]:
+                            return False
+                        tree[parent] = current[parent]
+                    break
+                after = json.loads(receipt)
+                if after is None:       # syscall failed, no removal
+                    break
+                del tree[child]
+                if after[:5] != tree[parent][:5]:
+                    return False
+                tree[parent] = after
+            return tree == current
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
+def _rm(pfd, name, tree=None, log=None, rel=""):
+    """Remove only the inventory checked before staging. A newly added
+    child never joins the work, even if it appears after listdir."""
+    before = _at(pfd, name)
+    if tree is not None:
+        _unchanged(before, tree.get(rel))
+    if before is None:
+        raise OSError(errno.ENOENT, "missing during apply")
+    directory = stat.S_ISDIR(before[2])
+    if directory:
+        if tree is None:
+            raise OSError(errno.EBUSY, "directory was not reviewed")
+        fd = os.open(name, _DIR_FLAGS, dir_fd=pfd)
+        try:
+            _unchanged(_stamp(os.fstat(fd)), before)
+            for child in sorted(os.listdir(fd)):
+                _rm(fd, child, tree, log, os.path.join(rel, child))
+            before = _stamp(os.fstat(fd))
+        finally:
+            os.close(fd)
+    if tree is not None:
+        _unchanged(before, tree.get(rel))
+    if rel:
+        parent = os.path.dirname(rel)
+        _unchanged(_stamp(os.fstat(pfd)), tree[parent])
+        log.write(json.dumps(rel) + "\n")
+    try:
+        _unchanged(_at(pfd, name), before)
+        (os.rmdir if directory else os.unlink)(name, dir_fd=pfd)
+    except OSError:
+        if rel:
+            log.write("null\n")
+        raise
+    if rel:
+        after = _stamp(os.fstat(pfd))
+        _unchanged(after[:5], tree[parent][:5])
+        tree[parent] = after
+        log.write(json.dumps(after) + "\n")
+
+
+def _unstage(fd, name, stamp):
+    """A name alone never authorizes cleanup, even in this process."""
+    try:
+        if stamp and _at(fd, name) == stamp:
+            os.unlink(name, dir_fd=fd)
     except OSError:
         pass
 
 
+def _clean_staged(run):
+    """After interruption, reclaim only temps from this run and project.
+    Called with the run lock, before a new attempt or explicit discard."""
+    path = os.path.join(run["dir"], "staged.json")
+    if not os.path.lexists(path):
+        return
+    try:
+        rid, start, project, temps = _record(path)
+        if rid != run["id"] or start != run["start"] or not isinstance(temps, dict):
+            return
+        fd = os.open(run["cwd"], _DIR_FLAGS)
+        try:
+            if _stamp(os.fstat(fd))[:2] == project:
+                for name, stamp in temps.items():
+                    if re.fullmatch(r"\.spark-apply-[0-9a-f]{12}\.tmp", name):
+                        _unstage(fd, name, stamp)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass                    # no proof, no cleanup
+
+
 def _stage(root_fd, src_fd, rel, mode, sha=None):
     """rel's bytes from the source tree into a private temp in the
-    project's top directory, hashed as they are copied: the temp's name.
+    project's top directory, hashed as they are copied: the temp's name and stamp.
     A hash that is not `sha` (what the review saw): the temp goes, and
     SandboxError(CHANGED) -- the copy changed after the review."""
     spfd, sname = _walk_to(src_fd, rel, False)
@@ -1946,21 +2143,25 @@ def _stage(root_fd, src_fd, rel, mode, sha=None):
                     view = view[os.write(wfd, view):]
             os.fchmod(wfd, mode & 0o777)
         finally:
+            stamp = _stamp(os.fstat(wfd))
             os.close(wfd)
             os.close(sfd)
         if sha is not None and h.hexdigest() != sha:
             raise SandboxError(CHANGED, [rel])
         kept = True
-        return tmp
+        return tmp, stamp
     finally:
         if not kept:
-            _unlink(root_fd, tmp)
+            _unstage(root_fd, tmp, stamp)
 
 
-def _place(root_fd, tmp, rel):
+def _place(root_fd, staged, rel):
     """A staged temp renamed onto rel (never written through it)."""
     pfd, name = _walk_to(root_fd, rel, True)
     try:
+        tmp, stamp, target = staged
+        _unchanged(_at(root_fd, tmp), stamp)
+        _unchanged(_at(pfd, name), target)
         os.rename(tmp, name, src_dir_fd=root_fd, dst_dir_fd=pfd)
     finally:
         os.close(pfd)
@@ -1969,23 +2170,25 @@ def _place(root_fd, tmp, rel):
 def _write_file(root_fd, src_fd, rel, mode, sha=None):
     """rel's bytes from the source tree into the project: staged and
     hashed, then renamed over the old name (never through it)."""
-    tmp = _stage(root_fd, src_fd, rel, mode, sha)
+    tmp, stamp = _stage(root_fd, src_fd, rel, mode, sha)
     try:
-        _place(root_fd, tmp, rel)
+        _place(root_fd, (tmp, stamp, None), rel)
     except BaseException:
-        _unlink(root_fd, tmp)
+        _unstage(root_fd, tmp, stamp)
         raise
 
 
-def _write_link(root_fd, rel, target):
+def _write_link(root_fd, rel, target, before=None):
     pfd, name = _walk_to(root_fd, rel, True)
     try:
         tmp = ".spark-apply-%s.tmp" % secrets.token_hex(6)
         os.symlink(target, tmp, dir_fd=pfd)
+        stamp = _at(pfd, tmp)
         try:
+            _unchanged(_at(pfd, name), before)
             os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
         except OSError:
-            os.unlink(tmp, dir_fd=pfd)
+            _unstage(pfd, tmp, stamp)
             raise
     finally:
         os.close(pfd)
@@ -1994,31 +2197,43 @@ def _write_link(root_fd, rel, target):
 def _make_dir(root_fd, rel):
     pfd, name = _walk_to(root_fd, rel, True)
     try:
+        os.mkdir(name, 0o700, dir_fd=pfd)
+        return _at(pfd, name)
+    finally:
+        os.close(pfd)
+
+
+def _chmod(root_fd, rel, mode, before):
+    pfd, name = _walk_to(root_fd, rel, False)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pfd)
         try:
-            os.mkdir(name, 0o700, dir_fd=pfd)
-        except FileExistsError:
-            st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
-            if not stat.S_ISDIR(st.st_mode):
-                raise
+            st = os.fstat(fd)
+            actual = _stamp(st)
+            if stat.S_ISDIR(st.st_mode):
+                # Placing a child moves the parent's times, never its identity.
+                _unchanged(actual[:5], before[:5])
+            else:
+                _unchanged(actual, before)
+            os.fchmod(fd, mode & 0o777)
+        finally:
+            os.close(fd)
     finally:
         os.close(pfd)
 
 
-def _chmod(root_fd, rel, mode):
+def _delete(root_fd, rel, run=None, tree=None):
     pfd, name = _walk_to(root_fd, rel, False)
     try:
-        st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
-        if stat.S_ISLNK(st.st_mode):
-            raise OSError(errno.ELOOP, "a link, not a file", rel)
-        os.chmod(name, mode & 0o777, dir_fd=pfd)
-    finally:
-        os.close(pfd)
-
-
-def _delete(root_fd, rel):
-    pfd, name = _walk_to(root_fd, rel, False)
-    try:
-        _rm(pfd, name)
+        if tree is None:
+            _rm(pfd, name)
+            return
+        path = _journal(run, rel)
+        header = json.dumps([[run["id"], run["start"], rel], tree]) + "\n"
+        vault.write_private(path, header.encode(), durable=True)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW), "a",
+                       encoding="utf-8", buffering=1) as log:
+            _rm(pfd, name, tree, log)
     finally:
         os.close(pfd)
 
@@ -2029,39 +2244,51 @@ def _newer(st, start):
     return st.st_mtime_ns > start or st.st_ctime_ns > start
 
 
-def _conflicts(run, flat):
+def _conflicts(run, flat, trees):
     """The project paths the run touches that changed after it began."""
     out = []
     for e in flat:
         if e["status"] in ("held", "refused"):
             continue
+        # A type change has two entries. The deletion already checked
+        # the entire old tree, and placement requires an absent target.
+        if e["before"] is None and e["path"] in trees:
+            continue
         low = os.path.join(run["cwd"], e["path"])
-        st = _lower(run["cwd"], e["path"])
+        try:
+            st = _lower(run["cwd"], e["path"])
+        except OSError as err:
+            raise SandboxError("cannot inspect %s -- nothing applied" % visible(e["path"])) from err
         if st is None:
             continue
         if e["kind"] == "dir" and e["status"] != "deleted":
             continue     # a directory's times move whenever anything in it does
         if stat.S_ISDIR(st.st_mode) and e["status"] == "deleted":
             try:
-                tree = _walk(low, SANDBOX_MAX_ENTRIES, SANDBOX_LIST_SECONDS)
-            except SandboxError:
-                tree = {}
-            if any(_newer(s, run["start"]) for s in tree.values()):
+                tree = _walk(low, SANDBOX_MAX_ENTRIES, SANDBOX_LIST_SECONDS, strict=True)
+            except OSError as err:
+                raise SandboxError("cannot inspect %s -- nothing applied" % visible(e["path"])) from err
+            tree[""] = st
+            stamps = {p: _stamp(item) for p, item in tree.items()}
+            if (any(_newer(item, run["start"]) for item in tree.values())
+                    and not _resume(run, e["path"], stamps)):
                 out.append(e["path"])
-                continue
+            trees[e["path"]] = stamps
+            continue
         if _newer(st, run["start"]):
             out.append(e["path"])
     return out
 
 
-def apply(run, reviewed=None):
+def apply(run, reviewed=None, *, only=None):
     """Apply the run's changes to its project: (applied, problems); the
     run's dir goes only on success. An I/O error raises ApplyError with
     the completed count, stops further operations and keeps the run.
     A retry recomputes differences: matching completed work is skipped,
     the original start/conflict boundary stays, and a fresh review is
-    needed after a partial apply. A partially deleted tree may conflict
-    even without a person's edits: keep it for manual recovery then.
+    needed after a partial apply. Only a matching deletion journal can
+    explain a directory's changed times. A path selection always requires
+    a fresh review and leaves the other changes waiting.
     `reviewed` is the entries the person was shown: a copy
     whose changes() no longer has their fingerprint is refused whole
     (CHANGED), and every file's bytes are hashed against it as they are
@@ -2072,7 +2299,13 @@ def apply(run, reviewed=None):
     skipped and reported."""
     acquired = _take(run)
     try:
-        applied, problems = _apply(run, reviewed)
+        _clean_staged(run)
+        applied, problems, left = _apply(run, reviewed, only)
+        if left:
+            mark(run, "waiting")
+            if acquired:
+                release(run)
+            return applied, problems
     except BaseException:
         try:
             mark(run, "waiting")
@@ -2087,7 +2320,7 @@ def apply(run, reviewed=None):
     return applied, problems
 
 
-def _apply(run, reviewed):
+def _apply(run, reviewed, only):
     if run["state"] not in ("running", "waiting"):
         raise SandboxError("run %s is %s already" % (run["id"], run["state"]))
     entries = changes(run)
@@ -2098,12 +2331,21 @@ def _apply(run, reviewed):
     if locks:
         raise SandboxError("git was mid-command in the copy (%s) -- nothing applied; spark do --discard %s"
                            % (visible(locks[0]), run["id"]), locks)
-    conflicts = _conflicts(run, flat)
+    trees = {}
+    conflicts = _conflicts(run, flat, trees)
     if conflicts:
         n = len(conflicts)
         named = ", ".join(visible(c) for c in conflicts[:3]) + (", ..." if n > 3 else "")
-        raise SandboxError("%d file%s changed here since the run began (%s) -- nothing applied; spark do "
-                           "--discard %s" % (n, "" if n == 1 else "s", named, run["id"]), conflicts)
+        raise SandboxError("%d file%s changed here since the run began (%s) -- nothing applied"
+                           % (n, "" if n == 1 else "s", named), conflicts)
+    total = sum(e["status"] not in ("held", "refused") for e in flat)
+    left = 0
+    if only is not None:
+        if reviewed is None:
+            raise SandboxError("review a selection before applying it")
+        selected = group(run, flat, only)
+        left = len(flat) - len(selected)
+        flat = selected
     problems = ["%s %s -- %s" % ("held back" if e["status"] == "held" else "refused", visible(e["path"]),
                                  e["reason"]) for e in flat if e["status"] in ("held", "refused")]
     todo = [e for e in flat if e["status"] not in ("held", "refused")]
@@ -2115,15 +2357,21 @@ def _apply(run, reviewed):
         raise SandboxError("%s does not open (%s) -- nothing applied" % (run["cwd"], err.strerror or err))
     src_fd = None
     staged = {}
+    created = {}
 
     def attempt(action, fn, e, *args):
         try:
-            fn(*args)
+            if fn is not _chmod:
+                _unchanged(_stamp(_lower(run["cwd"], e["path"])), e["before"])
+            result = fn(*args)
+            if fn is _make_dir:
+                created[e["path"]] = result
         except OSError as err:
-            raise ApplyError(action, e["path"], err, applied, problems) from err
+            raise ApplyError(action, e["path"], err, applied, problems, total - applied) from err
         return 1
 
     try:
+        _check_project(run, os.fstat(root_fd))
         try:
             src_fd = os.open(_src_root(run), _DIR_FLAGS)
         except OSError as err:
@@ -2137,38 +2385,59 @@ def _apply(run, reviewed):
             try:
                 staged[e["path"]] = _stage(root_fd, src_fd, e["path"], e["mode_new"], e["sha"])
             except OSError as err:
-                raise ApplyError("stage", e["path"], err, applied, problems) from err
+                raise ApplyError("stage", e["path"], err, applied, problems, total - applied) from err
+        # Persist identities before any destructive operation. Recheck
+        # the project after potentially slow staging and at each write.
+        try:
+            if staged:
+                record = [run["id"], run["start"], _stamp(os.fstat(root_fd))[:2], dict(staged.values())]
+                vault.write_private(os.path.join(run["dir"], "staged.json"), json.dumps(record).encode(), durable=True)
+            for tmp, stamp in staged.values():
+                _unchanged(_at(root_fd, tmp), stamp)
+            _check_project(run, _lstat(run["cwd"]))
+            deleting = {e["path"] for e in todo if e["status"] == "deleted"}
+            for e in todo:
+                if e["before"] is not None or e["path"] not in deleting:
+                    _unchanged(_stamp(_lower(run["cwd"], e["path"])), e["before"])
+            for path, tree in trees.items():
+                now = _walk(os.path.join(run["cwd"], path), SANDBOX_MAX_ENTRIES, SANDBOX_LIST_SECONDS, strict=True)
+                _unchanged({"": tree[""], **{k: _stamp(v) for k, v in now.items()}}, tree)
+        except OSError as err:
+            raise SandboxError("could not verify staged changes (%s) -- nothing applied" % err.strerror) from err
         # deletes, deepest first
         for e in sorted((e for e in todo if e["status"] == "deleted"), key=depth, reverse=True):
-            applied += attempt("delete", _delete, e, root_fd, e["path"])
+            extra = (run, trees[e["path"]]) if e["path"] in trees else ()
+            applied += attempt("delete", _delete, e, root_fd, e["path"], *extra)
         # then creates, top-down
         for e in sorted((e for e in todo if e["status"] in ("added", "changed", "binary", "link")),
                         key=lambda e: (depth(e), e["path"])):
             if e["kind"] == "dir":
                 attempt("create", _make_dir, e, root_fd, e["path"])
             elif e["kind"] == "link":
-                applied += attempt("link", _write_link, e, root_fd, e["path"], e["new"])
+                applied += attempt("link", _write_link, e, root_fd, e["path"], e["new"], e["before"])
             elif e["path"] in staged:
-                applied += attempt("place", _place, e, root_fd, staged[e["path"]], e["path"])
+                applied += attempt("place", _place, e, root_fd, (*staged[e["path"]], e["before"]), e["path"])
                 del staged[e["path"]]
         # then modes, deepest first (a directory's last, so its own mode
         # never locks the walk to its children)
         for e in sorted((e for e in todo if e["status"] == "mode" or (e["status"] == "added" and e["kind"] == "dir")),
                         key=depth, reverse=True):
             # A new directory is complete only once its final mode lands.
-            applied += attempt("set mode on", _chmod, e, root_fd, e["path"], e["mode_new"])
+            before = created.get(e["path"], e["before"])
+            applied += attempt("set mode on", _chmod, e, root_fd, e["path"], e["mode_new"], before)
     finally:
-        for tmp in staged.values():
-            _unlink(root_fd, tmp)
+        for tmp, stamp in staged.values():
+            _unstage(root_fd, tmp, stamp)
         os.close(root_fd)
         if src_fd is not None:
             os.close(src_fd)
-    return applied, problems
+    return applied, problems, left
 
 
 def discard(run):
     """Drop the run: its whole dir goes. Refuses while another process
     holds it."""
     _take(run)
+    _clean_staged(run)
     run["state"] = "discarded"
     _remove(run)

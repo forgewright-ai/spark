@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.126
+
+- `spark do --review` finds waiting copies from older Bubblewrap
+  versions again. After a failed apply, you can review an independent
+  path with `spark do --review ID PATH`.
+- A retry checks the remaining directory against the recorded deletion
+  before continuing. A conflict keeps the copy for recovery.
+
 ## v1.125
 
 - Updates ask before changing an existing engine address. A retry

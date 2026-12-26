@@ -360,9 +360,14 @@ Section 6 says what a step can still read.
 If applying fails, the copy stays. A failure while preparing the files
 applies nothing. A later failure can leave some changes applied.
 Fix the cause, then use `spark do --review ID` to review what remains.
-Files changed here still cause a conflict, even on a retry. A partly
-deleted directory may need manual recovery. Keep the copy until that
-work is safe; `spark do --discard ID` removes it.
+If one write is blocked, give the path of a different pending change,
+for example `spark do --review ID notes.txt`. Check the whole group
+shown before typing `yes`. Other changes wait. Deletions, file type
+changes, links and Git metadata need a full review.
+
+A retry can finish a directory deletion when the remaining files match
+the record. A conflict or missing evidence can require manual recovery.
+Keep the copy until then. `spark do --discard ID` removes it.
 
 These work on a text on stdin:
 
