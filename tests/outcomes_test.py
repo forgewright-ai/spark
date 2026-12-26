@@ -93,6 +93,7 @@ class Commands(unittest.TestCase):
                 self.assertIn("Debian GNU/Linux 13", brief)
                 self.assertNotIn("rewrite it for this machine", brief)
             self.assertIn("device type", brief)
+            self.assertIn("plain spark do the user approves each command", brief)
             self.assertIn(args[-1], messages[-1]["content"])
 
     def test_read_mixed_attribution(self):

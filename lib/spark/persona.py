@@ -1354,8 +1354,9 @@ MODE_LINE = (
 # Shared by the two read-only question modes. Use the OS already in
 # the prefix and what the user provided. No extra machine inspection.
 _HELP = (
-    " Follow the requested length and language. You can advise here, not run commands or inspect "
-    "unseen files. Cite supplied text for claims about it. Say what is missing. "
+    " Follow the requested length and language. This reply cannot run commands or inspect unseen "
+    "files. In plain spark do the user approves each command. Cite supplied text for claims about "
+    "it. Say what is missing. "
     "For local help use spark's OS above unless the user names another. Use the interface they "
     "already see. Never invent paths or apps. If a device type matters and is missing "
     "(for example a phone's OS), ask one short question first, then stop."
