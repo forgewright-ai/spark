@@ -350,7 +350,8 @@ The commands:
 `Enter` runs it, `e` edits it, `s` skips it, `q` quits and `r` shows a
 long step again. A step that
 can destroy data runs only when you type `yes`. A run is 8 steps at
-most.
+most. If a check failed or the task is incomplete, look at what ran
+before trying again. A file may already exist.
 
 `spark do --sandbox <words>` runs the steps in a copy of this
 directory, with no network. At the end it shows the changes, and you
@@ -373,7 +374,7 @@ These work on a text on stdin:
 
 - `spark ask < plan.md`: up to 3 questions the text does not answer.
 - `spark read <words> < page.txt`: an answer where every line quotes
-  the text.
+  the text. Check that the quotes support the answer.
 - `spark drill < notes.md`: practice questions from the text.
 - `tail -f app.log | spark watch "a 500 appears"`: one line when a line
   matches.

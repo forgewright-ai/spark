@@ -258,8 +258,15 @@ SHORT_FLAG = re.compile(r"option -- ['`‘]?([A-Za-z0-9])")
 TYPED_FLAG = re.compile(r"(?<![\w-])(--?[A-Za-z0-9][\w-]*)")
 QUOTED_WORD = re.compile(r"option ['`\"‘]([A-Za-z0-9][\w-]*)")
 
-DO_SCHEMA = dict(persona.LINE_SCHEMA, properties=dict(
-    persona.LINE_SCHEMA["properties"], kind={"type": "string", "enum": ["cmd", "done"]}))
+# A completion reports a result. It cannot carry a command or a
+# check, even an echo of one that already ran (wire.proposal).
+def _task_shape(kind, **fields):
+    return dict(persona.LINE_SCHEMA, properties=dict(
+        persona.LINE_SCHEMA["properties"], kind={"type": "string", "enum": [kind]}, **fields))
+
+
+_EMPTY = {"type": "string", "enum": [""]}
+DO_SCHEMA = {"oneOf": [_task_shape("cmd"), _task_shape("done", command=_EMPTY, proof=_EMPTY)]}
 
 DO_USAGE = """%s do -- a task, step by step
 
@@ -573,7 +580,7 @@ def _thread_messages(thread):
             for m in forge.task_window(thread) if m["role"] in ("user", "assistant")]
 
 
-def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=False):
+def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=False, receipt=""):
     """One step, no terminal: (reply, ms, session). reply is {"kind": cmd|done,
     "command", "hint", "danger", "proof"} with the command a line or a
     block (step_text), danger normalised (the model's flag or danger()),
@@ -588,7 +595,9 @@ def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=Fals
     `text` is already the newest user message of both (land() put it
     there the moment the step ran), so the request rides the history up
     to it and only the reply is appended; otherwise both messages land
-    here. `brain` goes to the Session (the FORGE's own upstream). The
+    here. A local `receipt` replaces an unsupported completion in the
+    transcript only; the model still gets its own answer on a retry.
+    `brain` goes to the Session (the FORGE's own upstream). The
     request is cut to the context (fit, budget); `history` itself is
     not. The Session comes back so the caller records the turn with the
     server's timings and the stem that answered (Session.record). Never
@@ -624,6 +633,8 @@ def propose(cfg, thread, text, shell, cwd, history=None, brain=None, landed=Fals
         land(cfg, thread, history, text, cwd)
     visible = hold(shown(reply))[0]
     history.append({"role": "assistant", "content": visible})
+    if kind == "done" and receipt:
+        visible = receipt
     forge.append(cfg, thread, "assistant", visible, kind="danger" if reply["danger"] else kind)
     return reply, ms, s
 
@@ -1245,7 +1256,10 @@ class _Terminal:
         # where the look draws it, the alarmed face after the mark
         print(textmod.faced("%s %s" % (glyph("warn"), hint), "alarmed", sys.stderr), file=sys.stderr, flush=True)
 
-    def done(self, hint, bad):
+    def done(self, hint, bad, unsuccessful=False):
+        if unsuccessful:
+            say(textmod.faced("%s %s" % (glyph("warn"), hint), "alarmed"))
+            return
         say(textmod.faced("%s done  %s" % (glyph("warn") if bad else _mark(), hint), "alarmed" if bad else "pleased"))
         if bad:
             say("  " + UNCHECKED % ", ".join(bad))
@@ -1393,6 +1407,8 @@ class _Terminal:
         say("%s run %s waits: %s -- spark do --review %s" % (_mark(), box["id"], _plural(n, "change"), box["id"]))
 
     def end(self, reason, hint, rc):
+        if reason == "done" and rc:
+            reason, hint = "failed", hint.removeprefix("failed -- ")
         END[0] = (reason, hint, rc)     # the run's last word, for the chat's /do to keep
         self._aloud("%s: %s" % (reason, hint) if reason in ("done", "error") else hint)
         if self.reader:
@@ -1437,7 +1453,9 @@ class _Porcelain:
     def brain(self, hint):
         pass                                  # the end event carries it
 
-    def done(self, hint, bad):
+    def done(self, hint, bad, unsuccessful=False):
+        if unsuccessful:
+            return                      # the end event carries the receipt
         if bad:
             self.note(UNCHECKED % ", ".join(bad))
         if self.box:
@@ -1616,6 +1634,8 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
     last_rc, failed = None, False            # unresolved exit code and whether this done was retried
     proof_failed, last_command = False, ""
     pending = {}  # actual command or proof -> (status, is proof)
+    skipped_checks = set()
+    gap = None  # reason and exit status when the last proposal did not run
     unasked = set()                          # sandboxed deletes the goal did not ask for, held once each
     slow = [False]                           # the copy reads too slowly to tell each step's changes
 
@@ -1631,8 +1651,19 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 face.warn(msg)
                 return 1, "cap", msg
             seen.append(text)
+            # Decide what a completion could claim from local results,
+            # never from the wording of the model or a command's stdout.
+            subject = "proof" if proof_failed else ("last step" if last_command in pending else "earlier step")
+            status, reason, receipt = (1 if last_rc else 0), "done", ""
+            if box is None:
+                if last_rc:
+                    receipt = "failed -- the %s exited %d" % (subject, last_rc)
+                elif gap or skipped_checks or not steps:
+                    detail, status = gap or (("a check was skipped", 0) if skipped_checks else ("nothing ran", 1))
+                    reason, receipt = "stopped", "incomplete -- " + detail
             try:
-                reply, ms, s = face.think(lambda: propose(cfg, thread, text, shell, cwd, history, landed=landed))
+                reply, ms, s = face.think(lambda: propose(cfg, thread, text, shell, cwd, history,
+                                                         landed=landed, receipt=receipt))
             except wire.BrainError as e:
                 hint = e.hint
                 if steps:
@@ -1654,7 +1685,6 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                     continue
                 reply["hint"] = NOTHING_RAN % reply["hint"]
             if reply["kind"] == "done" and last_rc:
-                subject = "proof" if proof_failed else ("last step" if last_command in pending else "earlier step")
                 if not failed and n < DO_MAX_STEPS:
                     failed = True
                     record(s, kind="reasked", ms=ms)
@@ -1671,10 +1701,12 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                     continue
                 reply["hint"] = NOTHING_CHANGED % reply["hint"]
             if reply["kind"] == "done":
-                bad = unchecked(reply["hint"], seen)
-                face.done(reply["hint"], bad)
-                record(s, kind="done", answer=reply["hint"], ms=ms)
-                return (1 if last_rc else 0), "done", reply["hint"]
+                # Preserve done/1 on failure and the user's zero exit
+                # after skipping. Neither is a successful completion.
+                hint = receipt or reply["hint"]
+                face.done(hint, [] if receipt else unchecked(hint, seen), bool(receipt))
+                record(s, kind=reason, answer=hint, ms=ms)
+                return status, reason, hint
             proposed, command, hint = reply["command"], reply["command"], reply["hint"]
             if command.strip() in skipped:
                 # the repair guard of a run: a step the user skipped comes
@@ -1692,6 +1724,7 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
             if missing:
                 # never offered to run: the model hears why and proposes
                 # again -- it counts as a step, the cap stays DO_MAX_STEPS
+                gap = ("the last command was unavailable", 1)
                 face.missing(n, command, hint, missing)
                 record(s, kind="missing", ms=ms)
                 text = "%s is not installed on this machine" % missing
@@ -1722,6 +1755,7 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 break
             if choice != "run":
                 record(s, kind="skipped", ms=ms)
+                gap = ("the last step was skipped", 0)
                 skipped.add(command.strip())
                 text = SKIPPED % command
                 continue
@@ -1735,6 +1769,9 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                 before = watch_step(command, cwd, box, writes, slow)
                 rc, tail = run(command, shell, cwd, echo=face.echo, timeout=timeout, box=box)
             steps += 1
+            gap = None
+            if rc == 0:
+                skipped_checks.discard(command)
             wrote = wrote or writes
             failed = False
             _result(pending, command, rc)
@@ -1757,6 +1794,9 @@ def _drive(face, cfg, thread, goal, text, shell, cwd, box=None, timeout=None):
                     prc, ptail = run(proof, shell, cwd, echo=face.echo, timeout=PROOF_TIMEOUT, box=box)
                     face.proof_ran(prc, hold(ptail, proof)[0])
                     _result(pending, proof, prc, proof=True)
+                    skipped_checks.discard(proof)
+                elif pchoice == "skip":
+                    skipped_checks.add(proof)
             last_rc, proof_failed = _unresolved(pending)
             last_command = command
             # the record of what ran, on the thread now -- not inside the

@@ -94,7 +94,10 @@ cmd 2>&1 | explain              what went wrong, and the fix
 spark chat                      talk with the model
 ```
 
+- For help, name the device if it differs from the one running spark.
+  If a detail matters, the model may ask for it.
 - `spark do WORDS`: a task, one confirmed command at a time.
+  Check the final result. A skipped check can leave work incomplete.
   If a sandbox apply stops, `spark do --review ID` shows what remains.
   Add a project path to review an independent change separately.
 - `spark ask`, `spark read`, `spark drill`, `spark watch`: work with a
