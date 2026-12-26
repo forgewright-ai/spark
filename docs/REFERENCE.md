@@ -69,6 +69,12 @@ word.
   live in `~/.config/spark/privacy-terms` (or `SPARK_PRIVACY_TERMS`),
   0600, one per line. The hook and the `privacy` row read the union of
   both lists.
+- **Local help.** A bare question and chat use the OS in their
+  existing machine context. The model is asked to use the interface
+  the person describes, ask for a missing device type when it matters
+  and cite supplied text. It cannot see a connected device from these
+  facts. A bare question leaves out the command modes' cross-platform
+  translations and assumed system tools. Neither mode adds a probe.
 - **Two paces.** A conversation can be paced for the reader. The prompt
   line is speed alone. Where you read a reply as it comes (chat,
   explain, a bare question), spark measures what the model writes. The
@@ -1274,7 +1280,15 @@ and may change freely.
    operational failures use the retry (`do.FAILED_AGAIN`). Only a
    successful repeat of the same command or check clears its failure.
    A later unrelated success leaves that failure pending. A second
-   done reports the unresolved exit code and the run exits 1. A step is
+   done reports the unresolved exit code and the run exits 1.
+   The task grammar (`do.DO_SCHEMA`) separates an action from a result.
+   A result has empty command and proof strings. An engine that returns
+   an action with a result still fails validation. In a plain run,
+   spark reports the recorded failure instead of repeating a claim of
+   success. A run without an executed step, a last step that could not
+   run or a skipped check still outstanding is incomplete. The model
+   still judges whether successful steps meet the user's whole goal.
+   A step is
    a line or a block: two or more lines, kept exactly as written and
    never joined
    (`do.step_text`). A here-document that writes a file is the block
@@ -2434,7 +2448,11 @@ and may change freely.
     what the source covers. The law is contract 12's turned from
     questions to claims, enforced after the model (`text.Gate`, line by
     line). A line whose quotes are not in the source is dropped
-    (`text.UNGROUNDED`). So is a line that quotes nothing
+    (`text.UNGROUNDED`). Even with a matching quote, a line drops
+    if another quote fails to match, including a name or a quote
+    after an arrow. Matching quotes cannot establish whether the
+    model interpreted the source correctly. A line that quotes nothing
+    also drops
     (`text.UNQUOTED`): an unquoted sentence about a source is the
     model's own knowledge wearing the source's clothes. A quote counts
     when it is two words or twelve characters, not all stop words
@@ -2675,7 +2693,11 @@ and may change freely.
       quit, refused, stopped and error.
     `stopped` is spark stopping the run: a skipped step proposed again,
     verbatim, after it was re-asked once, or a held delete proposed
-    again. A done after a failed step is `done` rc 1, its hint the exit
+    again. In a plain run an incomplete result is also `stopped`.
+    A skip keeps exit 0. If the last command was unavailable or the
+    model finished without a step, spark exits 1. Only `done` rc 0
+    signals completion.
+    A done after a failed step is `done` rc 1, its hint the exit
     code's line (contract 4). A held delete is a note. A sandboxed run's
     `end` is its
     review's, however the steps stopped, and a note says that: `done`

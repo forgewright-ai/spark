@@ -595,9 +595,12 @@ def _ask(cfg, part, want, total, text, stream, name="", on_ask=None, thread=None
 
     have = figures(part)
 
-    def keep(line, verdict, _misses):
-        # it quotes, a quote anchors, and every figure it states is the source's
-        return verdict == textmod.GROUNDED and not unsourced(line, have)
+    def keep(line, verdict, misses):
+        # One genuine quote cannot vouch for an invented one next to
+        # it. Check short names and text after arrows too (no edits here).
+        return (verdict == textmod.GROUNDED and not misses and not unsourced(line, have)
+                and all(textmod.anchor(q, part, gate.ground.folded)
+                        for q, _, _ in textmod.quotes(line, proposals=False)))
 
     header = "[part %d of %d]" % (want, total) if total > 1 else ""
     out = _Part(stream, header)

@@ -1144,7 +1144,7 @@ def _lit(value):
 def gbnf(schema):
     """The grammar (GBNF) that holds a reply to `schema`, for the subset
     spark's own schemas use: an object's properties in the order listed,
-    every one of them; a string, a string enum, a boolean, an integer, a
+    every one of them; a choice of objects; a string, a string enum, a boolean, an integer, a
     number; an array of one item shape. A shape outside it raises
     ValueError: a schema spark cannot hold the model to fails in a test,
     it never loosens in silence."""
@@ -1158,7 +1158,13 @@ def gbnf(schema):
         if not isinstance(node, dict):
             raise ValueError("schema %s: not an object" % name)
         kind = node.get("type")
-        if "enum" in node:
+        if "oneOf" in node:
+            choices = node["oneOf"]
+            if (len(node) != 1 or not isinstance(choices, list) or not choices
+                    or not all(isinstance(c, dict) and c.get("type") == "object" for c in choices)):
+                raise ValueError("schema %s: expected a choice of objects" % name)
+            body = " | ".join(rule(c, "%s-%d" % (name, i)) for i, c in enumerate(choices))
+        elif "enum" in node:
             if not node["enum"] or not all(isinstance(v, str) for v in node["enum"]):
                 raise ValueError("schema %s: an enum of strings" % name)
             body = " | ".join(_lit(v) for v in node["enum"])

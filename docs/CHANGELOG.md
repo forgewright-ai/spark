@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.128
+
+- Questions and chat use the local system for help and ask when a
+  device detail matters. `spark read` drops a line that mixes a
+  source quote with an invented quote.
+- `spark do` can finish after a successful check without proposing
+  the check again. The terminal reports failed or incomplete work
+  even when the model claims success.
+
 ## v1.127
 
 - Linux could use just one worker on hybrid CPUs. The engine now

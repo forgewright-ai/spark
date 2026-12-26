@@ -8845,7 +8845,11 @@ def grammar_cases(t):
     t.ok(all(g.startswith("root ::= obj\n") and g.endswith(_wi.GRAMMAR_BASE) and g.isascii() for g in made.values()),
          "grammar: every schema spark sends has one (do, paste, read, recall, drill, awaken)",
          json.dumps({k: v[:60] for k, v in made.items()}))
-    t.ok('obj-kind ::= "\\"cmd\\"" | "\\"done\\""' in made["do"]
+    t.ok("obj ::= obj-0 | obj-1" in made["do"]
+         and "obj-0-kind ::= " + _wi._lit("cmd") in made["do"]
+         and "obj-1-kind ::= " + _wi._lit("done") in made["do"]
+         and all("obj-1-%s ::= %s" % (field, _wi._lit("")) in made["do"] for field in ("command", "proof"))
+         and "obj-0-command" not in made["do"] and "obj-0-proof" not in made["do"]
          and 'obj-candidates ::= "[" ws (string (ws "," ws string)*)? ws "]"' in made["recall"]
          and 'obj-items-item ::= "{" ws "\\"question\\"" ws ":" ws string ws "," ws "\\"answer\\"" ws ":" ws string ws "}"'
          in made["drill"]
@@ -8858,7 +8862,7 @@ def grammar_cases(t):
                 {"type": "object", "properties": {"a": {"type": "null"}}, "required": ["a"]},
                 {"type": "object", "properties": {"a": {"enum": [1, 2]}}, "required": ["a"]},
                 {"type": "object", "properties": {}, "required": []},
-                {"type": "string", "enum": []}):
+                {"oneOf": []}, {"oneOf": [{"type": "string"}]}, {"type": "string", "enum": []}):
         try:
             _wi.gbnf(sch)
             bad.append(sch)
@@ -12741,7 +12745,7 @@ def main():
         t.ok(rc2 == 0 and "EARLY-STEP" in out2 and "done  all done" in out2,
              "spark do: an early done is asked once more, and the step it proposes runs", out2 + err2)
         rc2, out2, err2 = spark("do", "stubborn", stdin="", extra=hook, cwd=work)
-        t.ok(rc2 == 0 and "nothing ran: Checking the status." in out2,
+        t.ok(rc2 == 1 and "incomplete -- nothing ran" in out2 and "Checking the status" not in out2,
              "spark do: a second early done ends the run, saying nothing ran", out2 + err2)
         # v1.100 (#83): the model's flag on a read-only pipeline is lowered,
         # as the prompt line's judge lowers it; on sort -o, a writer, it stays
@@ -13075,7 +13079,7 @@ def main():
         rc, out, err = spark("do", "failstep", stdin="\n", extra=hook, cwd=work)
         _users = [b["messages"][-1]["content"] for b in STATE["bodies"][n0:] if is_do(b["messages"])]
         t.ok(rc == 1 and len(_users) == 3 and _users[2].endswith(_do.FAILED_AGAIN % 1)
-             and "done  the last step exited 1: it worked" in out,
+             and "failed -- the last step exited 1" in out and "it worked" not in out,
              "spark do: a done right after a failed step is asked again once, then said with the exit code",
              repr(_users[1:]) + out + err)
         rc, out, err = spark("do", "failfix", stdin="\n\n\n", extra=hook, cwd=work)
@@ -13083,7 +13087,7 @@ def main():
              "spark do: the step it proposes after the question works, and the done is plain", out + err)
         rc, out, err = spark("do", "--porcelain", "failstep", stdin="run\n", cwd=work)
         _end = [json.loads(l) for l in out.splitlines() if l.startswith("{")][-1:]
-        t.ok(_end and _end[0] == {"ev": "end", "reason": "done", "hint": "the last step exited 1: it worked",
+        t.ok(_end and _end[0] == {"ev": "end", "reason": "done", "hint": "failed -- the last step exited 1",
                                   "rc": 1} and rc == 1,
              "spark do --porcelain: the end event of a done after a failed step carries the exit code, rc 1", out + err)
         # v1.101: a check whose exit code is its answer (test, grep -q) is
@@ -13095,10 +13099,10 @@ def main():
              "spark do: a read-only check that exits non-zero is not a failed step -- the done is plain",
              repr(_users[1:]) + out + err)
         rc, out, err = spark("do", "missdo", "scan", stdin="", extra=hook, cwd=work)
-        t.ok(rc == 0 and "frobnicate: not on this machine" in out and "gave up" in out and "Enter runs it" not in out,
+        t.ok(rc == 1 and "frobnicate: not on this machine" in out and "incomplete" in out and "Enter runs it" not in out,
              "spark do: a step naming a missing binary is not offered to run", out + err)
         rc, out, err = spark("do", "missdo", "scan", stdin="", extra=dict(hook, SPARK_BASE_URL=url2), cwd=work)
-        t.ok(rc == 0 and "frobnicate is not installed on this machine" in req["body"]["messages"][-1]["content"],
+        t.ok(rc == 1 and "frobnicate is not installed on this machine" in req["body"]["messages"][-1]["content"],
              "spark do: the model hears the missing binary as feedback", req["body"]["messages"][-1]["content"][:120])
 
         # ---- v1.47: do, measured, bounded, held; the OS documents its tools
@@ -13310,7 +13314,7 @@ def main():
         rc, out, err = spark("do", "--porcelain", "rm-plain", "junk", stdin="run\n", cwd=work)
         evs = events(out)
         t.ok(rc == 0 and kinds(evs) == ["start", "note", "step", "note", "end"] and evs[2]["danger"] is True
-             and "refused over --porcelain" in evs[3]["text"] and evs[4]["reason"] == "done"
+             and "refused over --porcelain" in evs[3]["text"] and evs[4]["reason"] == "stopped"
              and os.path.isdir(work + "/junk") and "skipped this step" in STATE["last_user"],
              "spark do --porcelain: a danger step is refused without waiting -- no yes word; the model hears skipped",
              out + err)
