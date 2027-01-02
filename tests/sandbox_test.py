@@ -140,6 +140,24 @@ def by_path(entries):
     return {e["path"]: e for e in entries}
 
 
+def tick():
+    """Until the files' clock moves. Some kernels stamp files in 4 ms
+    steps, and an edit in the step a run began in looks no newer than it."""
+    p = os.path.join(HOME, "tick")
+    put(HOME, "tick", "")
+    first = os.stat(p).st_mtime_ns
+    while os.stat(p).st_mtime_ns == first:
+        time.sleep(.001)
+        put(HOME, "tick", "")
+
+
+def begin(*args, **kw):
+    """A run whose next edit is surely newer than it."""
+    run = sandbox.new_run(*args, **kw)
+    tick()
+    return run
+
+
 def linux_run(files, upper, before=None):
     """A Linux-shaped run: the project (before(root) finishes it, before
     the run begins), then the upper dir a step would have left
@@ -147,7 +165,7 @@ def linux_run(files, upper, before=None):
     root = project(files)
     if before:
         before(root)
-    run = sandbox.new_run(root, "thread-0", platform="linux")
+    run = begin(root, "thread-0", platform="linux")
     up = os.path.join(run["dir"], "up")
     for rel, v in upper.items():
         put(up, rel, v)
@@ -367,6 +385,7 @@ def manifest_run(files, changed, deleted=()):
     sandbox._write_private(os.path.join(run["dir"], "manifest.json"), json.dumps(manifest).encode())
     run["os"] = "macos"
     sandbox._save(run)
+    tick()
     for rel, data in changed.items():
         put(clone, rel, data)
     for rel in deleted:
@@ -1178,7 +1197,7 @@ def hold(path):
 def test_run_lock():
     clear_runs()
     root = project({"a.txt": "a\n"})
-    run = sandbox.new_run(root, "t", platform="linux")
+    run = begin(root, "t", platform="linux")
     check("STATES: a new run is running, its lock this process's",
           run["state"] == "running" and run.get("lock") is not None
           and sandbox.load(run["id"])["state"] == "running" and set(sandbox.STATES) >= {"running", "waiting"})
@@ -1276,7 +1295,7 @@ def mode_of(p):
 def test_records():
     clear_runs()
     root = project({"a.txt": "a\n"})
-    run = sandbox.new_run(root, "thread-7", platform="linux")
+    run = begin(root, "thread-7", platform="linux")
     meta_path = os.path.join(run["dir"], "meta.json")
     with open(meta_path) as f:
         meta = json.load(f)
@@ -1351,7 +1370,7 @@ def test_seccomp():
           all(why for _n, why in sandbox.SECCOMP) and set(sandbox.SYSCALLS["x86_64"]) == {n for n, _w in sandbox.SECCOMP}
           and {n for n, _w in sandbox.SECCOMP} - set(sandbox.SYSCALLS["aarch64"]) == {"ioperm", "iopl", "mknod"})
     root = project({"a.txt": "a\n"})
-    run = sandbox.new_run(root, "t", platform="linux")
+    run = begin(root, "t", platform="linux")
     sandbox._write_private(os.path.join(run["dir"], sandbox.SECCOMP_FILE), x86)    # as new_run writes it on Linux
     argv, cwd, env = sandbox.step(run, "sh", "echo hi", platform="linux")
     fds = run.get("fds") or ()
@@ -1372,7 +1391,7 @@ def test_seccomp():
 def test_reopen_copy():
     root = project({"kept": "mine"})
     for action in ("accept", "discard"):
-        run = sandbox.new_run(root, "", platform="copy", keep=True)
+        run = begin(root, "", platform="copy", keep=True)
         src = sandbox._copy_dir(run)
         os.remove(os.path.join(src, "kept"))
         put(src, action, "pending")
@@ -1406,7 +1425,7 @@ def test_replaced_project():
 
 def test_invalid_copy():
     root = project({"kept": "mine"})
-    run = sandbox.new_run(root, "t", platform="copy", keep=True)
+    run = begin(root, "t", platform="copy", keep=True)
     sandbox.mark(run, "waiting")
     sandbox.release(run)
     meta = os.path.join(run["dir"], "meta.json")
@@ -1442,7 +1461,7 @@ def test_copy_mode():
           [sandbox.linux_mode(v) for v in ("0.11.0", "0.13.1", "0.9.0", "0.8.0", "", "?")]
           == ["linux", "linux", "copy", "copy", "copy", "copy"])
     root = project({"keep.txt": "k\n", "gone.txt": "bye\n", "run.sh": "echo\n", "sub/x.txt": "x\n"})
-    run = sandbox.new_run(root, "t", platform="copy")
+    run = begin(root, "t", platform="copy")
     copy = os.path.join(run["dir"], "copy")
     check("copy: new_run copies the project into the run, with a manifest, no upper dir",
           run["os"] == "copy" and read(os.path.join(copy, "keep.txt")) == "k\n" and read(os.path.join(copy, "sub/x.txt")) == "x\n"
@@ -1475,7 +1494,7 @@ def test_copy_mode():
           and not os.path.exists(os.path.join(root, "gone.txt")) and mode_of(os.path.join(root, "run.sh")) & 0o100
           and gone(run), (n, problems))
     # a file lost in the copy on a keep run is held, as on the overlay
-    run = sandbox.new_run(root, "t", platform="copy", keep=True)
+    run = begin(root, "t", platform="copy", keep=True)
     os.remove(os.path.join(run["dir"], "copy", "keep.txt"))
     e = by_path(sandbox.changes(run))
     check("copy: on a keep run a file gone from the copy is refused, never applied",
@@ -1487,7 +1506,7 @@ def test_copy_mode():
 # ------------------------------------------------------------------ the argv
 def test_step_linux_shape():
     root = project({"a.txt": "a\n"})
-    run = sandbox.new_run(root, "t", platform="linux")
+    run = begin(root, "t", platform="linux")
     argv, cwd, env = sandbox.step(run, "sh", "echo hi", platform="linux")
     check("step_cwd: a Linux step runs in the project (the overlay)",
           cwd == root == sandbox.step_cwd(run, platform="linux"))
@@ -1535,7 +1554,7 @@ def test_lost_keep():
     root = project({"keep.txt": "keep\n", "old.txt": "old\n", "note.txt": "note\n",
                     "moved.txt": "moved bytes here\n"})
     os.symlink("keep.txt", os.path.join(root, "link"))   # a link the copy will delete
-    run = sandbox.new_run(root, "t", platform="linux", keep=True)
+    run = begin(root, "t", platform="linux", keep=True)
     sha = lambda b: hashlib.sha256(b).hexdigest()
     moved_sha = sha(b"moved bytes here\n")
     # the shape state() answers: {path: (status, sha)} for what the copy holds
