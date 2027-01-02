@@ -1107,10 +1107,10 @@ def row_gpu(ctx):
     from . import engine
     g = engine.gpu_info()
     build = engine.backend(ctx.cfg)
-    if ctx.cfg.nvidia_mib:
+    if ctx.cfg.card_mib:
         if engine.card_is_off(ctx.cfg):
             return warn(engine.NO_CARD, hinted("sk serve off; then sk serve on"))
-        return ok("NVIDIA card, %.0f GB, %s" % (ctx.cfg.nvidia_mib / 1024, build))
+        return ok("graphics card, %.0f GB, %s" % (ctx.cfg.card_mib / 1024, build))
     if not g:
         if IS_MAC:
             return na("%s; macOS shows no GPU numbers" % build)

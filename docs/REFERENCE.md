@@ -897,7 +897,7 @@ and may change freely.
    The keys:
    - `site.env`: `SITE_NAME SITE_USER SITE_SET_HOSTNAME SITE_PEER_AI_URL
      SITE_PEER_SSH SITE_AI_MODEL SITE_EMBER_MODEL SITE_AI_BUDGET
-     SITE_AI_BUILD SITE_NVIDIA_MIB SITE_HEADLESS SITE_SHARE`.
+     SITE_AI_BUILD SITE_CARD_MIB SITE_HEADLESS SITE_SHARE`.
      A key an older sk wrote, such as `SITE_THEME` or
      `SITE_QUIET_START`, still loads: a well-formed key sk does not know
      is not refused, and nothing reads it.

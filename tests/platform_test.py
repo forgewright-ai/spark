@@ -151,7 +151,7 @@ class PlatformTests(unittest.TestCase):
 
             def pick(ram, built_in, mib):
                 vram.write_text(str(int(built_in * 2**30)))
-                os.environ.update(SPARK_MEM_TOTAL_GB=str(ram + built_in), SITE_NVIDIA_MIB=str(mib))
+                os.environ.update(SPARK_MEM_TOTAL_GB=str(ram + built_in), SITE_CARD_MIB=str(mib))
                 cfg = config.Config()
                 return engine.chosen_rows(cfg)["spark"][0], engine.backend(cfg)
             # RAM, the built-in AMD graphics' memory, the NVIDIA card: without it, with it
@@ -175,23 +175,23 @@ class PlatformTests(unittest.TestCase):
              patch.object(config, "IS_MAC", False), patch.object(engine, "nvidia_card", return_value=True), \
              patch.object(engine, "gpu_info", return_value={}), patch.object(engine, "render_wrap", side_effect=lambda a: a), \
              patch.object(engine, "CARD_TRY", tmp + "/card-start"), \
-             patch.dict(os.environ, {"PATH": tmp + ":/usr/bin:/bin", "SITE_NVIDIA_MIB": "8151"}, clear=True):
+             patch.dict(os.environ, {"PATH": tmp + ":/usr/bin:/bin", "SITE_CARD_MIB": "8151"}, clear=True):
             smi, binary = Path(tmp) / "nvidia-smi", Path(tmp) / "llama-server"
 
             def script(path, body):
                 path.write_text("#!/bin/sh\n" + body + "\n")
                 path.chmod(0o755)
-            self.assertEqual(engine.nvidia_mib(), 0)                    # no nvidia-smi
+            self.assertEqual(engine.nvidia_mib(), -1)                   # no nvidia-smi
             script(smi, "echo 8151; echo 24564")
             self.assertEqual(engine.nvidia_mib(), 24564)                # the larger card, never the sum
             script(smi, "echo '[N/A]'")
             self.assertEqual(engine.nvidia_mib(), 0)
             script(smi, "echo 8151; exit 9")
-            self.assertEqual(engine.nvidia_mib(), 0)
+            self.assertEqual(engine.nvidia_mib(), -1)
             script(smi, "exec sleep 30")
             t0, real = time.monotonic(), engine._run_apart
             with patch.object(engine, "_run_apart", side_effect=lambda c, t, e=None: real(c, 0.3, e)):
-                self.assertEqual(engine.nvidia_mib(), 0)                # a driver that hangs
+                self.assertEqual(engine.nvidia_mib(), -1)               # a driver that hangs
                 cfg = config.Config()
                 with patch.object(engine, "engine_bin", return_value=str(binary)), patch.object(engine, "_drivers", True), \
                      patch.object(spark, "say") as say:
@@ -213,6 +213,28 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(engine.card_layers(cfg), "auto")
                 engine.card_answered()
                 self.assertFalse(os.path.exists(engine.CARD_TRY))
+
+    def test_card_silent_at_setup(self):
+        from spark import engine, config, setup
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "IS_MAC", False), \
+             patch.object(engine, "SYSFS_DRM", tmp), patch.object(engine, "engine_bin", return_value=""), \
+             patch.object(engine, "live_args", return_value=[]), \
+             patch.object(engine, "_run_apart", return_value=(-1, "")) as ask, patch.dict(os.environ, {}, clear=True):
+            dev = Path(tmp) / "card0/device"
+            dev.mkdir(parents=True)
+
+            def said(choice="auto"):
+                opts = {}
+                setup._count_card(config.Config(), opts)
+                return [key for key, _ in setup._card_lines(opts, choice)]
+            self.assertEqual(said(), [])                                # no such card: not a word
+            for driver, wanted in (("nouveau", []), ("nvidia", ["card-silent"])):
+                (Path(tmp) / driver).mkdir()
+                (dev / "driver").symlink_to("../../" + driver)
+                self.assertEqual(said(), wanted)
+                self.assertEqual(said("none"), [])
+                (dev / "driver").unlink()
+            self.assertEqual(ask.call_count, 2)
 
     def test_secondary_render_node(self):
         from spark import engine, facts

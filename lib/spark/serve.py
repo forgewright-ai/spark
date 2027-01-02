@@ -288,7 +288,7 @@ def _serve(args, by_hand, wait_unit, start_disabled):
     served = [f for f in (files["spark"], files["ember"]) if f]
     need = engine.mem_needed_gb(cfg, served)
     avail = engine.mem_available_gb()
-    if avail >= 0 and need > avail and not need <= cfg.nvidia_mib / 1024:
+    if avail >= 0 and need > avail and not need <= cfg.card_mib / 1024:
         say("! %s needs ~%.1f GB, %.1f GB free (%s)" % (" + ".join(config.model_name(f) for f in served), need, avail,
                                                        engine.top_consumers()))
     if unit == "loaded" or (unit == "disabled" and start_disabled):

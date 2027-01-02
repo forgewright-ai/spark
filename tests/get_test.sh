@@ -20,7 +20,8 @@ export HOME="$T/home" XDG_CONFIG_HOME="$T/home/.config" XDG_STATE_HOME="$T/home/
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 mkdir -p "$HOME" "$T/bin"
 printf '#!/bin/sh\necho "SUDO CALLED: $*" >&2; exit 97\n' > "$T/bin/sudo"; chmod +x "$T/bin/sudo"
-export PATH="$T/bin:$PATH"
+# not the person's own ~/.local/bin: an old `spark` there renames the hints
+export PATH="$T/bin:$(printf %s "$PATH" | tr : '\n' | grep -v '/\.local/bin/*$' | paste -s -d : -)"
 unset SPARK_HOME SPARK_NO_APPLY SITE_AI_MODEL SPARK_REF
 fail=0
 ok() { printf '  ok   %s\n' "$1"; }

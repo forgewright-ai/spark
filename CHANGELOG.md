@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.140
+
+- sk picks a model that fits the graphics card on more computers: on a new
+  installation, or after `sk model auto`. There, if the card does not
+  answer, sk runs on the processor and says so.
+- Signing in handles errors more evenly.
+
+Release notes by forgewright-ai under CC BY-SA 4.0.
+https://creativecommons.org/licenses/by-sa/4.0/
+
 ## v1.139
 
 - The recovery card for a phone is a code to scan. Print it, or photograph

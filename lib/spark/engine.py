@@ -188,7 +188,7 @@ def _choose(cfg, cap_gb):
                 spark = auto[0]
         if not spark:
             spark = _pick(auto, rows, "auto", budget, 0.0, cap_gb, ranked)
-            spark = _card_pick(cfg, spark, ranked, cfg.nvidia_mib) or spark
+            spark = _card_pick(cfg, spark, ranked, cfg.card_mib) or spark
             ember = None
     else:
         spark = _pick(auto, rows, sc, budget)
@@ -219,7 +219,7 @@ def chosen_rows(cfg):
 def card_choice(cfg, mib):
     """The row auto takes because of an NVIDIA card of `mib`, or None when
     the card changes nothing. A chat model beside it: as without a card."""
-    if IS_MAC or not mib or cfg.ember_model != "none" or cfg.ai_build == "cpu":
+    if IS_MAC or mib <= 0 or cfg.ember_model != "none" or cfg.ai_build == "cpu":
         return None
     table = config.model_tables()
     rows = sorted(table, key=lambda r: r[5])
@@ -742,11 +742,11 @@ def gpu_info():
     return best
 
 
-def nvidia_card():
+def nvidia_card(drivers=("nvidia", "nouveau")):
     """An NVIDIA card with its driver loaded. It has no counter here, so a
     built-in card's numbers beside it say nothing about the model."""
     from pathlib import Path
-    return any(os.path.basename(os.path.realpath(d)) in ("nvidia", "nouveau")
+    return any(os.path.basename(os.path.realpath(d)) in drivers
                for d in Path(SYSFS_DRM).glob("card*/device/driver"))
 
 
@@ -773,12 +773,13 @@ def _run_apart(cmd, timeout, env=None):
 
 def nvidia_mib():
     """The largest NVIDIA card's memory in MiB, from the driver's own
-    nvidia-smi, or 0: no driver, no answer in 5 s, or no memory of its own.
+    nvidia-smi: 0 with no such card, driver or memory of its own, -1 when
+    the driver is there and gives no answer in 5 s.
     Cards are never added up."""
-    if IS_MAC or not nvidia_card():
+    if IS_MAC or not nvidia_card(("nvidia",)):
         return 0
     rc, out = _run_apart(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], 5)
-    return max([int(x) for x in out.split("\n") if re.fullmatch(r"\s*[0-9]{1,7}\s*", x)], default=0) if rc == 0 else 0
+    return max([int(x) for x in out.split("\n") if re.fullmatch(r"\s*[0-9]{1,7}\s*", x)], default=0) if rc == 0 else -1
 
 
 def intel_render():
@@ -815,7 +816,7 @@ def layer_policy(cfg):
         return cfg.ngl
     if cfg.ai_build == "cpu":
         return "0"
-    if cfg.nvidia_mib:
+    if cfg.card_mib:
         return "auto"                      # the engine itself keeps what the card cannot hold in RAM
     return "auto" if not gpu_info() and intel_render() else cfg.ngl
 
@@ -826,7 +827,7 @@ def launch_layers(cfg):
     layers = layer_policy(cfg)
     if layers != "auto" or cfg.get("SPARK_NGL"):
         return layers
-    if cfg.nvidia_mib:
+    if cfg.card_mib:
         rc, out = _run_apart(render_wrap([engine_bin(cfg), "--list-devices"]), 10, server_env(cfg))
         if rc == 0 and re.search(r"^\s*Vulkan[0-9]+: .*NVIDIA", out, re.M):
             return "auto"
@@ -861,7 +862,8 @@ ENV_PREFIXES = (
 
 
 CARD_TRY = os.path.join(STATE_DIR, "card-start")     # starts on the NVIDIA card since it last answered
-NO_CARD = "the NVIDIA card did not answer: sk runs on the processor"
+NO_CARD = "the graphics card did not answer: sk runs on the processor"
+SILENT_CARD = "the graphics card did not answer: sk model auto tries again"
 _drivers = True
 
 
@@ -877,7 +879,7 @@ def card_layers(cfg):
     """launch_layers for the server. Two starts on the NVIDIA card that never
     answered are followed by one on the processor: a single one may be a
     stop or a restart while the model loaded."""
-    if not cfg.nvidia_mib or layer_policy(cfg) != "auto":
+    if not cfg.card_mib or layer_policy(cfg) != "auto":
         return launch_layers(cfg)
     try:
         tries = os.path.getsize(CARD_TRY)
@@ -909,7 +911,7 @@ def card_answered():
 def card_is_off(cfg):
     """The running engine left the NVIDIA card out because it did not answer."""
     args = live_args(cfg) or []
-    return bool(cfg.nvidia_mib and "-ngl" in args and args[args.index("-ngl") + 1:][:1] == ["0"] and layer_policy(cfg) != "0")
+    return bool(cfg.card_mib and "-ngl" in args and args[args.index("-ngl") + 1:][:1] == ["0"] and layer_policy(cfg) != "0")
 
 
 def server_env(cfg):
@@ -1783,7 +1785,7 @@ def backend(cfg, card=True):
     if cfg.ai_build in ("cpu", "vulkan"):
         return cfg.ai_build
     try:
-        return "vulkan" if card and cfg.nvidia_mib or gpu_info() or intel_render() else "cpu"
+        return "vulkan" if card and cfg.card_mib or gpu_info() or intel_render() else "cpu"
     except OSError:
         return "cpu"
 

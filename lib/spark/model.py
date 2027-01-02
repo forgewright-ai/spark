@@ -41,7 +41,7 @@ def _announce_downloads(pend):
 
 
 def card_words(cfg):
-    return ", NVIDIA card %.0f GB" % (cfg.nvidia_mib / 1024) if cfg.nvidia_mib else ""
+    return ", graphics card %.0f GB" % (cfg.card_mib / 1024) if cfg.card_mib else ""
 
 
 def _count_card(cfg):
@@ -49,8 +49,10 @@ def _count_card(cfg):
     card that gives no answer changes nothing."""
     from . import engine
     mib = engine.nvidia_mib()
-    if mib and (engine.card_choice(cfg, mib) or cfg.nvidia_mib):
-        set_keys(SITE_NVIDIA_MIB=mib if engine.card_choice(cfg, mib) else 0)
+    if mib < 0:
+        say(hinted("! " + engine.SILENT_CARD))
+    elif mib and (engine.card_choice(cfg, mib) or cfg.card_mib):
+        set_keys(SITE_CARD_MIB=mib if engine.card_choice(cfg, mib) else 0)
 
 
 def _choose(cfg, key, name, match, rows):
@@ -220,7 +222,7 @@ def model_rows(cfg, serving=None):
         name, fname, _url, nbytes, _sha, ram, source, tested, declared, _note, ground = row
         license_, note = display_terms(row)
         speed, kind = engine.speed_of(cfg, row)
-        out.append({"name": name, "gb": round(nbytes / 2**30, 1), "ram_gb": ram, "fits": (ram <= budget or engine.on_card(row, cfg.nvidia_mib)) if budget is not None else None,
+        out.append({"name": name, "gb": round(nbytes / 2**30, 1), "ram_gb": ram, "fits": (ram <= budget or engine.on_card(row, cfg.card_mib)) if budget is not None else None,
                     "downloaded": os.path.isfile(os.path.join(cfg.models_dir, fname)),
                     "chosen": fname == chosen, "role": role_of.get(fname, ""),
                     "serving": fname.replace(".gguf", "") in serving,
