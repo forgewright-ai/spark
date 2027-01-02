@@ -146,7 +146,7 @@ def _table(cfg, quiet=False):
         return next((r["name"] for r in modeltab.model_rows(cfg)
                      if r["tested"] and r["open"] and r["role"] == "spark"), "none")
     budget = mem_total_gb() * cfg.ai_budget / 100.0
-    say("%.0f GB for models, budget %.0f GB (%d%%)" % (mem_total_gb(), budget, cfg.ai_budget))
+    say("%.0f GB for models, budget %.0f GB (%d%%)%s" % (mem_total_gb(), budget, cfg.ai_budget, modeltab.card_words(cfg)))
     note = engine.cap_note(cfg)
     if note:
         say(note)
@@ -201,6 +201,8 @@ def _write(name, user, model, keys_off=None, demo=True):
     Nothing is written before this, so a setup that stops at a question
     leaves no file and asks again."""
     keys = {"SITE_NAME": name, "SITE_USER": user, "SITE_AI_MODEL": model}
+    if os.environ.get("SITE_CARD_MIB"):
+        keys["SITE_CARD_MIB"] = os.environ["SITE_CARD_MIB"]
     site.set_keys(_quiet=True, _seed=os.path.join(REPO, "site.env.example"), **keys)
     if keys_off is not None:
         from . import keys as _keys_mod
@@ -864,6 +866,7 @@ def _guided(cfg, opts, yes):
             pass
     ui.left[:0] = [line for line in log.getvalue().splitlines() if line.startswith("todo ")]
     account = fresh and users_account()
+    ui.left += [page.w(key) if drawn else line for key, line in _card_lines(opts, choice)]
     if not ui.ready:
         tail = [line for line in log.getvalue().splitlines() if line.strip()][-12:]
         say("\n" + "\n".join("  " + line for line in tail) if drawn else "\n".join(tail))
@@ -887,10 +890,31 @@ def users_account():
     return bool(users.account()[0])
 
 
+def _count_card(cfg, opts):
+    """A first setup counts an NVIDIA card's memory and keeps it in
+    site.env. An installation that is there already stays as it is."""
+    if "SITE_AI_MODEL" in cfg.site_file or engine.engine_bin(cfg) or cfg.has("SITE_CARD_MIB"):
+        return cfg
+    mib = engine.nvidia_mib()
+    opts["card_silent"] = mib < 0
+    if engine.card_choice(cfg, mib):
+        os.environ["SITE_CARD_MIB"] = str(mib)
+    return cfg
+
+
+def _card_lines(opts, choice):
+    """What setup's end says of a graphics card that did not answer."""
+    if engine.card_is_off(config.load()):
+        return [("card-off", hinted("todo   gpu          %s: sk serve off; then sk serve on" % engine.NO_CARD))]
+    if opts.get("card_silent") and choice not in ("none", "own", "shared"):
+        return [("card-silent", hinted("todo   gpu          " + engine.SILENT_CARD))]
+    return []
+
+
 def _run(opts):
     from . import cli
     yes = opts["yes"] or not sys.stdin.isatty()
-    cfg = config.load()
+    cfg = _count_card(config.load(), opts)
     if opts["engine"] is not None:
         _engine_probe(cfg, opts["engine"], opts["demo"])
     if wizard.able() or not sys.stdout.isatty() or opts["quiet"] or yes and not wizard.drawn():
@@ -936,7 +960,10 @@ def _run(opts):
         say(hinted("skip   account      no model here -- on a client: sk user login NAME"))
     else:
         _account(user, yes, opts["demo"])
-    return _finish(config.load(), opts, voice, local=model != "none")
+    rc = _finish(config.load(), opts, voice, local=model != "none")
+    for _, line in _card_lines(opts, model):
+        say(line)
+    return rc
 
 
 def main(args):

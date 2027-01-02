@@ -124,7 +124,7 @@ list_models() {
     printf 'SITE_AI_MODEL=%s, SITE_EMBER_MODEL=%s\n' "$SITE_AI_MODEL" "$SITE_EMBER_MODEL"
     [ -z "$CAP_NOTE" ] || printf '%s\n' "$CAP_NOTE"
     model_rows_all | while read -r name file _url _bytes _sha ram src; do
-        if [ "$ram" -le "$budget" ]; then v=fits; else v="needs $ram GB"; fi
+        if [ "$ram" -le "$budget" ] || [ "$name" = "$spick" ]; then v=fits; else v="needs $ram GB"; fi
         mark=' '; [ "$name" = "$spick" ] && mark='*'; [ "$name" = "$epick" ] && mark='+'
         [ "$src" = - ] && src=' '
         printf '%s%s %-20s %6s GB  %s  %s\n' "$mark" "$src" "$name" "$ram" "$v" "$file"

@@ -338,6 +338,34 @@ def transport_boundary(ok):
        "only the admin activity view requests machine statistics")
 
 
+def crashed_logins(ok):
+    """A login whose lookup fails counts toward the lockout, the page's and a bearer's alike."""
+    from unittest.mock import Mock, patch
+    from spark import forgeserve as fs
+    for what, go in (("login", lambda h: h.api_login()), ("bearer", lambda h: h._auth())):
+        srv = object.__new__(fs.ForgeServer)
+        srv._fails, srv._fails_lock = {}, threading.Lock()
+        h = object.__new__(fs.Handler)
+        h.server, h.client_address = srv, ("192.0.2.7", 1)
+        h.headers, h._body, h._error = {"Authorization": "Bearer nope"}, Mock(return_value={"token": "nope"}), Mock()
+        crashes = 0
+        with patch.object(srv, "admin_token", return_value="right"), \
+                patch.object(srv, "user_by_bearer", side_effect=OSError("fixture")), patch.object(fs, "log"):
+            for _ in range(fs.FAILS_PER_MIN):
+                try:
+                    go(h)
+                except OSError:
+                    crashes += 1
+            go_on = h._error.called
+            try:
+                go(h)
+            except OSError:
+                pass
+        ok(crashes == fs.FAILS_PER_MIN and not go_on and h._error.call_args is not None
+           and h._error.call_args[0][:2] == (429, "locked"), "a %s whose lookup fails is counted" % what,
+           (crashes, h._error.call_args))
+
+
 def generation_admission(ok):
     """Synthetic slow engines on all three routes; real peer sockets."""
     from contextlib import ExitStack
@@ -1728,6 +1756,7 @@ def main():
     chat_observation_cases(ok)
     engine_health(ok)
     transport_boundary(ok)
+    crashed_logins(ok)
     generation_admission(ok)
     reply_interruptions(ok)
     verb_runner(ok)
@@ -3455,15 +3484,20 @@ def main():
             cookie3 = {"Cookie": h3.get("Set-Cookie", "").split(";")[0]}
             ok(st == 200, "a fresh admin login after the rotation", st)
 
+            wrong = []
+
             def bad():
-                login("nope")
+                try:
+                    wrong.append(login("nope")[0])
+                except Exception as e:
+                    wrong.append(repr(e))
             ts = [threading.Thread(target=bad) for _ in range(10)]
             for t in ts:
                 t.start()
             for t in ts:
                 t.join()
             st, _, _ = login(token2)
-            ok(st == 429, "after 10 wrong logins even the right one is 429", st)
+            ok(st == 429, "after 10 wrong logins even the right one is 429", (st, wrong))
             st, _, raw = req(url, "GET", "/api/me", headers={"Authorization": "Bearer " + token2})
             ok(st == 429 and json.loads(raw)["error"]["kind"] == "locked",
                "a locked-out address gets 429 on a right bearer too", (st, raw[:80]))
