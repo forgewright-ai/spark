@@ -140,6 +140,80 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(engine.gpu_info()["name"], "card1")
                 self.assertEqual(check.row_gpu(ctx).status, "ok")
 
+    def test_nvidia_choice(self):
+        from spark import engine, config
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "IS_MAC", False), \
+             patch.object(config, "IS_MAC", False), patch.object(engine, "SYSFS_DRM", tmp), \
+             patch.dict(os.environ, {}, clear=True):
+            dev = Path(tmp) / "card0/device"
+            dev.mkdir(parents=True)
+            vram = dev / "mem_info_vram_total"
+
+            def pick(ram, built_in, mib):
+                vram.write_text(str(int(built_in * 2**30)))
+                os.environ.update(SPARK_MEM_TOTAL_GB=str(ram + built_in), SITE_NVIDIA_MIB=str(mib))
+                cfg = config.Config()
+                return engine.chosen_rows(cfg)["spark"][0], engine.backend(cfg)
+            # RAM, the built-in AMD graphics' memory, the NVIDIA card: without it, with it
+            for ram, built_in, mib, today, counted in (
+                    (15, 0.5, 8151, ("gemma4-e4b", "vulkan"), ("gemma4-e4b", "vulkan")),
+                    (15, 0, 12282, ("gemma4-e4b", "cpu"), ("gemma4-e4b", "vulkan")),
+                    (31, 0, 24564, ("gemma4-e4b", "cpu"), ("gemma4-26b-a4b", "vulkan")),
+                    (62, 0.5, 8151, ("gemma4-26b-a4b", "vulkan"), ("gemma4-e4b", "vulkan")),
+                    (15, 0, 6144, ("gemma4-e4b", "cpu"), ("gemma4-e4b", "vulkan"))):
+                with self.subTest(ram=ram, mib=mib):
+                    self.assertEqual(pick(ram, built_in, 0), today)
+                    self.assertEqual(pick(ram, built_in, mib), counted)
+            # a small card beside a model that scores better: nothing to count
+            self.assertEqual(pick(31, 0, 0), ("gemma4-e4b", "cpu"))
+            self.assertIsNone(engine.card_choice(config.Config(), 4096))
+
+    def test_nvidia_driver(self):
+        import time
+        from spark import engine, config
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "IS_MAC", False), \
+             patch.object(config, "IS_MAC", False), patch.object(engine, "nvidia_card", return_value=True), \
+             patch.object(engine, "gpu_info", return_value={}), patch.object(engine, "render_wrap", side_effect=lambda a: a), \
+             patch.object(engine, "CARD_TRY", tmp + "/card-start"), \
+             patch.dict(os.environ, {"PATH": tmp + ":/usr/bin:/bin", "SITE_NVIDIA_MIB": "8151"}, clear=True):
+            smi, binary = Path(tmp) / "nvidia-smi", Path(tmp) / "llama-server"
+
+            def script(path, body):
+                path.write_text("#!/bin/sh\n" + body + "\n")
+                path.chmod(0o755)
+            self.assertEqual(engine.nvidia_mib(), 0)                    # no nvidia-smi
+            script(smi, "echo 8151; echo 24564")
+            self.assertEqual(engine.nvidia_mib(), 24564)                # the larger card, never the sum
+            script(smi, "echo '[N/A]'")
+            self.assertEqual(engine.nvidia_mib(), 0)
+            script(smi, "echo 8151; exit 9")
+            self.assertEqual(engine.nvidia_mib(), 0)
+            script(smi, "exec sleep 30")
+            t0, real = time.monotonic(), engine._run_apart
+            with patch.object(engine, "_run_apart", side_effect=lambda c, t, e=None: real(c, 0.3, e)):
+                self.assertEqual(engine.nvidia_mib(), 0)                # a driver that hangs
+                cfg = config.Config()
+                with patch.object(engine, "engine_bin", return_value=str(binary)), patch.object(engine, "_drivers", True), \
+                     patch.object(spark, "say") as say:
+                    script(binary, "exec sleep 30")
+                    self.assertEqual(engine.card_layers(cfg), "0")
+                    self.assertEqual(engine.server_env(cfg)["VK_DRIVER_FILES"], os.devnull)
+                    say.assert_called_once_with("! " + engine.NO_CARD)
+            self.assertLess(time.monotonic() - t0, 10)
+            with patch.object(engine, "engine_bin", return_value=str(binary)), patch.object(engine, "_drivers", True), \
+                 patch.object(spark, "say"):
+                script(binary, "echo '  Vulkan0: NVIDIA GeForce RTX 5060 (8151 MiB, 7800 MiB free)'")
+                self.assertEqual(engine.card_layers(cfg), "auto")
+                self.assertNotIn("VK_DRIVER_FILES", engine.server_env(cfg))
+                self.assertEqual(engine.card_layers(cfg), "auto")       # one start was cut short
+                self.assertEqual(engine.card_layers(cfg), "0")          # two never answered
+                self.assertEqual(engine.card_layers(cfg), "auto")       # the one after tries the card again
+                engine.card_failed()
+                self.assertEqual(engine.card_layers(cfg), "0")          # it hung
+                self.assertEqual(engine.card_layers(cfg), "auto")
+                engine.card_answered()
+                self.assertFalse(os.path.exists(engine.CARD_TRY))
+
     def test_secondary_render_node(self):
         from spark import engine, facts
         with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "IS_MAC", False), \

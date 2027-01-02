@@ -40,6 +40,19 @@ def _announce_downloads(pend):
         say("ok     download     %s (%.1f GB)" % (r[0], r[3] / 2**30))
 
 
+def card_words(cfg):
+    return ", NVIDIA card %.0f GB" % (cfg.nvidia_mib / 1024) if cfg.nvidia_mib else ""
+
+
+def _count_card(cfg):
+    """`sk model auto` asks for a new choice: count the NVIDIA card now. A
+    card that gives no answer changes nothing."""
+    from . import engine
+    mib = engine.nvidia_mib()
+    if mib and (engine.card_choice(cfg, mib) or cfg.nvidia_mib):
+        set_keys(SITE_NVIDIA_MIB=mib if engine.card_choice(cfg, mib) else 0)
+
+
 def _choose(cfg, key, name, match, rows):
     """Write the choice and run setup. A download that fails or is cut
     short puts the old choice back: the engine never starts on a missing
@@ -207,7 +220,7 @@ def model_rows(cfg, serving=None):
         name, fname, _url, nbytes, _sha, ram, source, tested, declared, _note, ground = row
         license_, note = display_terms(row)
         speed, kind = engine.speed_of(cfg, row)
-        out.append({"name": name, "gb": round(nbytes / 2**30, 1), "ram_gb": ram, "fits": (ram <= budget) if budget is not None else None,
+        out.append({"name": name, "gb": round(nbytes / 2**30, 1), "ram_gb": ram, "fits": (ram <= budget or engine.on_card(row, cfg.nvidia_mib)) if budget is not None else None,
                     "downloaded": os.path.isfile(os.path.join(cfg.models_dir, fname)),
                     "chosen": fname == chosen, "role": role_of.get(fname, ""),
                     "serving": fname.replace(".gguf", "") in serving,
@@ -318,8 +331,8 @@ def print_model_table(cfg):
             rows = model_rows(cfg)
     else:
         budget = mem_total_gb() * cfg.ai_budget / 100.0
-        say("%s model -- %.0f GB for models, budget %.0f GB (%d%%)" % (
-            MARK, mem_total_gb(), budget, cfg.ai_budget))
+        say("%s model -- %.0f GB for models, budget %.0f GB (%d%%)%s" % (
+            MARK, mem_total_gb(), budget, cfg.ai_budget, card_words(cfg)))
         note = engine.cap_note(cfg)
         if note:
             say("  " + note)
@@ -674,6 +687,8 @@ def cmd_model(args):
         return _client_no(cfg, "model")
     if match and not _license_ok(match[0], "model"):
         return 1
+    if name == "auto":
+        _count_card(cfg)
     rc = _choose(cfg, "SITE_AI_MODEL", name, match, ["engine", "model"])
     if rc != 0:
         return rc

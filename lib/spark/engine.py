@@ -85,7 +85,7 @@ def speed_cap_gb(cfg):
     """The largest model file (GB) an auto choice takes on this backend:
     the size classes SPEED_TABLE keeps at about 8 tok/s or better -- cpu
     up to 3 GB (~10), vulkan up to 6 GB (~9), metal anything that fits."""
-    return SPEED_CAP_GB.get(backend(cfg), SPEED_CAP_GB["cpu"])
+    return SPEED_CAP_GB.get(backend(cfg, card=False), SPEED_CAP_GB["cpu"])
 
 
 # the billions that work per token, from a row's name: a MoE's active
@@ -136,6 +136,33 @@ def _pick(auto, all_rows, choice, budget, beside=0.0, cap_gb=None, ranked=None):
     return None
 
 
+def _card_share(row):
+    """GiB of a row's file that go to the card: of a Gemma edge model only
+    half does, its per-layer embeddings stay in RAM (E4B: 2.4 of 5.0)."""
+    return row[3] / 2**30 * (0.5 if re.search(r"-e\d+b(?:-|$)", row[0].lower()) else 1)
+
+
+def on_card(row, mib):
+    """The whole model fits an NVIDIA card of `mib`, with 5% to spare."""
+    return _card_share(row) * 1.1 + 1.5 <= mib / 1024 * 0.95
+
+
+def _kept(row):
+    """A row's grounding score, 0 to 1."""
+    kept, _, run_ = ((row[10] if row else "") or "0/1").split()[0].partition("/")
+    return int(kept) / int(run_)
+
+
+def _card_pick(cfg, row, ranked, mib):
+    """The first model in the list that fits the card, when it scores at
+    least as well as `row`, the pick without the card, or when `row` cannot
+    start: a graphics build puts it on the card, and it is larger than
+    that. Else None, and the card changes nothing."""
+    best = next((r for r in ranked if on_card(r, mib)), None) if mib else None
+    stuck = row and backend(cfg, card=False) == "vulkan" and _card_share(row) > mib / 1024
+    return best if best and (stuck or _kept(best) >= _kept(row)) else None
+
+
 def _choose(cfg, cap_gb):
     from . import mem_total_gb
     try:
@@ -161,6 +188,7 @@ def _choose(cfg, cap_gb):
                 spark = auto[0]
         if not spark:
             spark = _pick(auto, rows, "auto", budget, 0.0, cap_gb, ranked)
+            spark = _card_pick(cfg, spark, ranked, cfg.nvidia_mib) or spark
             ember = None
     else:
         spark = _pick(auto, rows, sc, budget)
@@ -186,6 +214,19 @@ def chosen_rows(cfg):
     doing both: no ember. No spark row (none, or a name that is not there)
     means nothing is served here: no ember either."""
     return _choose(cfg, speed_cap_gb(cfg))
+
+
+def card_choice(cfg, mib):
+    """The row auto takes because of an NVIDIA card of `mib`, or None when
+    the card changes nothing. A chat model beside it: as without a card."""
+    if IS_MAC or not mib or cfg.ember_model != "none" or cfg.ai_build == "cpu":
+        return None
+    table = config.model_tables()
+    rows = sorted(table, key=lambda r: r[5])
+    ranked = config.auto_rows(table)
+    from . import mem_total_gb
+    row = _pick(config.auto_rows(rows), rows, "auto", mem_total_gb() * cfg.ai_budget / 100.0, 0.0, speed_cap_gb(cfg), ranked)
+    return _card_pick(cfg, row, ranked, mib)
 
 
 def cap_note(cfg):
@@ -477,7 +518,7 @@ def server_cmd(cfg, host, *, launch=False):
     common = (["--host", host, "--port", str(cfg.port), "--cache-ram", cache]
               + (["--swa-full"] if cache != "0" else [])
               + ["--offline", "-np", "1", "--sse-ping-interval", "10"])
-    layers = launch_layers(cfg) if launch else cfg.ngl
+    layers = card_layers(cfg) if launch else cfg.ngl
     if files["ember"]:
         d, ini = write_router(cfg, layers)
         return ([engine_bin(cfg), "--models-dir", d, "--models-preset", ini, "--models-max", "2"] + common
@@ -709,6 +750,37 @@ def nvidia_card():
                for d in Path(SYSFS_DRM).glob("card*/device/driver"))
 
 
+def _run_apart(cmd, timeout, env=None):
+    """run(), for a program that asks a card's driver: a driver that hangs
+    leaves it where no signal reaches, so past the limit it is killed and
+    never waited for."""
+    import tempfile
+    try:
+        with tempfile.TemporaryFile() as f:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.DEVNULL, env=env,
+                                 start_new_session=True)
+            end = time.monotonic() + timeout
+            while p.poll() is None:
+                if time.monotonic() > end:
+                    p.kill()
+                    return -1, ""
+                time.sleep(0.05)
+            f.seek(0)
+            return p.returncode, f.read(65536).decode("utf-8", "replace")
+    except OSError:
+        return -1, ""
+
+
+def nvidia_mib():
+    """The largest NVIDIA card's memory in MiB, from the driver's own
+    nvidia-smi, or 0: no driver, no answer in 5 s, or no memory of its own.
+    Cards are never added up."""
+    if IS_MAC or not nvidia_card():
+        return 0
+    rc, out = _run_apart(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], 5)
+    return max([int(x) for x in out.split("\n") if re.fullmatch(r"\s*[0-9]{1,7}\s*", x)], default=0) if rc == 0 else 0
+
+
 def intel_render():
     """An Intel DRM render node can use shared RAM without a VRAM counter.
     This selects the installer packages only. It proves no Vulkan support."""
@@ -743,6 +815,8 @@ def layer_policy(cfg):
         return cfg.ngl
     if cfg.ai_build == "cpu":
         return "0"
+    if cfg.nvidia_mib:
+        return "auto"                      # the engine itself keeps what the card cannot hold in RAM
     return "auto" if not gpu_info() and intel_render() else cfg.ngl
 
 
@@ -752,6 +826,14 @@ def launch_layers(cfg):
     layers = layer_policy(cfg)
     if layers != "auto" or cfg.get("SPARK_NGL"):
         return layers
+    if cfg.nvidia_mib:
+        rc, out = _run_apart(render_wrap([engine_bin(cfg), "--list-devices"]), 10, server_env(cfg))
+        if rc == 0 and re.search(r"^\s*Vulkan[0-9]+: .*NVIDIA", out, re.M):
+            return "auto"
+        if rc == 0 and gpu_info():
+            return cfg.ngl                 # the card is off: the built-in one, as without it
+        _card_off()
+        return "0"
     rc, out = run(render_wrap([engine_bin(cfg), "--list-devices"]), timeout=5, env=server_env(cfg), stdin="")
     if rc == 0:
         for line in out.splitlines():
@@ -778,6 +860,58 @@ ENV_PREFIXES = (
 )
 
 
+CARD_TRY = os.path.join(STATE_DIR, "card-start")     # starts on the NVIDIA card since it last answered
+NO_CARD = "the NVIDIA card did not answer: sk runs on the processor"
+_drivers = True
+
+
+def _card_off():
+    """This start leaves the graphics drivers alone, and says so."""
+    global _drivers
+    from . import say
+    _drivers = False
+    say("! " + NO_CARD)
+
+
+def card_layers(cfg):
+    """launch_layers for the server. Two starts on the NVIDIA card that never
+    answered are followed by one on the processor: a single one may be a
+    stop or a restart while the model loaded."""
+    if not cfg.nvidia_mib or layer_policy(cfg) != "auto":
+        return launch_layers(cfg)
+    try:
+        tries = os.path.getsize(CARD_TRY)
+    except OSError:
+        tries = 0
+    if tries > 1:
+        card_answered()
+        _card_off()
+        return "0"
+    layers = launch_layers(cfg)
+    if layers == "auto":
+        vault.write_private(CARD_TRY, b"." * (tries + 1))
+    return layers
+
+
+def card_failed():
+    """The start on the card hung or stopped: the next is on the processor."""
+    if os.path.exists(CARD_TRY):
+        vault.write_private(CARD_TRY, b"..")
+
+
+def card_answered():
+    try:
+        os.remove(CARD_TRY)
+    except OSError:
+        pass
+
+
+def card_is_off(cfg):
+    """The running engine left the NVIDIA card out because it did not answer."""
+    args = live_args(cfg) or []
+    return bool(cfg.nvidia_mib and "-ngl" in args and args[args.index("-ngl") + 1:][:1] == ["0"] and layer_policy(cfg) != "0")
+
+
 def server_env(cfg):
     """The engine's environment: ENV_KEEP and the ENV_PREFIXES names from
     this process's, nothing else, and the tarball's libraries beside
@@ -786,6 +920,8 @@ def server_env(cfg):
     d = engine_dir(cfg)
     key = "DYLD_LIBRARY_PATH" if IS_MAC else "LD_LIBRARY_PATH"
     env[key] = d + (":" + os.environ[key] if os.environ.get(key) else "")
+    if not _drivers:
+        env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = os.devnull
     return env
 
 
@@ -1636,17 +1772,18 @@ SPEED_TABLE = {                           # generation tok/s per class, per back
 }
 
 
-def backend(cfg):
+def backend(cfg, card=True):
     """The engine build this machine gets, the one home (bootstrap.sh
     eval's it through lib/spark/facts.py): metal on macOS (SITE_AI_BUILD is ignored there); on Linux
     cpu or vulkan as SITE_AI_BUILD says, and auto (the default) = vulkan
-    for reported VRAM or an Intel render node, else cpu."""
+    for reported VRAM, an Intel render node or an NVIDIA card sk was set up
+    on, else cpu. card=False leaves the NVIDIA card out."""
     if IS_MAC:
         return "metal"
     if cfg.ai_build in ("cpu", "vulkan"):
         return cfg.ai_build
     try:
-        return "vulkan" if gpu_info() or intel_render() else "cpu"
+        return "vulkan" if card and cfg.nvidia_mib or gpu_info() or intel_render() else "cpu"
     except OSError:
         return "cpu"
 

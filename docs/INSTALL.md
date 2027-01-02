@@ -928,7 +928,11 @@ Linux:
 - Setup chooses Vulkan for a GPU with dedicated memory or an Intel
   render device. On Intel graphics with shared memory, the server
   checks for a usable Vulkan device at startup. If it finds none,
-  it runs on the CPU. `sk check gpu` reports what it can verify.
+  it runs on the CPU. With an NVIDIA card and its driver, a first
+  setup or `sk model auto` reads the card's memory. The model then
+  fits on the card, and sk uses the CPU when the card does not
+  answer. With two cards, the larger one counts.
+  `sk check gpu` reports what it can verify.
   `SITE_AI_BUILD=cpu` or `vulkan` selects a build by hand. Use
   `SPARK_NGL=0` to keep all model layers on the CPU. When the layer
   count ties, `sk bench tune apply` keeps automatic detection
@@ -1065,6 +1069,7 @@ Each has a command:
 | `SITE_EMBER_MODEL` | the chat model: `sk model --chat NAME` | `none` |
 | `SITE_AI_BUDGET` | percent of memory for models: `sk model budget N` | `60` |
 | `SITE_AI_BUILD` | `auto`, `cpu` or `vulkan` (Linux) | `auto` |
+| `SITE_NVIDIA_MIB` | memory of the NVIDIA card in MiB: setup or `sk model auto` reads it | unset |
 | `SITE_PEER_AI_URL` | another machine's URL: `sk client URL` | unset |
 | `SITE_PEER_SSH` | an ssh target `sk check` should reach | unset |
 | `SITE_HEADLESS` | `yes`: up from boot: `sk serve boot on` | `no` |

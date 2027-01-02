@@ -601,7 +601,7 @@ def model_parity(rows):
         for ram, pct, build, (line, chat) in cases:
             memory.return_value = ram
             engine.IS_MAC = build == "metal"
-            cfg = SimpleNamespace(ai_budget=pct, ai_build=build, model_choice=line, ember_model=chat)
+            cfg = SimpleNamespace(ai_budget=pct, ai_build=build, nvidia_mib=0, model_choice=line, ember_model=chat)
             gb = ram * pct / 100
             paired = chat == "auto" and gb >= 6
             want = (small if line == small or paired else best(gb), best(gb - 3) if paired and gb >= 8 else "")
@@ -614,7 +614,7 @@ def model_parity(rows):
         # when a different file is newer. Only auto can fall back to it.
         memory.return_value = 10
         engine.IS_MAC = False
-        cfg = SimpleNamespace(ai_budget=60, ai_build="cpu", model_choice="auto",
+        cfg = SimpleNamespace(ai_budget=60, ai_build="cpu", nvidia_mib=0, model_choice="auto",
                               ember_model="none", model="", models_dir=folder)
         paths = {r[0]: os.path.join(folder, r[1]) for r in rows}
         with open(paths[four], "wb"):

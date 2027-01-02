@@ -6,6 +6,7 @@
 # (the page's). `--foreground` is what the engine's unit runs.
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -95,6 +96,7 @@ def _warm_when_up(cfg, server):
         if engine.pidfile_pid() != server:
             return 1
         if wire.health(url) == "ok":
+            engine.card_answered()
             # the unit's load, measured as spark serve's own wait is (a
             # single server answers once its model is in; warm measures
             # the router's)
@@ -109,6 +111,9 @@ def _warm_when_up(cfg, server):
         except OSError:
             pass
         time.sleep(1)
+    if os.path.exists(engine.CARD_TRY):      # the card hangs: the manager's next start is on the processor
+        engine.card_failed()
+        os.kill(server, signal.SIGKILL)
     return 1
 
 
@@ -283,7 +288,7 @@ def _serve(args, by_hand, wait_unit, start_disabled):
     served = [f for f in (files["spark"], files["ember"]) if f]
     need = engine.mem_needed_gb(cfg, served)
     avail = engine.mem_available_gb()
-    if avail >= 0 and need > avail:
+    if avail >= 0 and need > avail and not need <= cfg.nvidia_mib / 1024:
         say("! %s needs ~%.1f GB, %.1f GB free (%s)" % (" + ".join(config.model_name(f) for f in served), need, avail,
                                                        engine.top_consumers()))
     if unit == "loaded" or (unit == "disabled" and start_disabled):
@@ -334,14 +339,17 @@ def _start_locked(cfg, host, url):
     try:
         up = engine.wait_load(cfg, "", probe, 180, 1)
     except Exited:
+        engine.card_failed()
         engine.forget()
         return _die("the engine stopped while loading:\n" + engine.log_tail())
     if not up:
+        engine.card_failed()
         engine.terminate([pid])
         if engine.wait_gone([pid], 5):
             return _die("the engine failed to load and is still running (pid %d)" % pid)
         engine.forget()
         return _die("no answer in 180 s, stopped:\n" + engine.log_tail())
+    engine.card_answered()
     say("%s serve -- ready (pid %d) at %s" % (MARK, pid, url))
     _warming(cfg, url)
     from . import check

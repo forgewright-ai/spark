@@ -21,7 +21,7 @@ PLACEHOLDERS = {}
 SITE_KEYS = ("SITE_NAME", "SITE_USER", "SITE_SET_HOSTNAME",
              "SITE_PEER_AI_URL", "SITE_PEER_SSH",
              "SITE_AI_MODEL", "SITE_EMBER_MODEL", "SITE_AI_BUDGET", "SITE_AI_BUILD",
-             "SITE_HEADLESS", "SITE_SHARE")
+             "SITE_NVIDIA_MIB", "SITE_HEADLESS", "SITE_SHARE")
 SPARK_KEYS = ("SPARK_PORT", "SPARK_BASE_URL", "SPARK_PREFER_URL", "SPARK_SERVE_HOST", "SPARK_ENGINE_DIR",
               "SPARK_MODELS_DIR", "SPARK_MODEL", "SPARK_NGL", "SPARK_CTX", "SPARK_FLASH_ATTN", "SPARK_KV",
               "SPARK_THREADS", "SPARK_EXTRA_ARGS", "SPARK_MEM_NEEDED_GB", "SPARK_API_KEY_FILE", "SPARK_API_KEY_ORIGIN",
@@ -160,6 +160,14 @@ class Config:
         ignores it: Metal). engine.backend() resolves auto by the GPU probe,
         as engine.backend answers."""
         return self.get("SITE_AI_BUILD", "auto")
+
+    @property
+    def nvidia_mib(self):
+        """The memory of the NVIDIA card the model runs on, in MiB, or 0.
+        Setup and `sk model auto` read the card once and keep it here, so
+        an installation without the key stays as it was."""
+        v = self.get("SITE_NVIDIA_MIB", "0")
+        return int(v) if re.fullmatch(r"[0-9]{1,7}", v) and not IS_MAC and self.ai_build != "cpu" else 0
 
     @property
     def headless(self):

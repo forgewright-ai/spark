@@ -897,10 +897,10 @@ and may change freely.
    The keys:
    - `site.env`: `SITE_NAME SITE_USER SITE_SET_HOSTNAME SITE_PEER_AI_URL
      SITE_PEER_SSH SITE_AI_MODEL SITE_EMBER_MODEL SITE_AI_BUDGET
-     SITE_AI_BUILD SITE_HEADLESS SITE_SHARE`. A key an older sk
-     wrote, such as `SITE_THEME` or `SITE_QUIET_START`, still loads: a
-     well-formed key sk does not know is not refused, and nothing
-     reads it.
+     SITE_AI_BUILD SITE_NVIDIA_MIB SITE_HEADLESS SITE_SHARE`.
+     A key an older sk wrote, such as `SITE_THEME` or
+     `SITE_QUIET_START`, still loads: a well-formed key sk does not know
+     is not refused, and nothing reads it.
    - `spark.env`: `SPARK_PORT SPARK_BASE_URL SPARK_PREFER_URL
      SPARK_SERVE_HOST SPARK_ENGINE_DIR SPARK_MODELS_DIR SPARK_MODEL
      SPARK_NGL SPARK_CTX SPARK_FLASH_ATTN SPARK_KV SPARK_THREADS
