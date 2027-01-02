@@ -1081,7 +1081,7 @@ class Handler(BaseHTTPRequestHandler):
             admin = srv.admin_token()
             if admin and same_token(given, admin):
                 return "admin", "", None
-            hit = srv.user_by_bearer(given)
+            hit = self._user_of(given)
             if hit:
                 return "user", hit[0], hit[1]
             self._punish("bearer")
@@ -1097,6 +1097,14 @@ class Handler(BaseHTTPRequestHandler):
                 return s
             log("%s unknown cookie" % self._ip())
         return "", "", None
+
+    def _user_of(self, given):
+        """user_by_bearer, where a lookup that fails counts as a wrong token."""
+        try:
+            return self.server.user_by_bearer(given)
+        except Exception:
+            self.server.failed(self._ip())
+            raise
 
     def _punish(self, what):
         log("%s wrong %s" % (self._ip(), what))
@@ -1318,7 +1326,7 @@ class Handler(BaseHTTPRequestHandler):
             if admin and same_token(given, admin):
                 role = "admin"
             else:
-                hit = self.server.user_by_bearer(given)
+                hit = self._user_of(given)
                 if hit:
                     role, uname, dk = "user", hit[0], hit[1]
         if not role:
